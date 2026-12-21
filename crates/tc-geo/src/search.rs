@@ -278,6 +278,7 @@ impl SearchClient {
             .query(&[
                 ("q", trimmed),
                 ("format", "jsonv2"),
+                ("accept-language", "en"),
                 ("limit", "6"),
             ])
             .send()
@@ -313,6 +314,7 @@ impl SearchClient {
             .query(&[
                 ("q", trimmed),
                 ("format", "jsonv2"),
+                ("accept-language", "en"),
                 ("polygon_geojson", "1"),
                 ("limit", "3"),
             ])

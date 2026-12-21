@@ -307,28 +307,7 @@ pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
             });
 
             ui.separator();
-            ui.heading("Layers");
-            let mut to_delete = None;
-            let len = app.active_scene().layers.len();
-            for i in 0..len {
-                let is_sel = app.selected_layer_idx == Some(i);
-                ui.horizontal(|ui| {
-                    let layer = &mut app.active_scene_mut().layers[i];
-                    ui.checkbox(&mut layer.visible, "");
-                    if ui.selectable_label(is_sel, &layer.name).clicked() {
-                        app.selected_layer_idx = Some(i);
-                    }
-                    if ui.small_button("X").clicked() {
-                        to_delete = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = to_delete {
-                let prev = app.project.clone();
-                app.active_scene_mut().layers.remove(i);
-                app.selected_layer_idx = None;
-                app.record_snapshot(prev);
-            }
+            ui.small("Manage layers, order, visibility, duration, and keyframes directly in the Timeline below.");
         });
 }
 

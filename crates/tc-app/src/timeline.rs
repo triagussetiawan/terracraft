@@ -2,7 +2,7 @@ use crate::app::TerraCraftApp;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use tc_core::project::LayerKind;
 
-const HEADER_W: f32 = 148.0;
+const HEADER_W: f32 = 228.0;
 const RULER_H: f32 = 24.0;
 const ROW_H: f32 = 26.0;
 const HANDLE_W: f32 = 7.0;
@@ -80,7 +80,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.label(
                     egui::RichText::new(
-                        "Drag ruler to scrub | Drag ◆ to move KF (right-click to delete) | Drag bar edges to trim layer",
+                        "Drag ruler to scrub | Drag diamond to move KF (right-click to delete) | Drag bar edges to trim layer",
                     )
                     .small()
                     .weak(),
@@ -276,6 +276,8 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             Color32::from_rgb(130, 138, 152),
                         );
                     } else {
+                        let mut to_delete: Option<usize> = None;
+                        let mut swap_pair: Option<(usize, usize)> = None;
                         for i in 0..layer_count {
                             let ry = layers_y0 + i as f32 * ROW_H;
                             let is_sel = app.selected_layer_idx == Some(i);
@@ -310,17 +312,102 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 (l.name.clone(), l.in_s, l.out_s, l.visible, col, d_on)
                             };
 
-                            // Clickable left header to select layer
+                            // Integrated After Effects-style left header: [Eye] [Name] [^] [v] [X]
                             let hdr_rect = Rect::from_min_size(
                                 Pos2::new(area_rect.left(), ry),
                                 Vec2::new(HEADER_W, ROW_H),
                             );
-                            let hdr_resp = ui.interact(
-                                hdr_rect,
+                            let vis_rect = Rect::from_center_size(
+                                Pos2::new(hdr_rect.left() + 14.0, hdr_rect.center().y),
+                                Vec2::new(16.0, 16.0),
+                            );
+                            let vis_resp = ui.interact(
+                                vis_rect,
+                                ui.make_persistent_id(("layer_vis", i)),
+                                Sense::click(),
+                            );
+                            if vis_resp.clicked() {
+                                app.active_scene_mut().layers[i].visible = !visible;
+                            }
+                            painter.rect_filled(
+                                vis_rect,
+                                2.0,
+                                if visible {
+                                    bar_color
+                                } else {
+                                    Color32::from_rgb(52, 56, 64)
+                                },
+                            );
+                            if visible {
+                                painter.text(
+                                    vis_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "v",
+                                    egui::FontId::monospace(10.0),
+                                    Color32::from_rgb(16, 18, 22),
+                                );
+                            }
+
+                            // Up / Down / Delete mini buttons on right edge of header
+                            let del_rect = Rect::from_center_size(
+                                Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
+                                Vec2::new(18.0, 18.0),
+                            );
+                            let dn_rect = Rect::from_center_size(
+                                Pos2::new(hdr_rect.right() - 33.0, hdr_rect.center().y),
+                                Vec2::new(18.0, 18.0),
+                            );
+                            let up_rect = Rect::from_center_size(
+                                Pos2::new(hdr_rect.right() - 53.0, hdr_rect.center().y),
+                                Vec2::new(18.0, 18.0),
+                            );
+                            let draw_btn = |r: Rect, label: &str, enabled: bool, id_tag: (&str, usize)| -> bool {
+                                let resp = ui.interact(
+                                    r,
+                                    ui.make_persistent_id(id_tag),
+                                    Sense::click(),
+                                );
+                                let bg = if enabled && resp.hovered() {
+                                    Color32::from_rgb(72, 78, 92)
+                                } else {
+                                    Color32::from_rgb(40, 44, 52)
+                                };
+                                painter.rect_filled(r, 2.0, bg);
+                                painter.text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    label,
+                                    egui::FontId::monospace(10.5),
+                                    if enabled {
+                                        Color32::from_rgb(220, 226, 236)
+                                    } else {
+                                        Color32::from_rgb(90, 96, 108)
+                                    },
+                                );
+                                enabled && resp.clicked()
+                            };
+
+                            if draw_btn(up_rect, "^", i > 0, ("layer_up", i)) {
+                                swap_pair = Some((i, i - 1));
+                            }
+                            if draw_btn(dn_rect, "v", i + 1 < layer_count, ("layer_dn", i)) {
+                                swap_pair = Some((i, i + 1));
+                            }
+                            if draw_btn(del_rect, "X", true, ("layer_del", i)) {
+                                to_delete = Some(i);
+                            }
+
+                            // Clickable layer name between checkbox and action buttons
+                            let name_rect = Rect::from_min_max(
+                                Pos2::new(hdr_rect.left() + 28.0, hdr_rect.top()),
+                                Pos2::new(up_rect.left() - 4.0, hdr_rect.bottom()),
+                            );
+                            let name_resp = ui.interact(
+                                name_rect,
                                 ui.make_persistent_id(("layer_hdr", i)),
                                 Sense::click(),
                             );
-                            if hdr_resp.clicked() {
+                            if name_resp.clicked() {
                                 app.selected_layer_idx = Some(i);
                             }
                             let label_col = if visible {
@@ -329,9 +416,9 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 Color32::from_rgb(115, 122, 134)
                             };
                             painter.text(
-                                Pos2::new(hdr_rect.left() + 8.0, hdr_rect.center().y),
+                                Pos2::new(name_rect.left(), name_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                truncate(&name, 19),
+                                truncate(&name, 16),
                                 egui::FontId::proportional(12.0),
                                 label_col,
                             );
@@ -495,6 +582,21 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                     .keyframes
                                     .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
                             }
+                        }
+                        if let Some((a, b)) = swap_pair {
+                            let prev = app.project.clone();
+                            app.active_scene_mut().layers.swap(a, b);
+                            if app.selected_layer_idx == Some(a) {
+                                app.selected_layer_idx = Some(b);
+                            } else if app.selected_layer_idx == Some(b) {
+                                app.selected_layer_idx = Some(a);
+                            }
+                            app.record_snapshot(prev);
+                        } else if let Some(i) = to_delete {
+                            let prev = app.project.clone();
+                            app.active_scene_mut().layers.remove(i);
+                            app.selected_layer_idx = None;
+                            app.record_snapshot(prev);
                         }
                     }
 
