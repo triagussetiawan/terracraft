@@ -59,6 +59,14 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
             {
                 app.trigger_search();
             }
+            if ui
+                .button("+ Border")
+                .on_hover_text("Fetch polygon border from OpenStreetMap for the search query")
+                .clicked()
+            {
+                let q = app.search_query.clone();
+                app.trigger_highlight_boundary(q);
+            }
 
             ui.separator();
             if ui.button("Export MP4").clicked() {
@@ -126,10 +134,15 @@ pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
             ui.heading("Tools");
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut app.tool, DrawTool::Navigate, "Pan");
+                ui.selectable_value(&mut app.tool, DrawTool::MoveLayer, "Move")
+                    .on_hover_text("Drag selected Pin/Text/Image on the map with the mouse");
                 ui.selectable_value(&mut app.tool, DrawTool::DrawPolygon, "Poly");
                 ui.selectable_value(&mut app.tool, DrawTool::DrawRoute, "Route");
             });
-            if app.tool != DrawTool::Navigate {
+            if app.tool == DrawTool::MoveLayer {
+                ui.small("Drag the map to reposition the selected layer.");
+            }
+            if matches!(app.tool, DrawTool::DrawPolygon | DrawTool::DrawRoute) {
                 ui.horizontal(|ui| {
                     ui.label(format!("{} pts", app.draft_points.len()));
                     if ui.small_button("Finish").clicked() {
@@ -299,9 +312,15 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
             }
 
             if let Some(idx) = app.selected_layer_idx {
+                let mut wants_layer_kf = false;
                 if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
                     ui.separator();
-                    ui.heading("Selected Layer");
+                    ui.horizontal(|ui| {
+                        ui.heading("Selected Layer");
+                        if layer.anchor().is_some() && ui.small_button("+ Layer KF").clicked() {
+                            wants_layer_kf = true;
+                        }
+                    });
                     ui.text_edit_singleline(&mut layer.name);
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
@@ -343,6 +362,9 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             edit_anchor(ui, anchor);
                         }
                     }
+                }
+                if wants_layer_kf {
+                    app.add_layer_keyframe();
                 }
             }
         });

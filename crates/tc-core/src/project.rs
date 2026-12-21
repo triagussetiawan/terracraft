@@ -199,6 +199,27 @@ pub struct Anchor {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerKeyframe {
+    pub t: f64,
+    pub lon: f64,
+    pub lat: f64,
+    #[serde(default)]
+    pub height: f64,
+    #[serde(default = "default_scale")]
+    pub scale: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+}
+
+fn default_scale() -> f32 {
+    1.0
+}
+
+fn default_opacity() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: String,
     pub name: String,
@@ -207,6 +228,8 @@ pub struct Layer {
     pub locked: bool,
     pub in_s: f64,
     pub out_s: f64,
+    #[serde(default)]
+    pub keyframes: Vec<LayerKeyframe>,
     pub kind: LayerKind,
 }
 
@@ -219,7 +242,26 @@ impl Layer {
             locked: false,
             in_s: 0.0,
             out_s,
+            keyframes: Vec::new(),
             kind,
+        }
+    }
+
+    pub fn anchor(&self) -> Option<&Anchor> {
+        match &self.kind {
+            LayerKind::Text { anchor, .. }
+            | LayerKind::Pin { anchor, .. }
+            | LayerKind::Image { anchor, .. } => Some(anchor),
+            _ => None,
+        }
+    }
+
+    pub fn anchor_mut(&mut self) -> Option<&mut Anchor> {
+        match &mut self.kind {
+            LayerKind::Text { anchor, .. }
+            | LayerKind::Pin { anchor, .. }
+            | LayerKind::Image { anchor, .. } => Some(anchor),
+            _ => None,
         }
     }
 }

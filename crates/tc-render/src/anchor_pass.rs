@@ -3,7 +3,7 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tc_anim::anchor::{project_anchor, sample_path_at};
+use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, sample_path_at};
 use tc_anim::camera::CameraState;
 use tc_core::project::{Anchor, Layer, LayerKind, TextStyle};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -77,6 +77,22 @@ pub fn render_anchor_layers(
         if !layer.visible || time_s < layer.in_s || time_s > layer.out_s {
             continue;
         }
+        let kf = evaluate_layer_keyframe(&layer.keyframes, time_s);
+        let kf_scale = kf.as_ref().map(|k| k.scale.max(0.05)).unwrap_or(1.0);
+        let kf_alpha = kf.as_ref().map(|k| k.opacity.clamp(0.0, 1.0)).unwrap_or(1.0);
+        let override_anchor = |base: &Anchor| -> Anchor {
+            if let Some(ref k) = kf {
+                Anchor {
+                    lon: k.lon,
+                    lat: k.lat,
+                    height: k.height,
+                    orientation: base.orientation,
+                }
+            } else {
+                *base
+            }
+        };
+
         match &layer.kind {
             LayerKind::Pin {
                 label,
@@ -84,14 +100,17 @@ pub fn render_anchor_layers(
                 color,
                 radius_px,
             } => {
-                if let Some(tx) = project_anchor(cam, anchor, None, w, h) {
-                    let r = (*radius_px * tx.scale).clamp(4.0, 64.0);
-                    draw_pin(pixmap, tx.screen_pos.x, tx.screen_pos.y, r, *color);
+                let eff = override_anchor(anchor);
+                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                    let r = (*radius_px * tx.scale * kf_scale).clamp(4.0, 96.0);
+                    let mut col = *color;
+                    col[3] = (col[3] as f32 * kf_alpha) as u8;
+                    draw_pin(pixmap, tx.screen_pos.x, tx.screen_pos.y, r, col);
                     if !label.is_empty() {
                         let style = TextStyle {
-                            color: [255, 255, 255, 255],
-                            font_size: (24.0 * tx.scale).clamp(12.0, 56.0),
-                            stroke_color: [0, 0, 0, 220],
+                            color: [255, 255, 255, (255.0 * kf_alpha) as u8],
+                            font_size: (24.0 * tx.scale * kf_scale).clamp(12.0, 72.0),
+                            stroke_color: [0, 0, 0, (220.0 * kf_alpha) as u8],
                             stroke_width: 3.0,
                         };
                         draw_text(
@@ -110,9 +129,13 @@ pub fn render_anchor_layers(
                 anchor,
                 style,
             } => {
-                if let Some(tx) = project_anchor(cam, anchor, None, w, h) {
+                let eff = override_anchor(anchor);
+                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                    let mut c = style.color;
+                    c[3] = (c[3] as f32 * kf_alpha) as u8;
                     let scaled = TextStyle {
-                        font_size: (style.font_size * tx.scale).clamp(10.0, 128.0),
+                        color: c,
+                        font_size: (style.font_size * tx.scale * kf_scale).clamp(10.0, 180.0),
                         ..style.clone()
                     };
                     draw_text(
@@ -132,14 +155,15 @@ pub fn render_anchor_layers(
                 height_px,
                 path_layer_id,
             } => {
+                let eff_base = override_anchor(anchor);
                 let (effective_anchor, heading) =
-                    resolve_path_anchor(anchor, path_layer_id.as_deref(), layers, time_s);
+                    resolve_path_anchor(&eff_base, path_layer_id.as_deref(), layers, time_s);
                 if let (Some(tx), Some(img)) = (
                     project_anchor(cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
                 ) {
-                    let dw = (*width_px * tx.scale).max(2.0);
-                    let dh = (*height_px * tx.scale).max(2.0);
+                    let dw = (*width_px * tx.scale * kf_scale).max(2.0);
+                    let dh = (*height_px * tx.scale * kf_scale).max(2.0);
                     blit_image_rotated(
                         pixmap,
                         &img,

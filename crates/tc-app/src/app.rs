@@ -1,16 +1,17 @@
 use crate::audio_play::PreviewAudio;
 use crate::panels;
-use crate::viewport::{handle_viewport_interactions, DrawTool};
+use crate::viewport::{handle_viewport_interactions, screen_to_lonlat, DrawTool};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
 use tc_anim::camera::{evaluate_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    Anchor, CameraKeyframe, EasingKind, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
-    RouteStyle, Scene,
+    Anchor, CameraKeyframe, EasingKind, Layer, LayerKeyframe, LayerKind, OrientationMode,
+    PolygonStyle, Project, RouteStyle, Scene,
 };
 use tc_core::storage::{load_project, save_project_atomic, write_autosave};
 use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
@@ -57,6 +58,7 @@ pub struct TerraCraftApp {
     pub preview_tex: Option<egui::TextureHandle>,
     pub export: ExportState,
     pub pending_boundary: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
+    pub boundary_status: Arc<Mutex<Option<String>>>,
 }
 
 impl TerraCraftApp {
@@ -118,6 +120,7 @@ impl TerraCraftApp {
                 status: Arc::new(Mutex::new(String::new())),
             },
             pending_boundary: Arc::new(Mutex::new(None)),
+            boundary_status: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -187,19 +190,70 @@ impl TerraCraftApp {
         });
     }
 
+    pub fn add_layer_keyframe(&mut self) {
+        let Some(idx) = self.selected_layer_idx else {
+            self.status_msg = "Select a layer first to add a keyframe".into();
+            return;
+        };
+        let t = self.playhead_s;
+        let prev = self.project.clone();
+        let added = {
+            let scene = self.active_scene_mut();
+            let Some(layer) = scene.layers.get_mut(idx) else {
+                return;
+            };
+            let Some(anchor) = layer.anchor().copied() else {
+                self.status_msg = "Layer keyframes apply to Pin, Text, or Image layers".into();
+                return;
+            };
+            let current = evaluate_layer_keyframe(&layer.keyframes, t).unwrap_or(LayerKeyframe {
+                t,
+                lon: anchor.lon,
+                lat: anchor.lat,
+                height: anchor.height,
+                scale: 1.0,
+                opacity: 1.0,
+            });
+            layer.keyframes.retain(|k| (k.t - t).abs() > 0.03);
+            layer.keyframes.push(LayerKeyframe { t, ..current });
+            layer
+                .keyframes
+                .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            layer.name.clone()
+        };
+        self.record_snapshot(prev);
+        self.status_msg = format!("Added keyframe for '{added}' at {t:.2}s");
+    }
+
     pub fn trigger_highlight_boundary(&mut self, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            self.status_msg = "Type a country/island/sea name first".into();
+            return;
+        }
         let client = self.search_client.clone();
         let pending = self.pending_boundary.clone();
-        self.status_msg = format!("Fetching boundary for '{name}'...");
+        let bstatus = self.boundary_status.clone();
+        self.status_msg = format!("Fetching border for '{trimmed}'...");
         self.rt.spawn(async move {
-            if let Ok(Some(feat)) = client.fetch_boundary_geojson(&name).await {
-                let rings = match feat.geometry {
-                    GeoGeometry::Polygon(r) => r,
-                    GeoGeometry::LineString(pts) => vec![pts],
-                    GeoGeometry::Point(_) => Vec::new(),
-                };
-                if !rings.is_empty() {
-                    *pending.lock().unwrap() = Some((feat.name.unwrap_or(name), rings));
+            match client.fetch_boundary_geojson(&trimmed).await {
+                Ok(Some(feat)) => {
+                    let rings = match feat.geometry {
+                        GeoGeometry::Polygon(r) => r,
+                        GeoGeometry::LineString(pts) => vec![pts],
+                        GeoGeometry::Point(_) => Vec::new(),
+                    };
+                    if !rings.is_empty() {
+                        *pending.lock().unwrap() = Some((feat.name.unwrap_or(trimmed), rings));
+                    } else {
+                        *bstatus.lock().unwrap() = Some(format!("No border polygon for '{trimmed}'"));
+                    }
+                }
+                Ok(None) => {
+                    *bstatus.lock().unwrap() = Some(format!("Border not found for '{trimmed}'"));
+                }
+                Err(e) => {
+                    *bstatus.lock().unwrap() = Some(format!("Border fetch error: {e}"));
                 }
             }
         });
@@ -396,6 +450,9 @@ impl eframe::App for TerraCraftApp {
             self.record_snapshot(prev);
             self.status_msg = format!("Highlighted '{name}'");
         }
+        if let Some(msg) = self.boundary_status.lock().unwrap().take() {
+            self.status_msg = msg;
+        }
 
         // Check export completion status
         if self.export.running {
@@ -471,20 +528,48 @@ impl eframe::App for TerraCraftApp {
         crate::timeline::draw_bottom_timeline(self, ctx);
         panels::draw_export_modal(self, ctx);
 
-        // Central interactive map viewport
+        // Central interactive map viewport (ALWAYS centered for both 9:16 and 16:9)
         egui::CentralPanel::default().show(ctx, |ui| {
-            let avail = ui.available_size();
+            let full = ui.max_rect().shrink(8.0);
             let aspect = self.project.meta.width as f32 / self.project.meta.height.max(1) as f32;
-            let mut vh = avail.y.max(120.0);
+            let mut vh = full.height().max(120.0);
             let mut vw = vh * aspect;
-            if vw > avail.x {
-                vw = avail.x.max(120.0);
+            if vw > full.width() {
+                vw = full.width().max(120.0);
                 vh = vw / aspect;
             }
-            let (rect, response) = ui.allocate_exact_size(egui::vec2(vw, vh), egui::Sense::click_and_drag());
+            let rect = egui::Rect::from_center_size(full.center(), egui::vec2(vw, vh));
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id("map_viewport_canvas"),
+                egui::Sense::click_and_drag(),
+            );
 
             let mut cam = self.current_camera();
-            if handle_viewport_interactions(ui, rect, &response, &mut cam, self.tool, &mut self.draft_points) {
+
+            // Allow manual dragging of the selected anchored layer (in Move tool, or when grabbing its handle)
+            let mut dragged_layer = false;
+            if self.tool == DrawTool::MoveLayer && response.dragged_by(egui::PointerButton::Primary) {
+                if let (Some(idx), Some(pos)) = (self.selected_layer_idx, response.interact_pointer_pos()) {
+                    if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
+                        let t = self.playhead_s;
+                        if let Some(layer) = self.active_scene_mut().layers.get_mut(idx) {
+                            if let Some(anchor) = layer.anchor_mut() {
+                                anchor.lon = lon;
+                                anchor.lat = lat;
+                                dragged_layer = true;
+                            }
+                            if let Some(kf) = layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08) {
+                                kf.lon = lon;
+                                kf.lat = lat;
+                            }
+                        }
+                    }
+                }
+            }
+            if !dragged_layer
+                && handle_viewport_interactions(ui, rect, &response, &mut cam, self.tool, &mut self.draft_points)
+            {
                 self.camera_override = Some(cam);
             }
 
@@ -520,13 +605,50 @@ impl eframe::App for TerraCraftApp {
                         Some(ctx.load_texture("map_viewport", color_img, egui::TextureOptions::LINEAR));
                 }
             }
+            let painter = ui.painter();
             if let Some(tex) = &self.preview_tex {
-                ui.painter().image(
+                painter.image(
                     tex.id(),
                     rect,
                     egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                     egui::Color32::WHITE,
                 );
+            }
+            // Crisp subtle frame around the centered video canvas
+            painter.rect_stroke(
+                rect,
+                0.0,
+                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 76, 88)),
+                egui::StrokeKind::Outside,
+            );
+
+            // Selection crosshair over the active anchored layer so user can see what Move drags
+            if let Some(idx) = self.selected_layer_idx {
+                if let Some(layer) = self.active_scene().layers.get(idx) {
+                    if let Some(base_anchor) = layer.anchor() {
+                        let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
+                            Anchor {
+                                lon: kf.lon,
+                                lat: kf.lat,
+                                height: kf.height,
+                                orientation: base_anchor.orientation,
+                            }
+                        } else {
+                            *base_anchor
+                        };
+                        if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
+                            let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
+                            let col = if self.tool == DrawTool::MoveLayer {
+                                egui::Color32::from_rgb(90, 225, 255)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                            };
+                            painter.circle_stroke(sp, 14.0, egui::Stroke::new(1.5_f32, col));
+                            painter.line_segment([sp + egui::vec2(-18.0, 0.0), sp + egui::vec2(18.0, 0.0)], egui::Stroke::new(1.0_f32, col));
+                            painter.line_segment([sp + egui::vec2(0.0, -18.0), sp + egui::vec2(0.0, 18.0)], egui::Stroke::new(1.0_f32, col));
+                        }
+                    }
+                }
             }
         });
     }

@@ -4072,6 +4072,7 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "egui",
+ "glam",
  "rfd",
  "rodio",
  "tc-anim",

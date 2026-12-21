@@ -1,7 +1,40 @@
 use crate::camera::CameraState;
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use tc_core::project::{Anchor, OrientationMode};
-use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta};
+use tc_core::project::{Anchor, LayerKeyframe, OrientationMode};
+use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta, wrap_lon};
+
+/// Interpolate a layer's keyframed transform `(lon, lat, height, scale, opacity)` at time `t`.
+pub fn evaluate_layer_keyframe(keyframes: &[LayerKeyframe], t: f64) -> Option<LayerKeyframe> {
+    if keyframes.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&LayerKeyframe> = keyframes.iter().collect();
+    sorted.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    if t <= sorted[0].t || sorted.len() == 1 {
+        return Some(sorted[0].clone());
+    }
+    let last = sorted[sorted.len() - 1];
+    if t >= last.t {
+        return Some(last.clone());
+    }
+    for w in sorted.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if t >= a.t && t <= b.t {
+            let span = (b.t - a.t).max(1e-9);
+            let u = ((t - a.t) / span).clamp(0.0, 1.0);
+            let uf = u as f32;
+            return Some(LayerKeyframe {
+                t,
+                lon: wrap_lon(a.lon + shortest_lon_delta(a.lon, b.lon) * u),
+                lat: a.lat + (b.lat - a.lat) * u,
+                height: a.height + (b.height - a.height) * u,
+                scale: a.scale + (b.scale - a.scale) * uf,
+                opacity: a.opacity + (b.opacity - a.opacity) * uf,
+            });
+        }
+    }
+    Some(last.clone())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnchorScreenTransform {

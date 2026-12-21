@@ -1,11 +1,12 @@
 use eframe::egui;
-use tc_anim::anchor::{lonlat_to_local_world, world_pixels};
+use tc_anim::anchor::{camera_view_proj, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_geo::projection::{lonlat_to_mercator, mercator_to_lonlat, wrap_lon, MAX_MERCATOR_LAT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawTool {
     Navigate,
+    MoveLayer,
     DrawPolygon,
     DrawRoute,
 }
@@ -47,12 +48,16 @@ pub fn handle_viewport_interactions(
                 changed = true;
             }
         }
+        DrawTool::MoveLayer => {
+            // Handled directly in app.rs against the selected layer anchor
+        }
         DrawTool::DrawPolygon | DrawTool::DrawRoute => {
             if response.clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let lonlat = screen_to_lonlat_approx(pos, rect, cam);
-                    draft_points.push(lonlat);
-                    changed = true;
+                    if let Some(lonlat) = screen_to_lonlat(pos, rect, cam) {
+                        draft_points.push(lonlat);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -68,18 +73,37 @@ pub fn handle_viewport_interactions(
         changed = true;
     }
 
-    let _ = lonlat_to_local_world;
     changed
 }
 
-fn screen_to_lonlat_approx(pos: egui::Pos2, rect: egui::Rect, cam: &CameraState) -> [f64; 2] {
+/// Exact inverse ray-plane intersection from viewport screen position onto `z = 0` Mercator plane.
+pub fn screen_to_lonlat(pos: egui::Pos2, rect: egui::Rect, cam: &CameraState) -> Option<[f64; 2]> {
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let ndc_x = 2.0 * ((pos.x - rect.left()) / w) - 1.0;
+    let ndc_y = 1.0 - 2.0 * ((pos.y - rect.top()) / h);
+
+    let inv_vp = camera_view_proj(cam, w, h).inverse();
+    let p_near = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+    let p_far = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    if p_near.w.abs() < 1e-6 || p_far.w.abs() < 1e-6 {
+        return None;
+    }
+    let a = p_near.truncate() / p_near.w;
+    let b = p_far.truncate() / p_far.w;
+    let dz = b.z - a.z;
+    if dz.abs() < 1e-6 {
+        return None;
+    }
+    let t = -a.z / dz;
+    if t < 0.0 {
+        return None;
+    }
+    let hit = a + (b - a) * t;
     let wp = world_pixels(cam.zoom);
-    let dx = (pos.x - rect.center().x) as f64;
-    let dy = (pos.y - rect.center().y) as f64;
-    let br = (cam.bearing as f64).to_radians();
-    let rx = dx * br.cos() - dy * br.sin();
-    let ry = dx * br.sin() + dy * br.cos();
-    let (mx, my) = lonlat_to_mercator(cam.lon, cam.lat);
-    let (lon, lat) = mercator_to_lonlat((mx + rx / wp).rem_euclid(1.0), (my + ry / wp).clamp(0.01, 0.99));
-    [lon, lat]
+    let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
+    let mx = (cam_mx + hit.x as f64 / wp).rem_euclid(1.0);
+    let my = (cam_my - hit.y as f64 / wp).clamp(0.01, 0.99);
+    let (lon, lat) = mercator_to_lonlat(mx, my);
+    Some([lon, lat])
 }

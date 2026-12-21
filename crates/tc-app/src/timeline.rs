@@ -33,8 +33,18 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         .monospace(),
                 );
                 ui.separator();
-                if ui.button("+ Keyframe (K)").clicked() {
+                if ui.button("+ Cam KF (K)").clicked() {
                     app.add_camera_keyframe();
+                }
+                if ui
+                    .add_enabled(
+                        app.selected_layer_idx.is_some(),
+                        egui::Button::new("+ Layer KF"),
+                    )
+                    .on_hover_text("Add position/height/scale keyframe for the selected Pin, Text, or Image")
+                    .clicked()
+                {
+                    app.add_layer_keyframe();
                 }
                 if ui
                     .add_enabled(
@@ -110,7 +120,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     painter.rect_filled(header_bg, 0.0, Color32::from_rgb(30, 33, 38));
                     painter.line_segment(
                         [Pos2::new(track_x0, area_rect.top()), Pos2::new(track_x0, area_rect.bottom())],
-                        Stroke::new(1.0, Color32::from_rgb(55, 60, 70)),
+                        Stroke::new(1.0_f32, Color32::from_rgb(55, 60, 70)),
                     );
 
                     // Time Ruler (interactive scrub)
@@ -133,7 +143,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         let tx = time_to_x(tick_t);
                         painter.line_segment(
                             [Pos2::new(tx, ruler_rect.top() + 10.0), Pos2::new(tx, ruler_rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgb(100, 108, 122)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(100, 108, 122)),
                         );
                         painter.text(
                             Pos2::new(tx + 3.0, ruler_rect.top() + 3.0),
@@ -145,7 +155,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         // Faint vertical guide line across tracks
                         painter.line_segment(
                             [Pos2::new(tx, ruler_rect.bottom()), Pos2::new(tx, area_rect.bottom())],
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
+                            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
                         );
                         tick_t += tick_step;
                     }
@@ -168,7 +178,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         Rect::from_min_size(Pos2::new(track_x0, cam_y), Vec2::new(track_w, ROW_H));
                     painter.line_segment(
                         [Pos2::new(area_rect.left(), cam_y + ROW_H), Pos2::new(area_rect.right(), cam_y + ROW_H)],
-                        Stroke::new(1.0, Color32::from_rgb(45, 49, 58)),
+                        Stroke::new(1.0_f32, Color32::from_rgb(45, 49, 58)),
                     );
                     painter.text(
                         Pos2::new(area_rect.left() + 8.0, cam_y + ROW_H * 0.5),
@@ -237,7 +247,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         painter.add(egui::Shape::convex_polygon(
                             diamond,
                             fill,
-                            Stroke::new(1.0, Color32::from_rgb(20, 20, 20)),
+                            Stroke::new(1.0_f32, Color32::from_rgb(20, 20, 20)),
                         ));
                     }
                     if let Some(i) = kf_to_delete {
@@ -281,7 +291,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             }
                             painter.line_segment(
                                 [Pos2::new(area_rect.left(), ry + ROW_H), Pos2::new(area_rect.right(), ry + ROW_H)],
-                                Stroke::new(1.0, Color32::from_rgb(42, 46, 54)),
+                                Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
                             );
 
                             let (name, in_s, out_s, visible, bar_color, draw_on) = {
@@ -360,7 +370,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 painter.rect_stroke(
                                     bar_rect,
                                     3.0,
-                                    Stroke::new(1.5, Color32::WHITE),
+                                    Stroke::new(1.5_f32, Color32::WHITE),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -429,6 +439,62 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 l.out_s = (new_in + len_s).min(dur);
                                 app.selected_layer_idx = Some(i);
                             }
+
+                            // Draw & drag layer keyframe diamonds (cyan)
+                            let lkf_len = app.active_scene().layers[i].keyframes.len();
+                            let mut lkf_del = None;
+                            let mut lkf_sort = false;
+                            for k in 0..lkf_len {
+                                let kt = app.active_scene().layers[i].keyframes[k].t;
+                                let kx = time_to_x(kt);
+                                let ky = ry + ROW_H * 0.5;
+                                let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(12.0, 16.0));
+                                let kresp = ui.interact(
+                                    hit,
+                                    ui.make_persistent_id(("layer_kf", i, k)),
+                                    Sense::click_and_drag(),
+                                );
+                                if kresp.clicked() {
+                                    app.selected_layer_idx = Some(i);
+                                    app.playhead_s = kt;
+                                    app.camera_override = None;
+                                }
+                                if kresp.secondary_clicked() {
+                                    lkf_del = Some(k);
+                                }
+                                if kresp.dragged() {
+                                    if let Some(pos) = kresp.interact_pointer_pos() {
+                                        let new_t = x_to_time(pos.x);
+                                        app.active_scene_mut().layers[i].keyframes[k].t = new_t;
+                                        app.playhead_s = new_t;
+                                        app.camera_override = None;
+                                    }
+                                }
+                                if kresp.drag_stopped() {
+                                    lkf_sort = true;
+                                }
+                                let r = if kresp.hovered() { 6.0 } else { 4.8 };
+                                let diamond = vec![
+                                    Pos2::new(kx, ky - r),
+                                    Pos2::new(kx + r, ky),
+                                    Pos2::new(kx, ky + r),
+                                    Pos2::new(kx - r, ky),
+                                ];
+                                painter.add(egui::Shape::convex_polygon(
+                                    diamond,
+                                    Color32::from_rgb(95, 225, 255),
+                                    Stroke::new(1.0_f32, Color32::from_rgb(15, 20, 26)),
+                                ));
+                            }
+                            if let Some(k) = lkf_del {
+                                let prev = app.project.clone();
+                                app.active_scene_mut().layers[i].keyframes.remove(k);
+                                app.record_snapshot(prev);
+                            } else if lkf_sort {
+                                app.active_scene_mut().layers[i]
+                                    .keyframes
+                                    .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+                            }
                         }
                     }
 
@@ -469,7 +535,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let ph_x = time_to_x(app.playhead_s);
                     painter.line_segment(
                         [Pos2::new(ph_x, area_rect.top()), Pos2::new(ph_x, area_rect.bottom())],
-                        Stroke::new(2.0, Color32::from_rgb(255, 86, 86)),
+                        Stroke::new(2.0_f32, Color32::from_rgb(255, 86, 86)),
                     );
                     let ph_head = vec![
                         Pos2::new(ph_x - 6.0, area_rect.top()),
