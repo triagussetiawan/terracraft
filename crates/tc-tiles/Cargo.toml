@@ -1,0 +1,16 @@
+[package]
+name = "tc-tiles"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+lru = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tc-geo = { path = "../tc-geo" }
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
