@@ -300,13 +300,28 @@ impl SearchClient {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        let cache_path = self.cache_file("boundary", trimmed);
+        // Take the leading name if user clicked a full Photon label like "France, Europe" or "Malaysia"
+        let short_name = trimmed.split(',').next().unwrap_or(trimmed).trim();
+
+        let cache_path = self.cache_file("boundary_ne", short_name);
         if let Ok(bytes) = fs::read(&cache_path) {
             if let Ok(feat) = serde_json::from_slice::<GeoFeature>(&bytes) {
                 return Ok(Some(feat));
             }
         }
 
+        // 1. Primary source: Natural Earth 10m local GeoJSON (exact physical coastline, zero maritime water padding!)
+        if let Some(ne_feat) = find_natural_earth_boundary(short_name, &self.cache_dir) {
+            if let Some(parent) = cache_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            if let Ok(bytes) = serde_json::to_vec(&ne_feat) {
+                let _ = fs::write(&cache_path, bytes);
+            }
+            return Ok(Some(ne_feat));
+        }
+
+        // 2. Fallback: OpenStreetMap Nominatim (for small cities, islands, seas, straits, etc.)
         self.nominatim_limiter.acquire().await;
         let text = self
             .http
@@ -339,67 +354,7 @@ impl SearchClient {
                         .get("display_name")
                         .and_then(Value::as_str)
                         .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
-                    let mut parsed = ImportResult::default();
-                    parse_geojson_geometry(geom, name.clone(), 0, &mut parsed);
-
-                    // Merge & simplify all rings of a MultiPolygon so countries like France, Indonesia,
-                    // Japan, UK, and USA stay crisp while remaining fast (< ~6k vertices instead of 100k+).
-                    let mut all_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-                    let mut first_line: Option<Vec<[f64; 2]>> = None;
-                    for feat in parsed.features {
-                        match feat.geometry {
-                            crate::formats::GeoGeometry::Polygon(rings) => {
-                                if let Some(outer) = rings.into_iter().next() {
-                                    // Skip microscopic rocky islets (< ~0.04 deg span)
-                                    let (mut minx, mut maxx, mut miny, mut maxy) =
-                                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-                                    for p in &outer {
-                                        minx = minx.min(p[0]);
-                                        maxx = maxx.max(p[0]);
-                                        miny = miny.min(p[1]);
-                                        maxy = maxy.max(p[1]);
-                                    }
-                                    if (maxx - minx).max(maxy - miny) < 0.04 {
-                                        continue;
-                                    }
-                                    let simp = crate::simplify::simplify_polyline(&outer, 0.015);
-                                    if simp.len() >= 4 {
-                                        all_rings.push(simp);
-                                    }
-                                }
-                            }
-                            crate::formats::GeoGeometry::LineString(pts) => {
-                                if first_line.is_none() {
-                                    first_line = Some(crate::simplify::simplify_polyline(&pts, 0.01));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-
-                    // Adaptive second pass if total vertex count is still very large
-                    let mut tol = 0.03;
-                    while all_rings.iter().map(|r| r.len()).sum::<usize>() > 6_000 && tol < 0.25 {
-                        all_rings = all_rings
-                            .into_iter()
-                            .map(|r| crate::simplify::simplify_polyline(&r, tol))
-                            .filter(|r| r.len() >= 4)
-                            .collect();
-                        tol *= 1.8;
-                    }
-
-                    let merged = if !all_rings.is_empty() {
-                        Some(GeoFeature {
-                            name,
-                            geometry: crate::formats::GeoGeometry::Polygon(all_rings),
-                        })
-                    } else {
-                        first_line.map(|pts| GeoFeature {
-                            name,
-                            geometry: crate::formats::GeoGeometry::LineString(pts),
-                        })
-                    };
-
+                    let merged = merge_and_simplify_geojson(geom, name, 0.015, 0.04, 6_000);
                     if let Some(feat) = merged {
                         if let Some(parent) = cache_path.parent() {
                             let _ = fs::create_dir_all(parent);
@@ -423,5 +378,159 @@ impl SearchClient {
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
         self.cache_dir.join(bucket).join(format!("{key}.json"))
+    }
+}
+
+fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Option<GeoFeature> {
+    let q = query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    let search_dirs = [
+        cache_dir.join("natural_earth"),
+        PathBuf::from("cache/natural_earth"),
+        PathBuf::from("../map-animation-demo/cache"),
+        PathBuf::from("../../../map-animation-demo/cache"),
+    ];
+    let files = [
+        ("ne_10m_admin_0_countries.geojson", &["NAME", "NAME_EN", "ADMIN", "SOVEREIGNT", "NAME_LONG", "FORMAL_EN", "BRK_NAME", "ISO_A3", "ISO_A2"][..]),
+        ("ne_10m_admin_1_states_provinces.geojson", &["name", "name_en", "gn_name", "woe_name", "NAME", "NAME_EN"][..]),
+    ];
+
+    for (filename, keys) in files {
+        let Some(path) = search_dirs
+            .iter()
+            .map(|d| d.join(filename))
+            .find(|p| p.exists())
+        else {
+            continue;
+        };
+        let Ok(content) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(&content) else {
+            continue;
+        };
+        let Some(features) = val.get("features").and_then(Value::as_array) else {
+            continue;
+        };
+
+        // Pass 1: exact match on any recognized name/code key
+        let matched = features.iter().find(|feat| {
+            let Some(props) = feat.get("properties") else {
+                return false;
+            };
+            keys.iter().any(|k| {
+                props
+                    .get(*k)
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().eq_ignore_ascii_case(&q))
+                    .unwrap_or(false)
+            })
+        });
+
+        // Pass 2: fallback substring match (e.g. "united states" matching "United States of America")
+        let matched = matched.or_else(|| {
+            if q.len() < 4 {
+                return None;
+            }
+            features.iter().find(|feat| {
+                let Some(props) = feat.get("properties") else {
+                    return false;
+                };
+                keys.iter().any(|k| {
+                    props
+                        .get(*k)
+                        .and_then(Value::as_str)
+                        .map(|s| s.trim().to_ascii_lowercase().contains(&q))
+                        .unwrap_or(false)
+                })
+            })
+        });
+
+        if let Some(feat) = matched {
+            let display = feat
+                .get("properties")
+                .and_then(|p| {
+                    p.get("NAME_EN")
+                        .or_else(|| p.get("NAME"))
+                        .or_else(|| p.get("name_en"))
+                        .or_else(|| p.get("name"))
+                })
+                .and_then(Value::as_str)
+                .map(String::from)
+                .or_else(|| Some(query.to_string()));
+            if let Some(geom) = feat.get("geometry") {
+                if let Some(merged) = merge_and_simplify_geojson(geom, display, 0.008, 0.02, 8_000) {
+                    return Some(merged);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn merge_and_simplify_geojson(
+    geom: &Value,
+    name: Option<String>,
+    base_tol: f64,
+    min_island_deg: f64,
+    max_total_pts: usize,
+) -> Option<GeoFeature> {
+    let mut parsed = ImportResult::default();
+    parse_geojson_geometry(geom, name.clone(), 0, &mut parsed);
+
+    let mut all_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut first_line: Option<Vec<[f64; 2]>> = None;
+    for feat in parsed.features {
+        match feat.geometry {
+            crate::formats::GeoGeometry::Polygon(rings) => {
+                if let Some(outer) = rings.into_iter().next() {
+                    let (mut minx, mut maxx, mut miny, mut maxy) =
+                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                    for p in &outer {
+                        minx = minx.min(p[0]);
+                        maxx = maxx.max(p[0]);
+                        miny = miny.min(p[1]);
+                        maxy = maxy.max(p[1]);
+                    }
+                    if (maxx - minx).max(maxy - miny) < min_island_deg {
+                        continue;
+                    }
+                    let simp = crate::simplify::simplify_polyline(&outer, base_tol);
+                    if simp.len() >= 4 {
+                        all_rings.push(simp);
+                    }
+                }
+            }
+            crate::formats::GeoGeometry::LineString(pts) => {
+                if first_line.is_none() {
+                    first_line = Some(crate::simplify::simplify_polyline(&pts, base_tol));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut tol = base_tol * 2.0;
+    while all_rings.iter().map(|r| r.len()).sum::<usize>() > max_total_pts && tol < 0.25 {
+        all_rings = all_rings
+            .into_iter()
+            .map(|r| crate::simplify::simplify_polyline(&r, tol))
+            .filter(|r| r.len() >= 4)
+            .collect();
+        tol *= 1.8;
+    }
+
+    if !all_rings.is_empty() {
+        Some(GeoFeature {
+            name,
+            geometry: crate::formats::GeoGeometry::Polygon(all_rings),
+        })
+    } else {
+        first_line.map(|pts| GeoFeature {
+            name,
+            geometry: crate::formats::GeoGeometry::LineString(pts),
+        })
     }
 }
