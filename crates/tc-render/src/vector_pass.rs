@@ -52,12 +52,34 @@ fn project_ring(
     w: f32,
     h: f32,
 ) -> Vec<(f32, f32)> {
-    ring.iter()
-        .filter_map(|pt| {
-            let world = lonlat_to_local_world(cam, pt[0], pt[1], 0.0);
-            project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
-        })
-        .collect()
+    let mut out: Vec<(f32, f32)> = Vec::with_capacity(ring.len().min(512));
+    for pt in ring {
+        let world = lonlat_to_local_world(cam, pt[0], pt[1], 0.0);
+        if let Some((sp, _)) = project_world_point(vp, world, w, h) {
+            if let Some(&prev) = out.last() {
+                let dx = sp.x - prev.0;
+                let dy = sp.y - prev.1;
+                // Sub-pixel decimation: skip vertices closer than ~1.2 px on screen
+                if dx * dx + dy * dy < 1.44 {
+                    continue;
+                }
+            }
+            out.push((sp.x, sp.y));
+        }
+    }
+    out
+}
+
+fn ring_intersects_viewport(ring: &[(f32, f32)], w: f32, h: f32, pad: f32) -> bool {
+    let (mut minx, mut maxx, mut miny, mut maxy) =
+        (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY);
+    for &(x, y) in ring {
+        minx = minx.min(x);
+        maxx = maxx.max(x);
+        miny = miny.min(y);
+        maxy = maxy.max(y);
+    }
+    maxx >= -pad && minx <= w + pad && maxy >= -pad && miny <= h + pad
 }
 
 fn draw_polygon_layer(
@@ -70,10 +92,11 @@ fn draw_polygon_layer(
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
+    let pad = (style.stroke_width + style.glow * 2.0 + 16.0).max(24.0);
     let projected: Vec<Vec<(f32, f32)>> = rings
         .iter()
         .map(|r| project_ring(cam, vp, r, w, h))
-        .filter(|r| r.len() >= 3)
+        .filter(|r| r.len() >= 3 && ring_intersects_viewport(r, w, h, pad))
         .collect();
     if projected.is_empty() {
         return;

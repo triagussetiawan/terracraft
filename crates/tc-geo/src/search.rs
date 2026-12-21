@@ -340,25 +340,50 @@ impl SearchClient {
                     let mut parsed = ImportResult::default();
                     parse_geojson_geometry(geom, name.clone(), 0, &mut parsed);
 
-                    // Merge all rings of a MultiPolygon so countries like France, Indonesia,
-                    // Japan, UK, and USA keep their mainland and all islands instead of only ring #0.
+                    // Merge & simplify all rings of a MultiPolygon so countries like France, Indonesia,
+                    // Japan, UK, and USA stay crisp while remaining fast (< ~6k vertices instead of 100k+).
                     let mut all_rings: Vec<Vec<[f64; 2]>> = Vec::new();
                     let mut first_line: Option<Vec<[f64; 2]>> = None;
                     for feat in parsed.features {
                         match feat.geometry {
                             crate::formats::GeoGeometry::Polygon(rings) => {
-                                // Keep only the outer ring (index 0) per polygon unless very simple
                                 if let Some(outer) = rings.into_iter().next() {
-                                    all_rings.push(outer);
+                                    // Skip microscopic rocky islets (< ~0.04 deg span)
+                                    let (mut minx, mut maxx, mut miny, mut maxy) =
+                                        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+                                    for p in &outer {
+                                        minx = minx.min(p[0]);
+                                        maxx = maxx.max(p[0]);
+                                        miny = miny.min(p[1]);
+                                        maxy = maxy.max(p[1]);
+                                    }
+                                    if (maxx - minx).max(maxy - miny) < 0.04 {
+                                        continue;
+                                    }
+                                    let simp = crate::simplify::simplify_polyline(&outer, 0.015);
+                                    if simp.len() >= 4 {
+                                        all_rings.push(simp);
+                                    }
                                 }
                             }
                             crate::formats::GeoGeometry::LineString(pts) => {
                                 if first_line.is_none() {
-                                    first_line = Some(pts);
+                                    first_line = Some(crate::simplify::simplify_polyline(&pts, 0.01));
                                 }
                             }
                             _ => {}
                         }
+                    }
+
+                    // Adaptive second pass if total vertex count is still very large
+                    let mut tol = 0.03;
+                    while all_rings.iter().map(|r| r.len()).sum::<usize>() > 6_000 && tol < 0.25 {
+                        all_rings = all_rings
+                            .into_iter()
+                            .map(|r| crate::simplify::simplify_polyline(&r, tol))
+                            .filter(|r| r.len() >= 4)
+                            .collect();
+                        tol *= 1.8;
                     }
 
                     let merged = if !all_rings.is_empty() {
