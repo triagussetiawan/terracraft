@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -11,7 +12,7 @@ use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::fetcher::TileManager;
-use tc_tiles::frustum::visible_tiles;
+use tc_tiles::frustum::{visible_tiles_for_camera, TileCoord};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -87,6 +88,50 @@ pub async fn export_project_mp4(
     let ctx = GpuContext::new_headless()?;
     let mut renderer = SceneRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
     let basemap = basemap_by_id(&project.settings.basemap_id);
+    let rs = tc_anim::anchor::viewport_scale(h as f64);
+
+    // Finalize phase: pre-fetch & verify all unique tiles along the entire camera path before encoding.
+    if settings.fetch_online_tiles {
+        let mut needed: HashSet<TileCoord> = HashSet::new();
+        for scene in &project.scenes {
+            let steps = (scene.duration_s.max(0.0) * 4.0).ceil().max(1.0) as u64;
+            for s in 0..=steps {
+                let t = (s as f64 / 4.0).min(scene.duration_s);
+                let cam = evaluate_camera(&scene.camera_keyframes, t);
+                let eff_zoom = (cam.zoom + rs.log2()).clamp(0.0, basemap.max_zoom as f64);
+                for coord in visible_tiles_for_camera(
+                    cam.lon,
+                    cam.lat,
+                    eff_zoom,
+                    cam.pitch,
+                    cam.bearing,
+                    w,
+                    h,
+                    basemap.max_zoom,
+                ) {
+                    needed.insert(coord);
+                }
+            }
+        }
+        let unique: Vec<TileCoord> = needed.into_iter().collect();
+        let total_tiles = unique.len() as u64;
+        for (i, coord) in unique.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                if let Some(ref wav) = temp_wav {
+                    let _ = std::fs::remove_file(wav);
+                }
+                return Err(ExportError::Cancelled);
+            }
+            let _ = tiles
+                .ensure_tiles_for_view(basemap, &[*coord], settings.wait_for_tiles_timeout)
+                .await;
+            on_progress(ExportProgress {
+                current_frame: i as u64 + 1,
+                total_frames: total_tiles.max(1),
+                scene_name: format!("Finalizing tiles ({}/{})", i + 1, total_tiles),
+            });
+        }
+    }
 
     let mut cmd = Command::new("ffmpeg");
     cmd.args([
@@ -153,9 +198,17 @@ pub async fn export_project_mp4(
             let cam = evaluate_camera(&scene.camera_keyframes, t);
 
             if settings.fetch_online_tiles {
-                let rs = tc_anim::anchor::viewport_scale(h as f64);
                 let eff_zoom = (cam.zoom + rs.log2()).clamp(0.0, basemap.max_zoom as f64);
-                let coords = visible_tiles(cam.lon, cam.lat, eff_zoom, w, h, basemap.max_zoom);
+                let coords = visible_tiles_for_camera(
+                    cam.lon,
+                    cam.lat,
+                    eff_zoom,
+                    cam.pitch,
+                    cam.bearing,
+                    w,
+                    h,
+                    basemap.max_zoom,
+                );
                 let _ = tiles
                     .ensure_tiles_for_view(basemap, &coords, settings.wait_for_tiles_timeout)
                     .await;

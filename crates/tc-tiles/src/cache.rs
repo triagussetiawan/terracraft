@@ -116,6 +116,25 @@ impl DiskTileCache {
         }
         Ok(evicted)
     }
+
+    pub fn total_bytes(&self) -> u64 {
+        if !self.root.exists() {
+            return 0;
+        }
+        let mut entries = Vec::new();
+        let _ = collect_files(&self.root, &mut entries);
+        entries.iter().map(|e| e.1).sum()
+    }
+
+    pub fn clear(&self) -> Result<u64, TileError> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        let freed = self.total_bytes();
+        fs::remove_dir_all(&self.root)?;
+        fs::create_dir_all(&self.root)?;
+        Ok(freed)
+    }
 }
 
 fn collect_files(

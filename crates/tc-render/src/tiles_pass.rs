@@ -7,7 +7,7 @@ use tc_anim::camera::CameraState;
 use tc_geo::projection::lonlat_to_mercator;
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
-use tc_tiles::frustum::{visible_tiles, TileCoord};
+use tc_tiles::frustum::{visible_tiles_for_camera, TileCoord};
 use tiny_skia::Pixmap;
 
 /// Render basemap tiles into `pixmap` using exact inverse view-projection ray intersection
@@ -32,7 +32,16 @@ pub fn render_tiles_pass(
 
     let res_scale = viewport_scale(h as f64);
     let effective_zoom = (cam.zoom + res_scale.log2()).clamp(0.0, basemap.max_zoom as f64);
-    let coords = visible_tiles(cam.lon, cam.lat, effective_zoom, w, h, basemap.max_zoom);
+    let coords = visible_tiles_for_camera(
+        cam.lon,
+        cam.lat,
+        effective_zoom,
+        cam.pitch,
+        cam.bearing,
+        w,
+        h,
+        basemap.max_zoom,
+    );
     let mut loaded: HashMap<TileCoord, Arc<RgbaImage>> = HashMap::new();
     for coord in coords {
         let lookup = match rt {

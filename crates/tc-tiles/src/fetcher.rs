@@ -122,33 +122,44 @@ impl TileManager {
             .replace("{x}", &coord.x.to_string())
             .replace("{y}", &coord.y.to_string());
 
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| TileError::Http(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(TileError::Http(format!("HTTP {}", resp.status())));
+        let mut last_err = TileError::Http("unknown".into());
+        for attempt in 0..3 {
+            let res = self.http.get(&url).send().await;
+            match res {
+                Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+                    Ok(bytes) => {
+                        if !is_valid_image_bytes(&bytes) {
+                            last_err = TileError::InvalidImage;
+                        } else {
+                            let decoded = image::load_from_memory(&bytes)?.to_rgba8();
+                            let _ = self.cache.put(basemap.id, coord, &bytes);
+                            let arc = Arc::new(decoded);
+                            self.mem
+                                .lock()
+                                .unwrap()
+                                .put((basemap.id.to_string(), coord), arc.clone());
+                            return Ok(arc);
+                        }
+                    }
+                    Err(e) => last_err = TileError::Http(e.to_string()),
+                },
+                Ok(resp) => last_err = TileError::Http(format!("HTTP {}", resp.status())),
+                Err(e) => last_err = TileError::Http(e.to_string()),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(250 * (attempt + 1) as u64)).await;
+            }
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| TileError::Http(e.to_string()))?;
+        Err(last_err)
+    }
 
-        if !is_valid_image_bytes(&bytes) {
-            return Err(TileError::InvalidImage);
-        }
+    pub fn cache_size_bytes(&self) -> u64 {
+        self.cache.total_bytes()
+    }
 
-        let decoded = image::load_from_memory(&bytes)?.to_rgba8();
-        let _ = self.cache.put(basemap.id, coord, &bytes);
-        let arc = Arc::new(decoded);
-        self.mem
-            .lock()
-            .unwrap()
-            .put((basemap.id.to_string(), coord), arc.clone());
-        Ok(arc)
+    pub fn clear_cache(&self) -> Result<u64, TileError> {
+        self.mem.lock().unwrap().clear();
+        self.cache.clear()
     }
 
     /// Block until all requested tiles are fetched/decoded (or timeout elapses).

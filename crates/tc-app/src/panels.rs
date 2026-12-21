@@ -394,6 +394,19 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         );
                     }
                 });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(format!("Cache: {:.1} MB", app.cached_tile_mb)).small().weak());
+                if ui.small_button("Clear Cache").clicked() {
+                    match app.tiles.clear_cache() {
+                        Ok(freed) => {
+                            let freed_mb = freed as f64 / (1024.0 * 1024.0);
+                            app.cached_tile_mb = 0.0;
+                            app.status_msg = format!("Cleared {freed_mb:.1} MB tile cache");
+                        }
+                        Err(e) => app.status_msg = format!("Clear cache failed: {e}"),
+                    }
+                }
+            });
 
             ui.separator();
             ui.heading("Camera");

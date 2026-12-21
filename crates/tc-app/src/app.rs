@@ -62,6 +62,8 @@ pub struct TerraCraftApp {
     pub hover_preview_query: Option<String>,
     pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
     pub dragging_layer_idx: Option<usize>,
+    pub cached_tile_mb: f64,
+    pub last_cache_check: Instant,
 }
 
 impl TerraCraftApp {
@@ -74,6 +76,7 @@ impl TerraCraftApp {
             DiskTileCache::new(cache_dir.join("tiles"), 2048 * 1024 * 1024),
             4,
         );
+        let cached_tile_mb = tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
         let search_client = SearchClient::new(cache_dir.join("geo"));
         let wgpu_state = cc.wgpu_render_state.as_ref().expect("wgpu render state");
         let renderer = SceneRenderer::new(
@@ -127,6 +130,8 @@ impl TerraCraftApp {
             hover_preview_query: None,
             hover_preview_rings: Arc::new(Mutex::new(None)),
             dragging_layer_idx: None,
+            cached_tile_mb,
+            last_cache_check: Instant::now(),
         }
     }
 
@@ -510,6 +515,11 @@ impl eframe::App for TerraCraftApp {
                 let _ = write_autosave(p, &self.project);
                 self.last_autosave = now;
             }
+        }
+        // Refresh cached tile folder size every 4 seconds (avoid per-frame disk walk)
+        if now.duration_since(self.last_cache_check) >= Duration::from_secs(4) {
+            self.cached_tile_mb = self.tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
+            self.last_cache_check = now;
         }
 
         // Hotkeys
