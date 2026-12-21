@@ -1,0 +1,263 @@
+use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
+use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
+use crate::tiles_pass::render_tiles_pass;
+use crate::vector_pass::render_vector_layers;
+use tc_anim::camera::CameraState;
+use tc_core::project::Scene;
+use tc_tiles::basemap::BasemapSpec;
+use tc_tiles::fetcher::TileManager;
+use tiny_skia::Pixmap;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenderConfig {
+    pub width: u32,
+    pub height: u32,
+    pub draft: bool,
+}
+
+const FULLSCREEN_WGSL: &str = r#"
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>(3.0, -1.0),
+        vec2<f32>(-1.0, 3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@group(0) @binding(0) var frame_tex: texture_2d<f32>;
+@group(0) @binding(1) var frame_samp: sampler;
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let dims = vec2<f32>(textureDimensions(frame_tex));
+    let uv = pos.xy / dims;
+    return textureSample(frame_tex, frame_samp, uv);
+}
+"#;
+
+pub struct SceneRenderer {
+    pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    assets: AnchorAssets,
+    upload_tex: Option<(wgpu::Texture, u32, u32)>,
+}
+
+impl SceneRenderer {
+    pub fn new(device: &wgpu::Device, _queue: &wgpu::Queue, target_format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("TerraCraft Fullscreen Shader"),
+            source: wgpu::ShaderSource::Wgsl(FULLSCREEN_WGSL.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("Frame Bind Group Layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Frame Pipeline Layout"),
+            bind_group_layouts: &[&bind_group_layout],
+            push_constant_ranges: &[],
+        });
+
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Frame Pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            assets: AnchorAssets::new(),
+            upload_tex: None,
+        }
+    }
+
+    pub fn compose_pixmap(
+        &mut self,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        rt: Option<&tokio::runtime::Handle>,
+        cfg: RenderConfig,
+    ) -> Pixmap {
+        let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
+        render_tiles_pass(&mut pixmap, cam, basemap, tiles, rt, cfg.draft);
+        render_vector_layers(&mut pixmap, cam, &scene.layers, time_s);
+        render_anchor_layers(&mut pixmap, cam, &scene.layers, time_s, &mut self.assets);
+        pixmap
+    }
+
+    pub fn render_to_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        pixmap: &Pixmap,
+    ) {
+        let w = pixmap.width();
+        let h = pixmap.height();
+        let needs_new = self
+            .upload_tex
+            .as_ref()
+            .map(|(_, tw, th)| *tw != w || *th != h)
+            .unwrap_or(true);
+        if needs_new {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Frame Upload Texture"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            self.upload_tex = Some((tex, w, h));
+        }
+
+        let (tex, _, _) = self.upload_tex.as_ref().unwrap();
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixmap.data(),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(w * 4),
+                rows_per_image: Some(h),
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Frame Bind Group"),
+            layout: &self.bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Frame Composite Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    pub fn render_rgba_bytes(
+        &mut self,
+        ctx: &GpuContext,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        cfg: RenderConfig,
+    ) -> Result<Vec<u8>, RenderError> {
+        let pixmap = self.compose_pixmap(scene, time_s, cam, basemap, tiles, None, cfg);
+        let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("Offscreen Export Texture"),
+            size: wgpu::Extent3d {
+                width: cfg.width,
+                height: cfg.height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Export Render Encoder"),
+        });
+        self.render_to_view(&ctx.device, &ctx.queue, &mut encoder, &out_view, &pixmap);
+        ctx.queue.submit(Some(encoder.finish()));
+        read_texture_rgba(&ctx.device, &ctx.queue, &out_tex, cfg.width, cfg.height)
+    }
+}

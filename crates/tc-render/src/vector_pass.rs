@@ -1,0 +1,299 @@
+use tc_anim::anchor::{camera_view_proj, lonlat_to_local_world, project_world_point};
+use tc_anim::camera::CameraState;
+use tc_core::project::{Layer, LayerKind, PolygonStyle, RouteStyle};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+};
+
+pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, layers: &[Layer], time_s: f64) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let vp = camera_view_proj(cam, w, h);
+
+    for layer in layers {
+        if !layer.visible || time_s < layer.in_s || time_s > layer.out_s {
+            continue;
+        }
+        match &layer.kind {
+            LayerKind::Polygon {
+                rings,
+                style,
+                draw_on_s,
+            } => {
+                let progress = draw_on_progress(time_s, *draw_on_s);
+                draw_polygon_layer(pixmap, cam, vp, rings, style, progress);
+            }
+            LayerKind::Route {
+                points,
+                style,
+                draw_on_s,
+                curved_arc,
+            } => {
+                let progress = draw_on_progress(time_s, *draw_on_s);
+                draw_route_layer(pixmap, cam, vp, points, style, progress, *curved_arc);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn draw_on_progress(time_s: f64, draw_on_s: Option<(f64, f64)>) -> f32 {
+    let Some((start, end)) = draw_on_s else {
+        return 1.0;
+    };
+    let span = (end - start).max(1e-6);
+    ((time_s - start) / span).clamp(0.0, 1.0) as f32
+}
+
+fn project_ring(
+    cam: &CameraState,
+    vp: glam::Mat4,
+    ring: &[[f64; 2]],
+    w: f32,
+    h: f32,
+) -> Vec<(f32, f32)> {
+    ring.iter()
+        .filter_map(|pt| {
+            let world = lonlat_to_local_world(cam, pt[0], pt[1], 0.0);
+            project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
+        })
+        .collect()
+}
+
+fn draw_polygon_layer(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    vp: glam::Mat4,
+    rings: &[Vec<[f64; 2]>],
+    style: &PolygonStyle,
+    progress: f32,
+) {
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let projected: Vec<Vec<(f32, f32)>> = rings
+        .iter()
+        .map(|r| project_ring(cam, vp, r, w, h))
+        .filter(|r| r.len() >= 3)
+        .collect();
+    if projected.is_empty() {
+        return;
+    }
+
+    // Optional inverse mask dimming outside highlighted polygon.
+    if style.dim_outside > 0.001 {
+        let mut pb = PathBuilder::new();
+        // Outer full-screen rectangle (clockwise)
+        pb.move_to(0.0, 0.0);
+        pb.line_to(w, 0.0);
+        pb.line_to(w, h);
+        pb.line_to(0.0, h);
+        pb.close();
+        for ring in &projected {
+            pb.move_to(ring[0].0, ring[0].1);
+            for p in &ring[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            pb.close();
+        }
+        if let Some(mask_path) = pb.finish() {
+            let alpha = (style.dim_outside.clamp(0.0, 1.0) * 255.0) as u8;
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
+            paint.anti_alias = true;
+            pixmap.fill_path(&mask_path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+        }
+    }
+
+    // Polygon fill
+    if style.fill[3] > 0 {
+        let mut pb = PathBuilder::new();
+        for ring in &projected {
+            pb.move_to(ring[0].0, ring[0].1);
+            for p in &ring[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            pb.close();
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            let fill_a = ((style.fill[3] as f32) * progress) as u8;
+            paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+        }
+    }
+
+    // Glow + crisp outline stroke (supports draw-on trim)
+    for ring in &projected {
+        let trimmed = trim_points(ring, progress);
+        if trimmed.len() < 2 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        pb.move_to(trimmed[0].0, trimmed[0].1);
+        for p in &trimmed[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        if progress >= 0.999 {
+            pb.close();
+        }
+        let Some(path) = pb.finish() else { continue };
+
+        if style.glow > 0.5 {
+            let mut g_paint = Paint::default();
+            g_paint.set_color(Color::from_rgba8(style.stroke[0], style.stroke[1], style.stroke[2], 64));
+            g_paint.anti_alias = true;
+            let g_stroke = Stroke {
+                width: style.stroke_width + style.glow * 1.4,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
+        }
+
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            style.stroke[0],
+            style.stroke[1],
+            style.stroke[2],
+            style.stroke[3],
+        ));
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: style.stroke_width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_route_layer(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    vp: glam::Mat4,
+    points: &[[f64; 2]],
+    style: &RouteStyle,
+    progress: f32,
+    curved_arc: bool,
+) {
+    if points.len() < 2 || progress <= 0.001 {
+        return;
+    }
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+
+    let expanded = if curved_arc && points.len() == 2 {
+        sample_arc_points(points[0], points[1], 32)
+    } else {
+        points.iter().map(|p| (p[0], p[1], 0.0)).collect()
+    };
+
+    let proj: Vec<(f32, f32)> = expanded
+        .iter()
+        .filter_map(|&(lon, lat, elev)| {
+            let world = lonlat_to_local_world(cam, lon, lat, elev);
+            project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
+        })
+        .collect();
+
+    let trimmed = trim_points(&proj, progress);
+    if trimmed.len() < 2 {
+        return;
+    }
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(trimmed[0].0, trimmed[0].1);
+    for p in &trimmed[1..] {
+        pb.line_to(p.0, p.1);
+    }
+    let Some(path) = pb.finish() else { return };
+
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        style.color[0],
+        style.color[1],
+        style.color[2],
+        style.color[3],
+    ));
+    paint.anti_alias = true;
+    let dash = if style.dashed {
+        StrokeDash::new(vec![style.width * 3.0, style.width * 2.0], 0.0)
+    } else {
+        None
+    };
+    let stroke = Stroke {
+        width: style.width,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        dash,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+
+    if style.arrow_head {
+        let a = trimmed[trimmed.len() - 2];
+        let b = trimmed[trimmed.len() - 1];
+        let ang = (b.1 - a.1).atan2(b.0 - a.0);
+        let len = (style.width * 3.5).max(10.0);
+        let p1 = (b.0 - len * (ang - 0.5).cos(), b.1 - len * (ang - 0.5).sin());
+        let p2 = (b.0 - len * (ang + 0.5).cos(), b.1 - len * (ang + 0.5).sin());
+        let mut ab = PathBuilder::new();
+        ab.move_to(b.0, b.1);
+        ab.line_to(p1.0, p1.1);
+        ab.line_to(p2.0, p2.1);
+        ab.close();
+        if let Some(arrow) = ab.finish() {
+            pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+fn sample_arc_points(a: [f64; 2], b: [f64; 2], steps: usize) -> Vec<(f64, f64, f64)> {
+    let dist = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+    let max_h = (dist * 8.0).clamp(20.0, 180.0);
+    (0..=steps)
+        .map(|i| {
+            let u = i as f64 / steps as f64;
+            let lon = a[0] + (b[0] - a[0]) * u;
+            let lat = a[1] + (b[1] - a[1]) * u;
+            let elev = (std::f64::consts::PI * u).sin() * max_h;
+            (lon, lat, elev)
+        })
+        .collect()
+}
+
+fn trim_points(pts: &[(f32, f32)], progress: f32) -> Vec<(f32, f32)> {
+    if progress >= 0.999 || pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut total = 0.0_f32;
+    let mut lens = Vec::with_capacity(pts.len() - 1);
+    for w in pts.windows(2) {
+        let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        lens.push(d);
+        total += d;
+    }
+    let target = total * progress.clamp(0.0, 1.0);
+    let mut out = vec![pts[0]];
+    let mut accum = 0.0;
+    for (i, &len) in lens.iter().enumerate() {
+        if accum + len <= target {
+            out.push(pts[i + 1]);
+            accum += len;
+        } else {
+            let u = if len > 1e-6 {
+                (target - accum) / len
+            } else {
+                0.0
+            };
+            let a = pts[i];
+            let b = pts[i + 1];
+            out.push((a.0 + (b.0 - a.0) * u, a.1 + (b.1 - a.1) * u));
+            break;
+        }
+    }
+    out
+}
