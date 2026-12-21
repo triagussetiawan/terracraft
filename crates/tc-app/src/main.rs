@@ -1,6 +1,7 @@
 mod app;
 mod audio_play;
 mod panels;
+mod timeline;
 mod viewport;
 
 use app::TerraCraftApp;

@@ -38,6 +38,7 @@ pub struct TerraCraftApp {
     pub history: HistoryStack,
     pub active_scene_idx: usize,
     pub selected_layer_idx: Option<usize>,
+    pub selected_kf_idx: Option<usize>,
     pub playhead_s: f64,
     pub playing: bool,
     pub last_tick: Instant,
@@ -90,6 +91,7 @@ impl TerraCraftApp {
             history: HistoryStack::new(40),
             active_scene_idx: 0,
             selected_layer_idx: None,
+            selected_kf_idx: None,
             playhead_s: 0.0,
             playing: false,
             last_tick: Instant::now(),
@@ -466,7 +468,7 @@ impl eframe::App for TerraCraftApp {
         panels::draw_top_bar(self, ctx);
         panels::draw_left_layers(self, ctx);
         panels::draw_right_inspector(self, ctx);
-        panels::draw_bottom_timeline(self, ctx);
+        crate::timeline::draw_bottom_timeline(self, ctx);
         panels::draw_export_modal(self, ctx);
 
         // Central interactive map viewport
