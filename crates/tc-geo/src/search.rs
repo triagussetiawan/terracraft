@@ -338,8 +338,42 @@ impl SearchClient {
                         .and_then(Value::as_str)
                         .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
                     let mut parsed = ImportResult::default();
-                    parse_geojson_geometry(geom, name, 0, &mut parsed);
-                    if let Some(feat) = parsed.features.into_iter().next() {
+                    parse_geojson_geometry(geom, name.clone(), 0, &mut parsed);
+
+                    // Merge all rings of a MultiPolygon so countries like France, Indonesia,
+                    // Japan, UK, and USA keep their mainland and all islands instead of only ring #0.
+                    let mut all_rings: Vec<Vec<[f64; 2]>> = Vec::new();
+                    let mut first_line: Option<Vec<[f64; 2]>> = None;
+                    for feat in parsed.features {
+                        match feat.geometry {
+                            crate::formats::GeoGeometry::Polygon(rings) => {
+                                // Keep only the outer ring (index 0) per polygon unless very simple
+                                if let Some(outer) = rings.into_iter().next() {
+                                    all_rings.push(outer);
+                                }
+                            }
+                            crate::formats::GeoGeometry::LineString(pts) => {
+                                if first_line.is_none() {
+                                    first_line = Some(pts);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    let merged = if !all_rings.is_empty() {
+                        Some(GeoFeature {
+                            name,
+                            geometry: crate::formats::GeoGeometry::Polygon(all_rings),
+                        })
+                    } else {
+                        first_line.map(|pts| GeoFeature {
+                            name,
+                            geometry: crate::formats::GeoGeometry::LineString(pts),
+                        })
+                    };
+
+                    if let Some(feat) = merged {
                         if let Some(parent) = cache_path.parent() {
                             let _ = fs::create_dir_all(parent);
                         }

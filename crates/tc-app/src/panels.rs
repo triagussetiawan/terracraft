@@ -386,8 +386,10 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     });
 
                     match &mut layer.kind {
-                        LayerKind::Polygon { style, .. } => {
-                            edit_polygon_style(ui, style);
+                        LayerKind::Polygon {
+                            style, draw_on_s, ..
+                        } => {
+                            edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
                         }
                         LayerKind::Route {
                             style, curved_arc, ..
@@ -428,10 +430,30 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
         });
 }
 
-fn edit_polygon_style(ui: &mut egui::Ui, style: &mut PolygonStyle) {
+fn edit_polygon_style(
+    ui: &mut egui::Ui,
+    style: &mut PolygonStyle,
+    draw_on_s: &mut Option<(f64, f64)>,
+    in_s: f64,
+    out_s: f64,
+) {
     ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).text("Stroke W"));
     ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).text("Glow"));
     ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).text("Dim Outside"));
+    let mut anim = draw_on_s.is_some();
+    if ui.checkbox(&mut anim, "Animate Draw-On").changed() {
+        if anim {
+            *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
+        } else {
+            *draw_on_s = None;
+        }
+    }
+    if let Some((ref mut ds, ref mut de)) = draw_on_s {
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(ds).speed(0.1).prefix("Draw In: "));
+            ui.add(egui::DragValue::new(de).speed(0.1).prefix("Out: "));
+        });
+    }
 }
 
 fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut bool) {

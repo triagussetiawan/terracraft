@@ -444,7 +444,7 @@ impl eframe::App for TerraCraftApp {
                 LayerKind::Polygon {
                     rings,
                     style: PolygonStyle::default(),
-                    draw_on_s: Some((0.0, dur.min(2.5))),
+                    draw_on_s: None,
                 },
             ));
             self.record_snapshot(prev);
