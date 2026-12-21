@@ -1,0 +1,356 @@
+use crate::formats::{parse_geojson_geometry, GeoError, GeoFeature, ImportResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+pub const USER_AGENT: &str = "TerraCraft/0.1 (local desktop map studio)";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchResult {
+    pub display_name: String,
+    pub lon: f64,
+    pub lat: f64,
+    /// `[min_lon, min_lat, max_lon, max_lat]`
+    pub bbox: Option<[f64; 4]>,
+    pub category: String,
+    pub osm_id: Option<String>,
+}
+
+/// Simple async rate limiter enforcing a minimum spacing between calls.
+#[derive(Clone)]
+pub struct RateLimiter {
+    min_interval: Duration,
+    last: Arc<Mutex<Option<Instant>>>,
+}
+
+impl RateLimiter {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub async fn acquire(&self) {
+        let mut guard = self.last.lock().await;
+        if let Some(prev) = *guard {
+            let elapsed = prev.elapsed();
+            if elapsed < self.min_interval {
+                tokio::time::sleep(self.min_interval - elapsed).await;
+            }
+        }
+        *guard = Some(Instant::now());
+    }
+}
+
+#[derive(Clone)]
+pub struct SearchClient {
+    cache_dir: PathBuf,
+    http: reqwest::Client,
+    nominatim_limiter: RateLimiter,
+}
+
+impl SearchClient {
+    pub fn new(cache_dir: PathBuf) -> Self {
+        let http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_default();
+        Self {
+            cache_dir,
+            http,
+            nominatim_limiter: RateLimiter::new(Duration::from_millis(1100)),
+        }
+    }
+
+    pub fn parse_photon_json(json: &str) -> Result<Vec<SearchResult>, GeoError> {
+        let val: Value = serde_json::from_str(json)?;
+        let mut results = Vec::new();
+        let Some(features) = val.get("features").and_then(Value::as_array) else {
+            return Ok(results);
+        };
+
+        for feat in features {
+            let coords = feat
+                .get("geometry")
+                .and_then(|g| g.get("coordinates"))
+                .and_then(Value::as_array);
+            let Some(coords) = coords else { continue };
+            if coords.len() < 2 {
+                continue;
+            }
+            let (Some(lon), Some(lat)) = (coords[0].as_f64(), coords[1].as_f64()) else {
+                continue;
+            };
+            if !lon.is_finite() || !lat.is_finite() {
+                continue;
+            }
+
+            let props = feat.get("properties");
+            let name = props
+                .and_then(|p| p.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let country = props
+                .and_then(|p| p.get("country"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let display_name = match (name.is_empty(), country.is_empty()) {
+                (false, false) if name != country => format!("{name}, {country}"),
+                (false, _) => name.to_string(),
+                _ => country.to_string(),
+            };
+            let category = props
+                .and_then(|p| p.get("osm_value").or_else(|| p.get("type")))
+                .and_then(Value::as_str)
+                .unwrap_or("place")
+                .to_string();
+            let osm_id = props.and_then(|p| p.get("osm_id")).map(|v| {
+                if let Some(s) = v.as_str() {
+                    s.to_string()
+                } else {
+                    v.to_string()
+                }
+            });
+
+            // Photon extent is [min_lon, max_lat, max_lon, min_lat]
+            let bbox = props
+                .and_then(|p| p.get("extent"))
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 4 {
+                        let w = arr[0].as_f64()?;
+                        let n = arr[1].as_f64()?;
+                        let e = arr[2].as_f64()?;
+                        let s = arr[3].as_f64()?;
+                        Some([w.min(e), s.min(n), w.max(e), s.max(n)])
+                    } else {
+                        None
+                    }
+                });
+
+            results.push(SearchResult {
+                display_name,
+                lon,
+                lat,
+                bbox,
+                category,
+                osm_id,
+            });
+        }
+
+        Ok(results)
+    }
+
+    pub fn parse_nominatim_json(json: &str) -> Result<Vec<SearchResult>, GeoError> {
+        let val: Value = serde_json::from_str(json)?;
+        let mut results = Vec::new();
+        let Some(items) = val.as_array() else {
+            return Ok(results);
+        };
+
+        for item in items {
+            let lat = item
+                .get("lat")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+            let lon = item
+                .get("lon")
+                .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()));
+            let (Some(lon), Some(lat)) = (lon, lat) else {
+                continue;
+            };
+            if !lon.is_finite() || !lat.is_finite() {
+                continue;
+            }
+            let display_name = item
+                .get("display_name")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let category = item
+                .get("type")
+                .or_else(|| item.get("class"))
+                .and_then(Value::as_str)
+                .unwrap_or("place")
+                .to_string();
+            let osm_id = item.get("osm_id").map(|v| {
+                if let Some(s) = v.as_str() {
+                    s.to_string()
+                } else {
+                    v.to_string()
+                }
+            });
+
+            // Nominatim boundingbox is [south, north, west, east] as strings
+            let bbox = item
+                .get("boundingbox")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 4 {
+                        let s = arr[0].as_str()?.parse::<f64>().ok()?;
+                        let n = arr[1].as_str()?.parse::<f64>().ok()?;
+                        let w = arr[2].as_str()?.parse::<f64>().ok()?;
+                        let e = arr[3].as_str()?.parse::<f64>().ok()?;
+                        Some([w.min(e), s.min(n), w.max(e), s.max(n)])
+                    } else {
+                        None
+                    }
+                });
+
+            results.push(SearchResult {
+                display_name,
+                lon,
+                lat,
+                bbox,
+                category,
+                osm_id,
+            });
+        }
+        Ok(results)
+    }
+
+    pub fn read_search_cache(&self, query: &str) -> Option<Vec<SearchResult>> {
+        let path = self.cache_file("search", query);
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn write_search_cache(&self, query: &str, results: &[SearchResult]) {
+        let path = self.cache_file("search", query);
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(results) {
+            let _ = fs::write(path, bytes);
+        }
+    }
+
+    pub async fn search(&self, query: &str) -> Result<Vec<SearchResult>, GeoError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(cached) = self.read_search_cache(trimmed) {
+            return Ok(cached);
+        }
+
+        // Photon primary (fast autocomplete)
+        let photon_resp = self
+            .http
+            .get("https://photon.komoot.io/api/")
+            .query(&[("q", trimmed), ("limit", "8")])
+            .send()
+            .await;
+
+        if let Ok(resp) = photon_resp {
+            if resp.status().is_success() {
+                if let Ok(text) = resp.text().await {
+                    if let Ok(parsed) = Self::parse_photon_json(&text) {
+                        if !parsed.is_empty() {
+                            self.write_search_cache(trimmed, &parsed);
+                            return Ok(parsed);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Nominatim fallback
+        self.nominatim_limiter.acquire().await;
+        let text = self
+            .http
+            .get("https://nominatim.openstreetmap.org/search")
+            .query(&[
+                ("q", trimmed),
+                ("format", "jsonv2"),
+                ("limit", "6"),
+            ])
+            .send()
+            .await
+            .map_err(|e| GeoError::Http(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| GeoError::Http(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| GeoError::Http(e.to_string()))?;
+
+        let parsed = Self::parse_nominatim_json(&text)?;
+        self.write_search_cache(trimmed, &parsed);
+        Ok(parsed)
+    }
+
+    pub async fn fetch_boundary_geojson(&self, query: &str) -> Result<Option<GeoFeature>, GeoError> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let cache_path = self.cache_file("boundary", trimmed);
+        if let Ok(bytes) = fs::read(&cache_path) {
+            if let Ok(feat) = serde_json::from_slice::<GeoFeature>(&bytes) {
+                return Ok(Some(feat));
+            }
+        }
+
+        self.nominatim_limiter.acquire().await;
+        let text = self
+            .http
+            .get("https://nominatim.openstreetmap.org/search")
+            .query(&[
+                ("q", trimmed),
+                ("format", "jsonv2"),
+                ("polygon_geojson", "1"),
+                ("limit", "3"),
+            ])
+            .send()
+            .await
+            .map_err(|e| GeoError::Http(e.to_string()))?
+            .error_for_status()
+            .map_err(|e| GeoError::Http(e.to_string()))?
+            .text()
+            .await
+            .map_err(|e| GeoError::Http(e.to_string()))?;
+
+        let val: Value = serde_json::from_str(&text)?;
+        let Some(items) = val.as_array() else {
+            return Ok(None);
+        };
+        for item in items {
+            if let Some(geom) = item.get("geojson") {
+                let gtype = geom.get("type").and_then(Value::as_str).unwrap_or("");
+                if gtype == "Polygon" || gtype == "MultiPolygon" || gtype == "LineString" {
+                    let name = item
+                        .get("display_name")
+                        .and_then(Value::as_str)
+                        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
+                    let mut parsed = ImportResult::default();
+                    parse_geojson_geometry(geom, name, 0, &mut parsed);
+                    if let Some(feat) = parsed.features.into_iter().next() {
+                        if let Some(parent) = cache_path.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        if let Ok(bytes) = serde_json::to_vec(&feat) {
+                            let _ = fs::write(&cache_path, bytes);
+                        }
+                        return Ok(Some(feat));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn cache_file(&self, bucket: &str, query: &str) -> PathBuf {
+        let key: String = query
+            .trim()
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        self.cache_dir.join(bucket).join(format!("{key}.json"))
+    }
+}
