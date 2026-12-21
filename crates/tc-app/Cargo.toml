@@ -1,0 +1,24 @@
+[package]
+name = "tc-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "terracraft"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "wayland", "x11"] }
+egui = "0.31"
+rfd = "0.15"
+rodio = { version = "0.20", default-features = false, features = ["symphonia-wav", "symphonia-mp3", "symphonia-vorbis"] }
+tc-anim = { path = "../tc-anim" }
+tc-audio = { path = "../tc-audio" }
+tc-core = { path = "../tc-core" }
+tc-export = { path = "../tc-export" }
+tc-geo = { path = "../tc-geo" }
+tc-render = { path = "../tc-render" }
+tc-tiles = { path = "../tc-tiles" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid.workspace = true
+wgpu = "24"

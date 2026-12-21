@@ -6,6 +6,9 @@ members = [
     "crates/tc-tiles",
     "crates/tc-anim",
     "crates/tc-audio",
+    "crates/tc-render",
+    "crates/tc-export",
+    "crates/tc-app",
 ]
 
 [workspace.package]
