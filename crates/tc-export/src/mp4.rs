@@ -153,7 +153,9 @@ pub async fn export_project_mp4(
             let cam = evaluate_camera(&scene.camera_keyframes, t);
 
             if settings.fetch_online_tiles {
-                let coords = visible_tiles(cam.lon, cam.lat, cam.zoom, w, h, basemap.max_zoom);
+                let rs = tc_anim::anchor::viewport_scale(h as f64);
+                let eff_zoom = (cam.zoom + rs.log2()).clamp(0.0, basemap.max_zoom as f64);
+                let coords = visible_tiles(cam.lon, cam.lat, eff_zoom, w, h, basemap.max_zoom);
                 let _ = tiles
                     .ensure_tiles_for_view(basemap, &coords, settings.wait_for_tiles_timeout)
                     .await;

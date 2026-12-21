@@ -45,20 +45,41 @@ pub struct AnchorScreenTransform {
     pub depth: f32,
 }
 
-/// World pixels per full Mercator globe at given zoom (256 * 2^zoom matches standard raster tiles).
+/// Logical reference viewport height used so framing, text, borders, and zoom look
+/// 100% identical between the preview window (~640px tall) and 1080x1920 / 4K exports.
+pub const REF_VIEWPORT_HEIGHT: f64 = 640.0;
+
+/// Scale multiplier mapping logical reference pixels to actual render target pixels.
+pub fn viewport_scale(height_px: f64) -> f64 {
+    (height_px.max(1.0)) / REF_VIEWPORT_HEIGHT
+}
+
+/// World pixels per full Mercator globe at given zoom (logical reference resolution).
 pub fn world_pixels(zoom: f64) -> f64 {
     256.0 * 2.0_f64.powf(zoom.max(0.0))
 }
 
 /// Convert `(lon, lat, height)` into right-handed local world coordinates centered at camera `(cam.lon, cam.lat)`.
 /// Axes: `+X` east (screen right), `+Y` north (screen up when pitch=0, bearing=0), `+Z` up toward sky.
+/// Note: callers that know the actual render height should multiply coordinates by `viewport_scale(height)`
+/// via `lonlat_to_local_world_scaled` so preview and export match pixel-for-pixel.
 pub fn lonlat_to_local_world(cam: &CameraState, lon: f64, lat: f64, height_px: f64) -> Vec3 {
-    let scale = world_pixels(cam.zoom);
+    lonlat_to_local_world_scaled(cam, lon, lat, height_px, 1.0)
+}
+
+pub fn lonlat_to_local_world_scaled(
+    cam: &CameraState,
+    lon: f64,
+    lat: f64,
+    height_px: f64,
+    res_scale: f64,
+) -> Vec3 {
+    let scale = world_pixels(cam.zoom) * res_scale;
     let (_, cy) = lonlat_to_mercator(cam.lon, cam.lat);
     let (_, py) = lonlat_to_mercator(lon, lat);
     let dx = (shortest_lon_delta(cam.lon, lon) / 360.0) * scale;
     let dy = (cy - py) * scale;
-    Vec3::new(dx as f32, dy as f32, height_px as f32)
+    Vec3::new(dx as f32, dy as f32, (height_px * res_scale) as f32)
 }
 
 /// Build view-projection matrix mapping right-handed local map world space `(east, north, up)` to clip space.
@@ -118,10 +139,11 @@ pub fn project_anchor(
     height: f32,
 ) -> Option<AnchorScreenTransform> {
     let vp = camera_view_proj(cam, width, height);
-    let p = lonlat_to_local_world(cam, anchor.lon, anchor.lat, anchor.height);
+    let res_scale = viewport_scale(height as f64);
+    let p = lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, anchor.height, res_scale);
     let (screen_pos, depth) = project_world_point(vp, p, width, height)?;
 
-    // Estimate perspective scale factor using 1-unit east offset.
+    // Estimate perspective scale factor using 10-unit east offset (includes res_scale automatically).
     let scale = if let Some((px, _)) = project_world_point(vp, p + Vec3::X * 10.0, width, height) {
         (px.distance(screen_pos) / 10.0).clamp(0.15, 5.0)
     } else {

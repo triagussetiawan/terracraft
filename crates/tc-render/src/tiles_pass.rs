@@ -2,7 +2,7 @@ use glam::{Mat4, Vec4};
 use image::RgbaImage;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tc_anim::anchor::{camera_view_proj, world_pixels};
+use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_geo::projection::lonlat_to_mercator;
 use tc_tiles::basemap::BasemapSpec;
@@ -30,7 +30,9 @@ pub fn render_tiles_pass(
     };
     pixmap.fill(bg);
 
-    let coords = visible_tiles(cam.lon, cam.lat, cam.zoom, w, h, basemap.max_zoom);
+    let res_scale = viewport_scale(h as f64);
+    let effective_zoom = (cam.zoom + res_scale.log2()).clamp(0.0, basemap.max_zoom as f64);
+    let coords = visible_tiles(cam.lon, cam.lat, effective_zoom, w, h, basemap.max_zoom);
     let mut loaded: HashMap<TileCoord, Arc<RgbaImage>> = HashMap::new();
     for coord in coords {
         let lookup = match rt {
@@ -51,10 +53,10 @@ pub fn render_tiles_pass(
         return;
     }
 
-    let z_target = cam.zoom.round().clamp(0.0, basemap.max_zoom as f64) as u8;
+    let z_target = effective_zoom.round().clamp(0.0, basemap.max_zoom as f64) as u8;
     let vp = camera_view_proj(cam, w as f32, h as f32);
     let inv_vp = vp.inverse();
-    let world_px = world_pixels(cam.zoom);
+    let world_px = world_pixels(cam.zoom) * res_scale;
     let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
 
     let stride = if draft { 2u32 } else { 1u32 };

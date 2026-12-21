@@ -3,7 +3,7 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, sample_path_at};
+use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, sample_path_at, viewport_scale};
 use tc_anim::camera::CameraState;
 use tc_core::project::{Anchor, Layer, LayerKind, TextStyle};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
@@ -72,6 +72,7 @@ pub fn render_anchor_layers(
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
+    let rs = viewport_scale(h as f64) as f32;
 
     for layer in layers {
         if !layer.visible || time_s < layer.in_s || time_s > layer.out_s {
@@ -114,24 +115,24 @@ pub fn render_anchor_layers(
                 let eff = override_anchor(anchor);
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let s = tx.scale * kf_scale * zs;
-                    let r = (*radius_px * s).clamp(2.0, 128.0);
+                    let s = tx.scale * kf_scale * zs * rs;
+                    let r = (*radius_px * s).clamp(2.0, 256.0 * rs);
                     let mut col = *color;
                     col[3] = (col[3] as f32 * kf_alpha) as u8;
                     draw_pin(pixmap, tx.screen_pos.x, tx.screen_pos.y, r, col);
-                    if !label.is_empty() && s > 0.08 {
+                    if !label.is_empty() && s > 0.08 * rs {
                         let style = TextStyle {
                             color: [255, 255, 255, (255.0 * kf_alpha) as u8],
-                            font_size: (24.0 * s).clamp(4.0, 160.0),
+                            font_size: (24.0 * s).clamp(4.0, 320.0 * rs),
                             stroke_color: [0, 0, 0, (220.0 * kf_alpha) as u8],
-                            stroke_width: 3.0,
+                            stroke_width: 3.0 * rs,
                         };
                         draw_text(
                             pixmap,
                             assets.font.as_ref(),
                             label,
                             tx.screen_pos.x,
-                            tx.screen_pos.y - r - 6.0 * s.min(1.5),
+                            tx.screen_pos.y - r - 6.0 * s.min(1.5 * rs),
                             &style,
                         );
                     }
@@ -145,12 +146,14 @@ pub fn render_anchor_layers(
                 let eff = override_anchor(anchor);
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let fs = style.font_size * tx.scale * kf_scale * zs;
-                    // Real 3D fly-through feel: hide smoothly when zoomed too far out (<3px)
-                    // or when camera flies right through/past the floating label (>900px)
-                    if fs >= 3.0 && fs <= 1200.0 {
-                        let near_fade = if fs > 650.0 {
-                            (1.0 - (fs - 650.0) / 550.0).clamp(0.0, 1.0)
+                    let fs = style.font_size * tx.scale * kf_scale * zs * rs;
+                    // Real 3D fly-through feel: hide smoothly when zoomed too far out
+                    // or when camera flies right through/past the floating label
+                    let max_fs = 1200.0 * rs;
+                    let fade_start = 650.0 * rs;
+                    if fs >= 3.0 && fs <= max_fs {
+                        let near_fade = if fs > fade_start {
+                            (1.0 - (fs - fade_start) / (max_fs - fade_start)).clamp(0.0, 1.0)
                         } else {
                             1.0
                         };
@@ -194,8 +197,8 @@ pub fn render_anchor_layers(
                     project_anchor(cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
                 ) {
-                    let dw = (*width_px * tx.scale * kf_scale * zs).max(1.0);
-                    let dh = (*height_px * tx.scale * kf_scale * zs).max(1.0);
+                    let dw = (*width_px * tx.scale * kf_scale * zs * rs).max(1.0);
+                    let dh = (*height_px * tx.scale * kf_scale * zs * rs).max(1.0);
                     blit_image_rotated(
                         pixmap,
                         &img,

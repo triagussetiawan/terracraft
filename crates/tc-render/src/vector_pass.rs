@@ -1,4 +1,6 @@
-use tc_anim::anchor::{camera_view_proj, lonlat_to_local_world, project_world_point};
+use tc_anim::anchor::{
+    camera_view_proj, lonlat_to_local_world_scaled, project_world_point, viewport_scale,
+};
 use tc_anim::camera::CameraState;
 use tc_core::project::{Layer, LayerKind, PolygonStyle, RouteStyle};
 use tiny_skia::{
@@ -52,9 +54,10 @@ fn project_ring(
     w: f32,
     h: f32,
 ) -> Vec<(f32, f32)> {
+    let rs = viewport_scale(h as f64);
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(ring.len().min(512));
     for pt in ring {
-        let world = lonlat_to_local_world(cam, pt[0], pt[1], 0.0);
+        let world = lonlat_to_local_world_scaled(cam, pt[0], pt[1], 0.0, rs);
         if let Some((sp, _)) = project_world_point(vp, world, w, h) {
             if let Some(&prev) = out.last() {
                 let dx = sp.x - prev.0;
@@ -92,7 +95,10 @@ fn draw_polygon_layer(
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
-    let pad = (style.stroke_width + style.glow * 2.0 + 16.0).max(24.0);
+    let rs = viewport_scale(h as f64) as f32;
+    let stroke_w = style.stroke_width * rs;
+    let glow_w = style.glow * rs;
+    let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
     let projected: Vec<Vec<(f32, f32)>> = rings
         .iter()
         .map(|r| project_ring(cam, vp, r, w, h))
@@ -167,7 +173,7 @@ fn draw_polygon_layer(
             g_paint.set_color(Color::from_rgba8(style.stroke[0], style.stroke[1], style.stroke[2], 64));
             g_paint.anti_alias = true;
             let g_stroke = Stroke {
-                width: style.stroke_width + style.glow * 1.4,
+                width: stroke_w + glow_w * 1.4,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -184,7 +190,7 @@ fn draw_polygon_layer(
         ));
         paint.anti_alias = true;
         let stroke = Stroke {
-            width: style.stroke_width,
+            width: stroke_w,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()
@@ -207,6 +213,9 @@ fn draw_route_layer(
     }
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
+    let rs = viewport_scale(h as f64);
+    let rsf = rs as f32;
+    let route_w = style.width * rsf;
 
     let expanded = if curved_arc && points.len() == 2 {
         sample_arc_points(points[0], points[1], 32)
@@ -217,7 +226,7 @@ fn draw_route_layer(
     let proj: Vec<(f32, f32)> = expanded
         .iter()
         .filter_map(|&(lon, lat, elev)| {
-            let world = lonlat_to_local_world(cam, lon, lat, elev);
+            let world = lonlat_to_local_world_scaled(cam, lon, lat, elev, rs);
             project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
         })
         .collect();
@@ -243,12 +252,12 @@ fn draw_route_layer(
     ));
     paint.anti_alias = true;
     let dash = if style.dashed {
-        StrokeDash::new(vec![style.width * 3.0, style.width * 2.0], 0.0)
+        StrokeDash::new(vec![route_w * 3.0, route_w * 2.0], 0.0)
     } else {
         None
     };
     let stroke = Stroke {
-        width: style.width,
+        width: route_w,
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         dash,
@@ -260,7 +269,7 @@ fn draw_route_layer(
         let a = trimmed[trimmed.len() - 2];
         let b = trimmed[trimmed.len() - 1];
         let ang = (b.1 - a.1).atan2(b.0 - a.0);
-        let len = (style.width * 3.5).max(10.0);
+        let len = (route_w * 3.5).max(10.0 * rsf);
         let p1 = (b.0 - len * (ang - 0.5).cos(), b.1 - len * (ang - 0.5).sin());
         let p2 = (b.0 - len * (ang + 0.5).cos(), b.1 - len * (ang + 0.5).sin());
         let mut ab = PathBuilder::new();

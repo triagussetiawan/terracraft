@@ -1,5 +1,5 @@
 use eframe::egui;
-use tc_anim::anchor::{camera_view_proj, world_pixels};
+use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_geo::projection::{lonlat_to_mercator, mercator_to_lonlat, wrap_lon, MAX_MERCATOR_LAT};
 
@@ -35,7 +35,7 @@ pub fn handle_viewport_interactions(
         DrawTool::Navigate => {
             if response.dragged_by(egui::PointerButton::Primary) {
                 let d = response.drag_delta();
-                let wp = world_pixels(cam.zoom);
+                let wp = world_pixels(cam.zoom) * viewport_scale(rect.height() as f64);
                 let br = (cam.bearing as f64).to_radians();
                 let dx_local = (-d.x as f64) * br.cos() - (-d.y as f64) * br.sin();
                 let dy_local = (-d.x as f64) * br.sin() + (-d.y as f64) * br.cos();
@@ -100,7 +100,7 @@ pub fn screen_to_lonlat(pos: egui::Pos2, rect: egui::Rect, cam: &CameraState) ->
         return None;
     }
     let hit = a + (b - a) * t;
-    let wp = world_pixels(cam.zoom);
+    let wp = world_pixels(cam.zoom) * viewport_scale(h as f64);
     let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
     let mx = (cam_mx + hit.x as f64 / wp).rem_euclid(1.0);
     let my = (cam_my - hit.y as f64 / wp).clamp(0.01, 0.99);
