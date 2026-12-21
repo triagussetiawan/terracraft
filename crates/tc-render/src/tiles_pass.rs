@@ -80,10 +80,8 @@ pub fn render_tiles_pass(
             };
 
             let mx = (cam_mx + wx as f64 / world_px).rem_euclid(1.0);
-            let my = cam_my - wy as f64 / world_px;
-            if !(0.0..1.0).contains(&my) {
-                continue;
-            }
+            // Clamp at polar Mercator edge (±85.05°) instead of cutting off sharply into flat background
+            let my = (cam_my - wy as f64 / world_px).clamp(0.0005, 0.9995);
 
             let Some(rgba) = sample_loaded_tile(&loaded, z_target, mx, my) else {
                 continue;
