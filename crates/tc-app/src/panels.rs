@@ -442,7 +442,7 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 ui.label("Color:");
                                 ui.color_edit_button_srgba_unmultiplied(&mut style.color);
                             });
-                            ui.add(egui::Slider::new(&mut style.font_size, 12.0..=96.0).text("Size"));
+                            ui.add(egui::Slider::new(&mut style.font_size, 8.0..=400.0).text("Size"));
                             edit_anchor(ui, anchor, cam.zoom);
                         }
                         LayerKind::Pin {

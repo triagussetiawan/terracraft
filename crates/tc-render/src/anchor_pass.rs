@@ -97,7 +97,8 @@ pub fn render_anchor_layers(
         let zoom_scale = |a: &Anchor| -> f32 {
             if a.scale_with_zoom {
                 let rz = a.ref_zoom.unwrap_or(6.0);
-                (2.0_f64.powf(cam.zoom - rz) as f32).clamp(0.05, 16.0)
+                // Unclamped exponential scale so zooming in flies right past giant floating labels
+                (2.0_f64.powf(cam.zoom - rz) as f32).clamp(0.01, 256.0)
             } else {
                 1.0
             }
@@ -144,10 +145,17 @@ pub fn render_anchor_layers(
                 let eff = override_anchor(anchor);
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let fs = (style.font_size * tx.scale * kf_scale * zs).clamp(2.0, 360.0);
-                    if fs >= 3.0 {
+                    let fs = style.font_size * tx.scale * kf_scale * zs;
+                    // Real 3D fly-through feel: hide smoothly when zoomed too far out (<3px)
+                    // or when camera flies right through/past the floating label (>900px)
+                    if fs >= 3.0 && fs <= 1200.0 {
+                        let near_fade = if fs > 650.0 {
+                            (1.0 - (fs - 650.0) / 550.0).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        };
                         let mut c = style.color;
-                        c[3] = (c[3] as f32 * kf_alpha) as u8;
+                        c[3] = (c[3] as f32 * kf_alpha * near_fade) as u8;
                         let scaled = TextStyle {
                             color: c,
                             font_size: fs,
