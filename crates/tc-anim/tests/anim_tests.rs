@@ -118,3 +118,41 @@ fn follow_path_heading_tracks_east_and_north_segments() {
     let (_, h_north) = sample_path_at(&pts, 0.75);
     assert!((h_north - (-std::f64::consts::FRAC_PI_2)).abs() < 0.05, "expected north ~-pi/2, got {h_north}");
 }
+
+#[test]
+fn cardinal_directions_project_east_right_and_north_up() {
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let proj = |lon: f64, lat: f64| {
+        project_anchor(
+            &cam,
+            &Anchor {
+                lon,
+                lat,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+            },
+            None,
+            1080.0,
+            1920.0,
+        )
+        .expect("visible")
+        .screen_pos
+    };
+    let east = proj(116.5, 0.0);
+    let west = proj(112.5, 0.0);
+    let north = proj(114.5, 2.0);
+    let south = proj(114.5, -2.0);
+
+    assert!(east.x > 540.0, "east should be right of center, got {east:?}");
+    assert!(west.x < 540.0, "west should be left of center, got {west:?}");
+    assert!(north.y < 960.0, "north should be above center, got {north:?}");
+    assert!(south.y > 960.0, "south should be below center, got {south:?}");
+}

@@ -17,18 +17,18 @@ pub fn world_pixels(zoom: f64) -> f64 {
     256.0 * 2.0_f64.powf(zoom.max(0.0))
 }
 
-/// Convert `(lon, lat, height)` into local world coordinates centered at camera `(cam.lon, cam.lat)`.
-/// Axes: `+X` east, `+Y` south (screen down when pitch=0, bearing=0), `+Z` up toward sky.
+/// Convert `(lon, lat, height)` into right-handed local world coordinates centered at camera `(cam.lon, cam.lat)`.
+/// Axes: `+X` east (screen right), `+Y` north (screen up when pitch=0, bearing=0), `+Z` up toward sky.
 pub fn lonlat_to_local_world(cam: &CameraState, lon: f64, lat: f64, height_px: f64) -> Vec3 {
     let scale = world_pixels(cam.zoom);
     let (_, cy) = lonlat_to_mercator(cam.lon, cam.lat);
     let (_, py) = lonlat_to_mercator(lon, lat);
     let dx = (shortest_lon_delta(cam.lon, lon) / 360.0) * scale;
-    let dy = (py - cy) * scale;
+    let dy = (cy - py) * scale;
     Vec3::new(dx as f32, dy as f32, height_px as f32)
 }
 
-/// Build view-projection matrix mapping local map world space `(east, south, up)` to clip space.
+/// Build view-projection matrix mapping right-handed local map world space `(east, north, up)` to clip space.
 pub fn camera_view_proj(cam: &CameraState, width: f32, height: f32) -> Mat4 {
     let aspect = (width / height.max(1.0)).max(0.01);
     let fov_rad = (cam.fov as f32).clamp(15.0, 90.0).to_radians();
@@ -39,16 +39,16 @@ pub fn camera_view_proj(cam: &CameraState, width: f32, height: f32) -> Mat4 {
     let roll_rad = (cam.roll as f32).to_radians();
 
     // Rotate camera around target origin `(0, 0, 0)`:
-    // Start with camera positioned at `(0, 0, dist)` looking at `(0, 0, 0)` with up `(0, -1, 0)`.
+    // When pitch > 0, bearing = 0, camera tilts back toward south (-Y) looking north (+Y).
     let eye_local = Vec3::new(
         dist * pitch_rad.sin() * bearing_rad.sin(),
-        dist * pitch_rad.sin() * bearing_rad.cos(),
+        -dist * pitch_rad.sin() * bearing_rad.cos(),
         dist * pitch_rad.cos(),
     );
 
     let forward = (-eye_local).normalize();
-    // Base screen-up vector when pitch=0, bearing=0 is north `(0, -1, 0)`.
-    let base_up = Vec3::new(bearing_rad.sin(), -bearing_rad.cos(), 0.0);
+    // Base screen-up vector when pitch=0, bearing=0 is north `(0, 1, 0)`.
+    let base_up = Vec3::new(bearing_rad.sin(), bearing_rad.cos(), 0.0);
     let right = forward.cross(base_up).normalize();
     let ortho_up = right.cross(forward).normalize();
     let up = if roll_rad.abs() > 1e-5 {

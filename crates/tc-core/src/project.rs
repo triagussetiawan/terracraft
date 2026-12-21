@@ -83,7 +83,7 @@ impl Default for ProjectSettings {
         Self {
             basemap_id: "esri_world_imagery".into(),
             cache_limit_mb: 2048,
-            draft_preview: true,
+            draft_preview: false,
         }
     }
 }

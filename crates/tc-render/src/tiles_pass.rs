@@ -69,7 +69,7 @@ pub fn render_tiles_pass(
             };
 
             let mx = (cam_mx + wx as f64 / world_px).rem_euclid(1.0);
-            let my = cam_my + wy as f64 / world_px;
+            let my = cam_my - wy as f64 / world_px;
             if !(0.0..1.0).contains(&my) {
                 continue;
             }
@@ -134,12 +134,31 @@ fn sample_loaded_tile(
         let tx = (mx * n).floor().clamp(0.0, n - 1.0) as u32;
         let ty = (my * n).floor().clamp(0.0, n - 1.0) as u32;
         if let Some(img) = loaded.get(&TileCoord { z, x: tx, y: ty }) {
-            let u = ((mx * n) - tx as f64).clamp(0.0, 0.99999);
-            let v = ((my * n) - ty as f64).clamp(0.0, 0.99999);
-            let sx = (u * img.width() as f64) as u32;
-            let sy = (v * img.height() as f64) as u32;
-            let p = img.get_pixel(sx.min(img.width() - 1), sy.min(img.height() - 1));
-            return Some(p.0);
+            let iw = img.width() as f64;
+            let ih = img.height() as f64;
+            let u = ((mx * n) - tx as f64).clamp(0.0, 0.99999) * (iw - 1.0);
+            let v = ((my * n) - ty as f64).clamp(0.0, 0.99999) * (ih - 1.0);
+            let x0 = u.floor() as u32;
+            let y0 = v.floor() as u32;
+            let x1 = (x0 + 1).min(img.width() - 1);
+            let y1 = (y0 + 1).min(img.height() - 1);
+            let fx = (u - x0 as f64) as f32;
+            let fy = (v - y0 as f64) as f32;
+
+            let p00 = img.get_pixel(x0, y0).0;
+            let p10 = img.get_pixel(x1, y0).0;
+            let p01 = img.get_pixel(x0, y1).0;
+            let p11 = img.get_pixel(x1, y1).0;
+
+            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+            let mut out = [0u8; 4];
+            for c in 0..3 {
+                let top = lerp(p00[c] as f32, p10[c] as f32, fx);
+                let bot = lerp(p01[c] as f32, p11[c] as f32, fx);
+                out[c] = lerp(top, bot, fy).clamp(0.0, 255.0) as u8;
+            }
+            out[3] = 255;
+            return Some(out);
         }
     }
     None
