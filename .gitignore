@@ -1,0 +1,8 @@
+/target/
+/.superpowers/
+*.tmp
+*.autosave.json
+cache/
+out/
+*.mp4
+*.wav

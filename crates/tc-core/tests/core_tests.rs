@@ -1,0 +1,94 @@
+use std::fs;
+use std::time::{Duration, SystemTime};
+use tc_core::history::HistoryStack;
+use tc_core::project::{AspectRatio, Project};
+use tc_core::storage::{
+    autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
+    StorageError,
+};
+
+#[test]
+fn project_roundtrip_json() {
+    let project = Project::default_portrait("Kalimantan Demo");
+    assert_eq!(project.schema_version, 1);
+    assert_eq!(project.meta.aspect, AspectRatio::Portrait9x16);
+    assert_eq!(project.meta.width, 1080);
+    assert_eq!(project.meta.height, 1920);
+    assert_eq!(project.meta.fps, 30);
+
+    let json = serde_json::to_string_pretty(&project).expect("serialize");
+    let decoded: Project = serde_json::from_str(&json).expect("deserialize");
+    assert_eq!(decoded, project);
+}
+
+#[test]
+fn history_undo_redo_respects_order_and_clears_redo_on_new_push() {
+    let mut stack = HistoryStack::new(10);
+    let p0 = Project::default_portrait("v0");
+    let p1 = Project::default_portrait("v1");
+    let p2 = Project::default_portrait("v2");
+    let p3 = Project::default_portrait("v3");
+
+    stack.push(p0.clone(), p1.clone());
+    stack.push(p1.clone(), p2.clone());
+
+    let after_undo1 = stack.undo(p2.clone()).expect("undo 1");
+    assert_eq!(after_undo1.meta.title, "v1");
+
+    let after_undo2 = stack.undo(after_undo1).expect("undo 2");
+    assert_eq!(after_undo2.meta.title, "v0");
+    assert!(stack.undo(after_undo2.clone()).is_none());
+
+    let after_redo = stack.redo(after_undo2).expect("redo");
+    assert_eq!(after_redo.meta.title, "v1");
+
+    // New push must clear the redo stack
+    stack.push(after_redo, p3.clone());
+    assert!(stack.redo(p3).is_none());
+}
+
+#[test]
+fn atomic_save_leaves_no_tmp_file_and_rejects_future_schema() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("demo.terracraft.json");
+    let project = Project::default_landscape("Long Video");
+
+    save_project_atomic(&path, &project).expect("save");
+    assert!(path.exists());
+    assert!(!path.with_extension("tmp").exists());
+
+    let loaded = load_project(&path).expect("load");
+    assert_eq!(loaded.meta.width, 1920);
+    assert_eq!(loaded.meta.height, 1080);
+
+    let future_json = r#"{"schema_version": 99, "meta": {"title": "Future", "aspect": "9:16", "width": 1080, "height": 1920, "fps": 30}, "settings": {"basemap_id": "esri_world_imagery", "cache_limit_mb": 2048, "draft_preview": true}, "scenes": [], "audio_tracks": []}"#;
+    fs::write(&path, future_json).expect("write future");
+    let err = load_project(&path).expect_err("should reject schema 99");
+    assert!(matches!(err, StorageError::UnsupportedSchema(99)));
+}
+
+#[test]
+fn autosave_recovery_detects_newer_backup_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("scene.terracraft.json");
+    let p = Project::default_portrait("Saved");
+    save_project_atomic(&path, &p).expect("save");
+
+    assert!(detect_newer_autosave(&path).is_none());
+
+    std::thread::sleep(Duration::from_millis(50));
+    let mut unsaved = p.clone();
+    unsaved.meta.title = "Recovered".into();
+    let backup = write_autosave(&path, &unsaved).expect("autosave");
+    assert_eq!(backup, autosave_path_for(&path));
+
+    // Ensure mtime is strictly newer even on coarse filesystems
+    let future = SystemTime::now() + Duration::from_secs(5);
+    let _ = fs::File::options()
+        .write(true)
+        .open(&backup)
+        .and_then(|f| f.set_modified(future));
+
+    let found = detect_newer_autosave(&path).expect("should detect autosave");
+    assert_eq!(found, backup);
+}
