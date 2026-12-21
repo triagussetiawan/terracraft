@@ -1,0 +1,20 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Empty Ring" },
+      "geometry": { "type": "Polygon", "coordinates": [[]] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Good Point" },
+      "geometry": { "type": "Point", "coordinates": [110.0, 1.0] }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Bad Point" },
+      "geometry": { "type": "Point", "coordinates": [110.0] }
+    }
+  ]
+}

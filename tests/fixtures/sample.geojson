@@ -1,0 +1,21 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "type": "Feature",
+      "properties": { "name": "Kalimantan Box" },
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[[109.0, -3.5], [118.5, -3.5], [118.5, 4.5], [109.0, 4.5], [109.0, -3.5]]]
+      }
+    },
+    {
+      "type": "Feature",
+      "properties": { "name": "Route A" },
+      "geometry": {
+        "type": "LineString",
+        "coordinates": [[106.8, -6.2], [114.5, 0.5]]
+      }
+    }
+  ]
+}
