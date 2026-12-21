@@ -59,6 +59,8 @@ pub struct TerraCraftApp {
     pub export: ExportState,
     pub pending_boundary: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
     pub boundary_status: Arc<Mutex<Option<String>>>,
+    pub hover_preview_query: Option<String>,
+    pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
 }
 
 impl TerraCraftApp {
@@ -121,6 +123,8 @@ impl TerraCraftApp {
             },
             pending_boundary: Arc::new(Mutex::new(None)),
             boundary_status: Arc::new(Mutex::new(None)),
+            hover_preview_query: None,
+            hover_preview_rings: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -187,6 +191,38 @@ impl TerraCraftApp {
                 *out.lock().unwrap() = res;
             }
             busy.store(false, Ordering::Relaxed);
+        });
+    }
+
+    pub fn set_hover_preview(&mut self, query: Option<String>) {
+        if self.hover_preview_query == query {
+            return;
+        }
+        self.hover_preview_query = query.clone();
+        let Some(q) = query else {
+            *self.hover_preview_rings.lock().unwrap() = None;
+            return;
+        };
+        let cache_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("cache")
+            .join("geo");
+        let slot = self.hover_preview_rings.clone();
+        let q_clone = q.clone();
+        // Fast non-blocking background lookup against local Natural Earth / disk cache
+        self.rt.spawn(async move {
+            if let Some(feat) = tc_geo::search::lookup_local_boundary_sync(&q_clone, &cache_dir) {
+                let rings = match feat.geometry {
+                    GeoGeometry::Polygon(r) => r,
+                    GeoGeometry::LineString(pts) => vec![pts],
+                    GeoGeometry::Point(_) => Vec::new(),
+                };
+                if !rings.is_empty() {
+                    *slot.lock().unwrap() = Some((q_clone, rings));
+                    return;
+                }
+            }
+            *slot.lock().unwrap() = None;
         });
     }
 
@@ -582,7 +618,31 @@ impl eframe::App for TerraCraftApp {
             };
             let basemap = basemap_by_id(&self.project.settings.basemap_id);
             let scene_idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
-            let scene = &self.project.scenes[scene_idx];
+            let mut preview_scene_opt: Option<Scene> = None;
+            if let Some((pq, prings)) = self.hover_preview_rings.lock().unwrap().as_ref() {
+                if self.hover_preview_query.as_deref() == Some(pq.as_str()) {
+                    let mut cloned = self.project.scenes[scene_idx].clone();
+                    cloned.layers.push(Layer::new(
+                        "__hover_preview__",
+                        cloned.duration_s.max(1000.0),
+                        LayerKind::Polygon {
+                            rings: prings.clone(),
+                            style: PolygonStyle {
+                                fill: [80, 215, 255, 65],
+                                stroke: [110, 235, 255, 240],
+                                stroke_width: 3.0,
+                                glow: 8.0,
+                                dim_outside: 0.0,
+                            },
+                            draw_on_s: None,
+                        },
+                    ));
+                    preview_scene_opt = Some(cloned);
+                }
+            }
+            let scene = preview_scene_opt
+                .as_ref()
+                .unwrap_or(&self.project.scenes[scene_idx]);
             let rt_handle = self.rt.handle();
             let pixmap = self.renderer.compose_pixmap(
                 scene,

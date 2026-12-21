@@ -114,7 +114,9 @@ impl SearchClient {
             if !country.is_empty() && country != name {
                 parts.push(country);
             }
-            let display_name = parts.join(", ");
+            let raw_display = parts.join(", ");
+            // Drop non-Latin scripts (e.g. Arabic/CJK/Cyrillic) that render as tofu boxes in default egui font
+            let display_name = strip_unrenderable_scripts(&raw_display);
             let category = props
                 .and_then(|p| p.get("osm_value").or_else(|| p.get("type")))
                 .and_then(Value::as_str)
@@ -379,6 +381,57 @@ impl SearchClient {
             .collect();
         self.cache_dir.join(bucket).join(format!("{key}.json"))
     }
+}
+
+fn strip_unrenderable_scripts(s: &str) -> String {
+    let mut cleaned: String = s
+        .chars()
+        .filter(|&c| {
+            // Keep ASCII + Latin Extended (covers English, Indonesian, European accents)
+            c.is_ascii() || ('\u{00C0}'..='\u{024F}').contains(&c)
+        })
+        .collect();
+    while cleaned.contains("  ") {
+        cleaned = cleaned.replace("  ", " ");
+    }
+    cleaned = cleaned
+        .split(',')
+        .map(|part| part.trim().trim_matches('/').trim())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if cleaned.is_empty() {
+        s.to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn lookup_local_boundary_sync(query: &str, cache_dir: &std::path::Path) -> Option<GeoFeature> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let short_name = trimmed.split(',').next().unwrap_or(trimmed).trim();
+    let key: String = short_name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let cache_path = cache_dir.join("boundary_ne").join(format!("{key}.json"));
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Ok(feat) = serde_json::from_slice::<GeoFeature>(&bytes) {
+            return Some(feat);
+        }
+    }
+    let feat = find_natural_earth_boundary(short_name, cache_dir)?;
+    if let Some(parent) = cache_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&feat) {
+        let _ = fs::write(&cache_path, bytes);
+    }
+    Some(feat)
 }
 
 fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Option<GeoFeature> {

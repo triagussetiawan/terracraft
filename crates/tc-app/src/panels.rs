@@ -106,6 +106,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         });
                     });
 
+                    let mut hovered_query: Option<String> = None;
                     for r in results.iter().take(6) {
                         ui.horizontal(|ui| {
                             let tag = friendly_category(&r.category);
@@ -115,11 +116,13 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                     .monospace()
                                     .color(egui::Color32::from_rgb(125, 200, 245)),
                             );
-                            if ui
+                            let name_resp = ui
                                 .button(&r.display_name)
-                                .on_hover_text("Click to fly camera here")
-                                .clicked()
-                            {
+                                .on_hover_text("Hover to preview border | Click to fly camera here");
+                            if name_resp.hovered() {
+                                hovered_query = Some(r.display_name.clone());
+                            }
+                            if name_resp.clicked() {
                                 let mut cam = app.current_camera();
                                 cam.lon = r.lon;
                                 cam.lat = r.lat;
@@ -130,17 +133,24 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 app.camera_override = Some(cam);
                                 app.status_msg = format!("Moved to {}", r.display_name);
                                 app.search_results.lock().unwrap().clear();
+                                app.set_hover_preview(None);
                             }
-                            if ui
+                            let border_resp = ui
                                 .small_button("+ Border")
-                                .on_hover_text("Add highlight polygon border for this place")
-                                .clicked()
-                            {
+                                .on_hover_text("Add highlight polygon border for this place");
+                            if border_resp.hovered() {
+                                hovered_query = Some(r.display_name.clone());
+                            }
+                            if border_resp.clicked() {
                                 app.trigger_highlight_boundary(r.display_name.clone());
+                                app.set_hover_preview(None);
                             }
                         });
                     }
+                    app.set_hover_preview(hovered_query);
                 });
+        } else {
+            app.set_hover_preview(None);
         }
     });
 }
@@ -377,16 +387,24 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         }
                         LayerKind::Text { text, anchor, style } => {
                             ui.text_edit_singleline(text);
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                ui.color_edit_button_srgba_unmultiplied(&mut style.color);
+                            });
                             ui.add(egui::Slider::new(&mut style.font_size, 12.0..=96.0).text("Size"));
                             edit_anchor(ui, anchor);
                         }
                         LayerKind::Pin {
                             label,
                             anchor,
+                            color,
                             radius_px,
-                            ..
                         } => {
                             ui.text_edit_singleline(label);
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                ui.color_edit_button_srgba_unmultiplied(color);
+                            });
                             ui.add(egui::Slider::new(radius_px, 4.0..=32.0).text("Radius"));
                             edit_anchor(ui, anchor);
                         }
@@ -416,6 +434,13 @@ fn edit_polygon_style(
     in_s: f64,
     out_s: f64,
 ) {
+    ui.horizontal(|ui| {
+        ui.label("Fill Color:");
+        ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
+        ui.separator();
+        ui.label("Border:");
+        ui.color_edit_button_srgba_unmultiplied(&mut style.stroke);
+    });
     ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).text("Stroke W"));
     ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).text("Glow"));
     ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).text("Dim Outside"));
@@ -436,6 +461,10 @@ fn edit_polygon_style(
 }
 
 fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.label("Route Color:");
+        ui.color_edit_button_srgba_unmultiplied(&mut style.color);
+    });
     ui.add(egui::Slider::new(&mut style.width, 1.0..=16.0).text("Width"));
     ui.checkbox(&mut style.dashed, "Dashed");
     ui.checkbox(&mut style.arrow_head, "Arrow Head");
