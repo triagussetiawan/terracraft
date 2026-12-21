@@ -61,6 +61,7 @@ pub struct TerraCraftApp {
     pub boundary_status: Arc<Mutex<Option<String>>>,
     pub hover_preview_query: Option<String>,
     pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
+    pub dragging_layer_idx: Option<usize>,
 }
 
 impl TerraCraftApp {
@@ -125,6 +126,7 @@ impl TerraCraftApp {
             boundary_status: Arc::new(Mutex::new(None)),
             hover_preview_query: None,
             hover_preview_rings: Arc::new(Mutex::new(None)),
+            dragging_layer_idx: None,
         }
     }
 
@@ -585,24 +587,72 @@ impl eframe::App for TerraCraftApp {
 
             let mut cam = self.current_camera();
 
-            // Allow manual dragging of the selected anchored layer (in Move tool, or when grabbing its handle)
+            // Direct manipulation: drag any anchored Pin/Text/Image right on the canvas
+            // (in Move mode for selected layer, OR in Pan mode when grabbing directly on an element!)
             let mut dragged_layer = false;
-            if self.tool == DrawTool::MoveLayer && response.dragged_by(egui::PointerButton::Primary) {
-                if let (Some(idx), Some(pos)) = (self.selected_layer_idx, response.interact_pointer_pos()) {
-                    if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
-                        let t = self.playhead_s;
-                        if let Some(layer) = self.active_scene_mut().layers.get_mut(idx) {
-                            if let Some(anchor) = layer.anchor_mut() {
-                                anchor.lon = lon;
-                                anchor.lat = lat;
-                                dragged_layer = true;
+            let primary_down = ui.input(|i| i.pointer.primary_down());
+            if !primary_down {
+                self.dragging_layer_idx = None;
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                if self.tool == DrawTool::MoveLayer {
+                    self.dragging_layer_idx = self.selected_layer_idx;
+                } else if self.tool == DrawTool::Navigate {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let scene_idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
+                        let scene = &self.project.scenes[scene_idx];
+                        let mut hit: Option<(usize, f32)> = None;
+                        for (i, layer) in scene.layers.iter().enumerate() {
+                            if !layer.visible || layer.locked || self.playhead_s < layer.in_s || self.playhead_s > layer.out_s {
+                                continue;
                             }
-                            if let Some(kf) = layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08) {
-                                kf.lon = lon;
-                                kf.lat = lat;
+                            let Some(base_anchor) = layer.anchor() else { continue };
+                            let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
+                                Anchor {
+                                    lon: kf.lon,
+                                    lat: kf.lat,
+                                    height: kf.height,
+                                    orientation: base_anchor.orientation,
+                                    ref_zoom: base_anchor.ref_zoom,
+                                    scale_with_zoom: base_anchor.scale_with_zoom,
+                                }
+                            } else {
+                                *base_anchor
+                            };
+                            if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
+                                let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
+                                let dist = sp.distance(pos);
+                                if dist <= 28.0 && hit.map(|(_, best)| dist < best).unwrap_or(true) {
+                                    hit = Some((i, dist));
+                                }
                             }
                         }
+                        if let Some((i, _)) = hit {
+                            self.selected_layer_idx = Some(i);
+                            self.dragging_layer_idx = Some(i);
+                        }
                     }
+                }
+            }
+            if let (Some(idx), true, Some(pos)) = (
+                self.dragging_layer_idx,
+                response.dragged_by(egui::PointerButton::Primary),
+                response.interact_pointer_pos(),
+            ) {
+                if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
+                    let t = self.playhead_s;
+                    if let Some(layer) = self.active_scene_mut().layers.get_mut(idx) {
+                        if let Some(anchor) = layer.anchor_mut() {
+                            anchor.lon = lon;
+                            anchor.lat = lat;
+                            dragged_layer = true;
+                        }
+                        if let Some(kf) = layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08) {
+                            kf.lon = lon;
+                            kf.lat = lat;
+                        }
+                    }
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                 }
             }
             if !dragged_layer
@@ -684,32 +734,31 @@ impl eframe::App for TerraCraftApp {
                 egui::StrokeKind::Outside,
             );
 
-            // Selection crosshair over the active anchored layer so user can see what Move drags
-            if let Some(idx) = self.selected_layer_idx {
-                if let Some(layer) = self.active_scene().layers.get(idx) {
-                    if let Some(base_anchor) = layer.anchor() {
-                        let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
-                            Anchor {
-                                lon: kf.lon,
-                                lat: kf.lat,
-                                height: kf.height,
-                                orientation: base_anchor.orientation,
-                                ref_zoom: base_anchor.ref_zoom,
-                                scale_with_zoom: base_anchor.scale_with_zoom,
-                            }
-                        } else {
-                            *base_anchor
-                        };
-                        if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
-                            let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
-                            let col = if self.tool == DrawTool::MoveLayer {
-                                egui::Color32::from_rgb(90, 225, 255)
+            // Show anchor crosshair ONLY when Move tool is active or while actively dragging an element
+            let show_crosshair = (self.tool == DrawTool::MoveLayer || self.dragging_layer_idx.is_some()) && !self.playing;
+            if show_crosshair {
+                if let Some(idx) = self.selected_layer_idx {
+                    if let Some(layer) = self.active_scene().layers.get(idx) {
+                        if let Some(base_anchor) = layer.anchor() {
+                            let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
+                                Anchor {
+                                    lon: kf.lon,
+                                    lat: kf.lat,
+                                    height: kf.height,
+                                    orientation: base_anchor.orientation,
+                                    ref_zoom: base_anchor.ref_zoom,
+                                    scale_with_zoom: base_anchor.scale_with_zoom,
+                                }
                             } else {
-                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                                *base_anchor
                             };
-                            painter.circle_stroke(sp, 14.0, egui::Stroke::new(1.5_f32, col));
-                            painter.line_segment([sp + egui::vec2(-18.0, 0.0), sp + egui::vec2(18.0, 0.0)], egui::Stroke::new(1.0_f32, col));
-                            painter.line_segment([sp + egui::vec2(0.0, -18.0), sp + egui::vec2(0.0, 18.0)], egui::Stroke::new(1.0_f32, col));
+                            if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
+                                let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
+                                let col = egui::Color32::from_rgb(90, 225, 255);
+                                painter.circle_stroke(sp, 14.0, egui::Stroke::new(1.5_f32, col));
+                                painter.line_segment([sp + egui::vec2(-18.0, 0.0), sp + egui::vec2(18.0, 0.0)], egui::Stroke::new(1.0_f32, col));
+                                painter.line_segment([sp + egui::vec2(0.0, -18.0), sp + egui::vec2(0.0, 18.0)], egui::Stroke::new(1.0_f32, col));
+                            }
                         }
                     }
                 }
