@@ -96,15 +96,25 @@ impl SearchClient {
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let state = props
+                .and_then(|p| p.get("state"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let country = props
                 .and_then(|p| p.get("country"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let display_name = match (name.is_empty(), country.is_empty()) {
-                (false, false) if name != country => format!("{name}, {country}"),
-                (false, _) => name.to_string(),
-                _ => country.to_string(),
-            };
+            let mut parts: Vec<&str> = Vec::new();
+            if !name.is_empty() {
+                parts.push(name);
+            }
+            if !state.is_empty() && state != name && state != country {
+                parts.push(state);
+            }
+            if !country.is_empty() && country != name {
+                parts.push(country);
+            }
+            let display_name = parts.join(", ");
             let category = props
                 .and_then(|p| p.get("osm_value").or_else(|| p.get("type")))
                 .and_then(Value::as_str)

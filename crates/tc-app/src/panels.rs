@@ -75,32 +75,90 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
             ui.label(egui::RichText::new(&app.status_msg).small().weak());
         });
 
-        // Search results strip
-        let results = app.search_results.lock().unwrap().clone();
+        // Search results: clean vertical list with category tag & distinct region names
+        let mut results = app.search_results.lock().unwrap().clone();
         if !results.is_empty() {
-            ui.horizontal_wrapped(|ui| {
-                for r in results.iter().take(5) {
-                    if ui.small_button(&r.display_name).clicked() {
-                        let mut cam = app.current_camera();
-                        cam.lon = r.lon;
-                        cam.lat = r.lat;
-                        if let Some([w, s, e, n]) = r.bbox {
-                            let span = (e - w).abs().max((n - s).abs()).max(0.05);
-                            cam.zoom = (360.0 / span).log2().clamp(2.0, 14.0);
-                        }
-                        app.camera_override = Some(cam);
-                        app.status_msg = format!("Moved to {}", r.display_name);
-                    }
-                    if ui.small_button("+Border").clicked() {
-                        app.trigger_highlight_boundary(r.display_name.clone());
-                    }
-                }
-                if ui.small_button("Clear").clicked() {
-                    app.search_results.lock().unwrap().clear();
-                }
+            results.sort_by_key(|r| match r.category.as_str() {
+                "country" => 0,
+                "sea" | "ocean" | "strait" | "bay" => 1,
+                "island" | "archipelago" | "state" | "region" | "province" => 2,
+                "administrative" | "city" => 3,
+                "town" | "village" | "county" => 4,
+                _ => 5,
             });
+            results.dedup_by(|a, b| a.display_name == b.display_name && a.category == b.category);
+
+            ui.separator();
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(30, 33, 40))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("Search Results ({})", results.len().min(6)))
+                                .small()
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Close").clicked() {
+                                app.search_results.lock().unwrap().clear();
+                            }
+                        });
+                    });
+
+                    for r in results.iter().take(6) {
+                        ui.horizontal(|ui| {
+                            let tag = friendly_category(&r.category);
+                            ui.label(
+                                egui::RichText::new(format!("[{tag}]"))
+                                    .small()
+                                    .monospace()
+                                    .color(egui::Color32::from_rgb(125, 200, 245)),
+                            );
+                            if ui
+                                .button(&r.display_name)
+                                .on_hover_text("Click to fly camera here")
+                                .clicked()
+                            {
+                                let mut cam = app.current_camera();
+                                cam.lon = r.lon;
+                                cam.lat = r.lat;
+                                if let Some([w, s, e, n]) = r.bbox {
+                                    let span = (e - w).abs().max((n - s).abs()).max(0.05);
+                                    cam.zoom = (360.0 / span).log2().clamp(2.0, 14.0);
+                                }
+                                app.camera_override = Some(cam);
+                                app.status_msg = format!("Moved to {}", r.display_name);
+                                app.search_results.lock().unwrap().clear();
+                            }
+                            if ui
+                                .small_button("+ Border")
+                                .on_hover_text("Add highlight polygon border for this place")
+                                .clicked()
+                            {
+                                app.trigger_highlight_boundary(r.display_name.clone());
+                            }
+                        });
+                    }
+                });
         }
     });
+}
+
+fn friendly_category(cat: &str) -> &'static str {
+    match cat {
+        "country" => "Country",
+        "state" | "province" | "region" => "State",
+        "administrative" => "Region",
+        "city" => "City",
+        "town" | "village" | "hamlet" => "Town",
+        "county" => "County",
+        "island" | "archipelago" => "Island",
+        "sea" | "ocean" | "bay" | "strait" => "Sea",
+        "river" | "stream" | "lake" => "Water",
+        "residential" | "road" | "street" => "Street",
+        _ => "Place",
+    }
 }
 
 pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
