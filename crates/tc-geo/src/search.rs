@@ -429,7 +429,7 @@ fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Opti
             })
         });
 
-        // Pass 2: fallback substring match (e.g. "united states" matching "United States of America")
+        // Pass 2: NE name contains query (e.g. "united states" -> "United States of America")
         let matched = matched.or_else(|| {
             if q.len() < 4 {
                 return None;
@@ -446,6 +446,28 @@ fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Opti
                         .unwrap_or(false)
                 })
             })
+        });
+
+        // Pass 3: query contains NE name (e.g. "Brunei Darussalam / بروني" -> "Brunei",
+        // "België / Belgique / Belgium" -> "Belgium", "Republik Indonesia" -> "Indonesia")
+        let matched = matched.or_else(|| {
+            let mut best: Option<(&Value, usize)> = None;
+            for feat in features {
+                let Some(props) = feat.get("properties") else {
+                    continue;
+                };
+                for k in keys {
+                    if let Some(s) = props.get(*k).and_then(Value::as_str) {
+                        let low = s.trim().to_ascii_lowercase();
+                        if low.len() >= 4 && q.contains(&low) {
+                            if best.map(|(_, len)| low.len() > len).unwrap_or(true) {
+                                best = Some((feat, low.len()));
+                            }
+                        }
+                    }
+                }
+            }
+            best.map(|(f, _)| f)
         });
 
         if let Some(feat) = matched {
