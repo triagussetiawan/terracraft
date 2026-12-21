@@ -145,6 +145,51 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 app.trigger_highlight_boundary(r.display_name.clone());
                                 app.set_hover_preview(None);
                             }
+                            let label_resp = ui
+                                .small_button("+ Label")
+                                .on_hover_text("Add a map-locked text label with this place's name");
+                            if label_resp.hovered() {
+                                hovered_query = Some(r.display_name.clone());
+                            }
+                            if label_resp.clicked() {
+                                let short_label = r
+                                    .display_name
+                                    .split(',')
+                                    .next()
+                                    .unwrap_or(&r.display_name)
+                                    .trim()
+                                    .to_string();
+                                let ref_z = r
+                                    .bbox
+                                    .map(|[w, s, e, n]| {
+                                        let span = (e - w).abs().max((n - s).abs()).max(0.05);
+                                        (360.0 / span).log2().clamp(2.0, 14.0)
+                                    })
+                                    .unwrap_or_else(|| app.current_camera().zoom);
+                                let prev = app.project.clone();
+                                let dur = app.active_scene().duration_s;
+                                app.active_scene_mut().layers.push(Layer::new(
+                                    short_label.clone(),
+                                    dur,
+                                    LayerKind::Text {
+                                        text: short_label.clone(),
+                                        anchor: Anchor {
+                                            lon: r.lon,
+                                            lat: r.lat,
+                                            height: 0.0,
+                                            orientation: OrientationMode::FlatOnMap,
+                                            ref_zoom: Some(ref_z),
+                                            scale_with_zoom: true,
+                                        },
+                                        style: TextStyle::default(),
+                                    },
+                                ));
+                                let new_idx = app.active_scene().layers.len() - 1;
+                                app.selected_layer_idx = Some(new_idx);
+                                app.record_snapshot(prev);
+                                app.status_msg = format!("Added label '{short_label}'");
+                                app.set_hover_preview(None);
+                            }
                         });
                     }
                     app.set_hover_preview(hovered_query);
