@@ -196,6 +196,12 @@ pub struct Anchor {
     pub height: f64,
     #[serde(default)]
     pub orientation: OrientationMode,
+    /// Camera zoom level at which this element has `1.0x` size when `scale_with_zoom` is enabled.
+    #[serde(default)]
+    pub ref_zoom: Option<f64>,
+    /// When true, element shrinks/grows proportionally as camera zooms out/in (like a layer glued to the map in AE).
+    #[serde(default)]
+    pub scale_with_zoom: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

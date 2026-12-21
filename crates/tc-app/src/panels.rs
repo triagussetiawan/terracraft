@@ -240,6 +240,8 @@ pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 lat: cam.lat,
                                 height: 0.0,
                                 orientation: OrientationMode::Billboard,
+                                ref_zoom: Some(cam.zoom),
+                                scale_with_zoom: false,
                             },
                             color: [255, 118, 128, 255],
                             radius_px: 10.0,
@@ -258,7 +260,9 @@ pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 lon: cam.lon,
                                 lat: cam.lat,
                                 height: 0.0,
-                                orientation: OrientationMode::Billboard,
+                                orientation: OrientationMode::FlatOnMap,
+                                ref_zoom: Some(cam.zoom),
+                                scale_with_zoom: true,
                             },
                             style: TextStyle::default(),
                         },
@@ -280,7 +284,9 @@ pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                     lon: cam.lon,
                                     lat: cam.lat,
                                     height: 0.0,
-                                    orientation: OrientationMode::Billboard,
+                                    orientation: OrientationMode::FlatOnMap,
+                                    ref_zoom: Some(cam.zoom),
+                                    scale_with_zoom: true,
                                 },
                                 width_px: 96.0,
                                 height_px: 96.0,
@@ -392,7 +398,7 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 ui.color_edit_button_srgba_unmultiplied(&mut style.color);
                             });
                             ui.add(egui::Slider::new(&mut style.font_size, 12.0..=96.0).text("Size"));
-                            edit_anchor(ui, anchor);
+                            edit_anchor(ui, anchor, cam.zoom);
                         }
                         LayerKind::Pin {
                             label,
@@ -406,7 +412,7 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 ui.color_edit_button_srgba_unmultiplied(color);
                             });
                             ui.add(egui::Slider::new(radius_px, 4.0..=32.0).text("Radius"));
-                            edit_anchor(ui, anchor);
+                            edit_anchor(ui, anchor, cam.zoom);
                         }
                         LayerKind::Image {
                             anchor,
@@ -416,7 +422,7 @@ pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         } => {
                             ui.add(egui::DragValue::new(width_px).prefix("W: "));
                             ui.add(egui::DragValue::new(height_px).prefix("H: "));
-                            edit_anchor(ui, anchor);
+                            edit_anchor(ui, anchor, cam.zoom);
                         }
                     }
                 }
@@ -471,7 +477,7 @@ fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut 
     ui.checkbox(curved_arc, "Curved Arc");
 }
 
-fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor) {
+fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
     ui.add(egui::DragValue::new(&mut anchor.lon).speed(0.05).prefix("Lon: "));
     ui.add(egui::DragValue::new(&mut anchor.lat).speed(0.05).prefix("Lat: "));
     ui.add(egui::DragValue::new(&mut anchor.height).speed(1.0).prefix("Height: "));
@@ -482,6 +488,22 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor) {
             ui.selectable_value(&mut anchor.orientation, OrientationMode::FlatOnMap, "Flat on Map");
             ui.selectable_value(&mut anchor.orientation, OrientationMode::FollowPath, "Follow Path");
         });
+    ui.checkbox(&mut anchor.scale_with_zoom, "Scale with Zoom (stick to map)")
+        .on_hover_text("Shrinks when zooming out and grows when zooming in like After Effects");
+    if anchor.scale_with_zoom {
+        let mut rz = anchor.ref_zoom.unwrap_or(cam_zoom);
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::DragValue::new(&mut rz).speed(0.1).range(0.5..=20.0).prefix("Ref Zoom: "))
+                .changed()
+            {
+                anchor.ref_zoom = Some(rz);
+            }
+            if ui.small_button("Use Current").clicked() {
+                anchor.ref_zoom = Some(cam_zoom);
+            }
+        });
+    }
 }
 
 pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {

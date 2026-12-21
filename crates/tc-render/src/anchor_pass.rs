@@ -87,9 +87,19 @@ pub fn render_anchor_layers(
                     lat: k.lat,
                     height: k.height,
                     orientation: base.orientation,
+                    ref_zoom: base.ref_zoom,
+                    scale_with_zoom: base.scale_with_zoom,
                 }
             } else {
                 *base
+            }
+        };
+        let zoom_scale = |a: &Anchor| -> f32 {
+            if a.scale_with_zoom {
+                let rz = a.ref_zoom.unwrap_or(6.0);
+                (2.0_f64.powf(cam.zoom - rz) as f32).clamp(0.05, 16.0)
+            } else {
+                1.0
             }
         };
 
@@ -101,15 +111,17 @@ pub fn render_anchor_layers(
                 radius_px,
             } => {
                 let eff = override_anchor(anchor);
+                let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let r = (*radius_px * tx.scale * kf_scale).clamp(4.0, 96.0);
+                    let s = tx.scale * kf_scale * zs;
+                    let r = (*radius_px * s).clamp(2.0, 128.0);
                     let mut col = *color;
                     col[3] = (col[3] as f32 * kf_alpha) as u8;
                     draw_pin(pixmap, tx.screen_pos.x, tx.screen_pos.y, r, col);
-                    if !label.is_empty() {
+                    if !label.is_empty() && s > 0.08 {
                         let style = TextStyle {
                             color: [255, 255, 255, (255.0 * kf_alpha) as u8],
-                            font_size: (24.0 * tx.scale * kf_scale).clamp(12.0, 72.0),
+                            font_size: (24.0 * s).clamp(4.0, 160.0),
                             stroke_color: [0, 0, 0, (220.0 * kf_alpha) as u8],
                             stroke_width: 3.0,
                         };
@@ -118,7 +130,7 @@ pub fn render_anchor_layers(
                             assets.font.as_ref(),
                             label,
                             tx.screen_pos.x,
-                            tx.screen_pos.y - r - 8.0,
+                            tx.screen_pos.y - r - 6.0 * s.min(1.5),
                             &style,
                         );
                     }
@@ -130,22 +142,33 @@ pub fn render_anchor_layers(
                 style,
             } => {
                 let eff = override_anchor(anchor);
+                let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let mut c = style.color;
-                    c[3] = (c[3] as f32 * kf_alpha) as u8;
-                    let scaled = TextStyle {
-                        color: c,
-                        font_size: (style.font_size * tx.scale * kf_scale).clamp(10.0, 180.0),
-                        ..style.clone()
-                    };
-                    draw_text(
-                        pixmap,
-                        assets.font.as_ref(),
-                        text,
-                        tx.screen_pos.x,
-                        tx.screen_pos.y,
-                        &scaled,
-                    );
+                    let fs = (style.font_size * tx.scale * kf_scale * zs).clamp(2.0, 360.0);
+                    if fs >= 3.0 {
+                        let mut c = style.color;
+                        c[3] = (c[3] as f32 * kf_alpha) as u8;
+                        let scaled = TextStyle {
+                            color: c,
+                            font_size: fs,
+                            ..style.clone()
+                        };
+                        let pitch_squash = if eff.orientation == tc_core::project::OrientationMode::FlatOnMap {
+                            (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
+                        } else {
+                            1.0
+                        };
+                        draw_text_transformed(
+                            pixmap,
+                            assets.font.as_ref(),
+                            text,
+                            tx.screen_pos.x,
+                            tx.screen_pos.y,
+                            &scaled,
+                            tx.rotation_rad,
+                            pitch_squash,
+                        );
+                    }
                 }
             }
             LayerKind::Image {
@@ -156,14 +179,15 @@ pub fn render_anchor_layers(
                 path_layer_id,
             } => {
                 let eff_base = override_anchor(anchor);
+                let zs = zoom_scale(&eff_base);
                 let (effective_anchor, heading) =
                     resolve_path_anchor(&eff_base, path_layer_id.as_deref(), layers, time_s);
                 if let (Some(tx), Some(img)) = (
                     project_anchor(cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
                 ) {
-                    let dw = (*width_px * tx.scale * kf_scale).max(2.0);
-                    let dh = (*height_px * tx.scale * kf_scale).max(2.0);
+                    let dw = (*width_px * tx.scale * kf_scale * zs).max(1.0);
+                    let dh = (*height_px * tx.scale * kf_scale * zs).max(1.0);
                     blit_image_rotated(
                         pixmap,
                         &img,
@@ -240,6 +264,20 @@ fn draw_text(
     baseline_y: f32,
     style: &TextStyle,
 ) {
+    draw_text_transformed(pixmap, font, text, cx, baseline_y, style, 0.0, 1.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_transformed(
+    pixmap: &mut Pixmap,
+    font: Option<&FontArc>,
+    text: &str,
+    cx: f32,
+    baseline_y: f32,
+    style: &TextStyle,
+    rot_rad: f32,
+    y_squash: f32,
+) {
     let Some(font) = font else { return };
     let scale = PxScale::from(style.font_size);
     let scaled = font.as_scaled(scale);
@@ -250,20 +288,24 @@ fn draw_text(
         total_w += scaled.h_advance(id);
     }
 
-    let mut x = cx - total_w * 0.5;
+    let mut x = -total_w * 0.5;
     let w = pixmap.width() as i32;
     let h = pixmap.height() as i32;
     let data = pixmap.data_mut();
+    let cos_r = rot_rad.cos();
+    let sin_r = rot_rad.sin();
 
     for ch in text.chars() {
         let gid = scaled.glyph_id(ch);
-        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(x, baseline_y));
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(x, 0.0));
         x += scaled.h_advance(gid);
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, cov| {
-                let px = bounds.min.x as i32 + gx as i32;
-                let py = bounds.min.y as i32 + gy as i32;
+                let lx = bounds.min.x + gx as f32;
+                let ly = (bounds.min.y + gy as f32) * y_squash;
+                let px = (cx + lx * cos_r - ly * sin_r).round() as i32;
+                let py = (baseline_y + lx * sin_r + ly * cos_r).round() as i32;
                 if px < 0 || py < 0 || px >= w || py >= h {
                     return;
                 }

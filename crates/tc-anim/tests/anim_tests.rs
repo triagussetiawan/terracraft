@@ -99,6 +99,8 @@ fn anchor_stays_locked_at_screen_center_when_camera_tilts_and_rotates() {
                 lat: 1.4,
                 height: 0.0,
                 orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
             };
             let tx = project_anchor(&cam, &anchor, None, 1080.0, 1920.0).expect("visible");
             assert!(
@@ -138,6 +140,8 @@ fn cardinal_directions_project_east_right_and_north_up() {
                 lat,
                 height: 0.0,
                 orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
             },
             None,
             1080.0,

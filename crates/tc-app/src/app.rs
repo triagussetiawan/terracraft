@@ -338,6 +338,8 @@ impl TerraCraftApp {
                                         lat: pt[1],
                                         height: 0.0,
                                         orientation: OrientationMode::Billboard,
+                                        ref_zoom: Some(self.current_camera().zoom),
+                                        scale_with_zoom: false,
                                     },
                                     color: [125, 225, 255, 255],
                                     radius_px: 10.0,
@@ -692,6 +694,8 @@ impl eframe::App for TerraCraftApp {
                                 lat: kf.lat,
                                 height: kf.height,
                                 orientation: base_anchor.orientation,
+                                ref_zoom: base_anchor.ref_zoom,
+                                scale_with_zoom: base_anchor.scale_with_zoom,
                             }
                         } else {
                             *base_anchor
