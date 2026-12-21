@@ -5,6 +5,7 @@ members = [
     "crates/tc-geo",
     "crates/tc-tiles",
     "crates/tc-anim",
+    "crates/tc-audio",
 ]
 
 [workspace.package]
