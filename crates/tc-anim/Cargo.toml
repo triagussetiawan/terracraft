@@ -1,0 +1,9 @@
+[package]
+name = "tc-anim"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+glam = "0.29"
+tc-core = { path = "../tc-core" }
+tc-geo = { path = "../tc-geo" }

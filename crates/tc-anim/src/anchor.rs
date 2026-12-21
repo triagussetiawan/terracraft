@@ -1,0 +1,159 @@
+use crate::camera::CameraState;
+use glam::{Mat4, Vec2, Vec3, Vec4};
+use tc_core::project::{Anchor, OrientationMode};
+use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AnchorScreenTransform {
+    pub screen_pos: Vec2,
+    pub scale: f32,
+    pub rotation_rad: f32,
+    pub model_matrix: Mat4,
+    pub depth: f32,
+}
+
+/// World pixels per full Mercator globe at given zoom (256 * 2^zoom matches standard raster tiles).
+pub fn world_pixels(zoom: f64) -> f64 {
+    256.0 * 2.0_f64.powf(zoom.max(0.0))
+}
+
+/// Convert `(lon, lat, height)` into local world coordinates centered at camera `(cam.lon, cam.lat)`.
+/// Axes: `+X` east, `+Y` south (screen down when pitch=0, bearing=0), `+Z` up toward sky.
+pub fn lonlat_to_local_world(cam: &CameraState, lon: f64, lat: f64, height_px: f64) -> Vec3 {
+    let scale = world_pixels(cam.zoom);
+    let (_, cy) = lonlat_to_mercator(cam.lon, cam.lat);
+    let (_, py) = lonlat_to_mercator(lon, lat);
+    let dx = (shortest_lon_delta(cam.lon, lon) / 360.0) * scale;
+    let dy = (py - cy) * scale;
+    Vec3::new(dx as f32, dy as f32, height_px as f32)
+}
+
+/// Build view-projection matrix mapping local map world space `(east, south, up)` to clip space.
+pub fn camera_view_proj(cam: &CameraState, width: f32, height: f32) -> Mat4 {
+    let aspect = (width / height.max(1.0)).max(0.01);
+    let fov_rad = (cam.fov as f32).clamp(15.0, 90.0).to_radians();
+    let dist = (height * 0.5) / (fov_rad * 0.5).tan();
+
+    let pitch_rad = (cam.pitch as f32).clamp(0.0, 75.0).to_radians();
+    let bearing_rad = (cam.bearing as f32).to_radians();
+    let roll_rad = (cam.roll as f32).to_radians();
+
+    // Rotate camera around target origin `(0, 0, 0)`:
+    // Start with camera positioned at `(0, 0, dist)` looking at `(0, 0, 0)` with up `(0, -1, 0)`.
+    let eye_local = Vec3::new(
+        dist * pitch_rad.sin() * bearing_rad.sin(),
+        dist * pitch_rad.sin() * bearing_rad.cos(),
+        dist * pitch_rad.cos(),
+    );
+
+    let forward = (-eye_local).normalize();
+    // Base screen-up vector when pitch=0, bearing=0 is north `(0, -1, 0)`.
+    let base_up = Vec3::new(bearing_rad.sin(), -bearing_rad.cos(), 0.0);
+    let right = forward.cross(base_up).normalize();
+    let ortho_up = right.cross(forward).normalize();
+    let up = if roll_rad.abs() > 1e-5 {
+        (ortho_up * roll_rad.cos() + right * roll_rad.sin()).normalize()
+    } else {
+        ortho_up
+    };
+
+    let view = Mat4::look_at_rh(eye_local, Vec3::ZERO, up);
+    let near = (dist * 0.05).max(1.0);
+    let far = dist * 20.0;
+    let proj = Mat4::perspective_rh(fov_rad, aspect, near, far);
+    proj * view
+}
+
+/// Project a local world point to screen pixels `(0..width, 0..height)`. Returns `None` if clipped behind camera.
+pub fn project_world_point(vp: Mat4, p: Vec3, width: f32, height: f32) -> Option<(Vec2, f32)> {
+    let clip: Vec4 = vp * p.extend(1.0);
+    if clip.w <= 0.001 || !clip.w.is_finite() {
+        return None;
+    }
+    let ndc = clip.truncate() / clip.w;
+    let sx = (ndc.x * 0.5 + 0.5) * width;
+    let sy = (0.5 - ndc.y * 0.5) * height;
+    Some((Vec2::new(sx, sy), ndc.z))
+}
+
+/// Project an anchored element onto screen space with its orientation mode.
+pub fn project_anchor(
+    cam: &CameraState,
+    anchor: &Anchor,
+    path_heading_rad: Option<f64>,
+    width: f32,
+    height: f32,
+) -> Option<AnchorScreenTransform> {
+    let vp = camera_view_proj(cam, width, height);
+    let p = lonlat_to_local_world(cam, anchor.lon, anchor.lat, anchor.height);
+    let (screen_pos, depth) = project_world_point(vp, p, width, height)?;
+
+    // Estimate perspective scale factor using 1-unit east offset.
+    let scale = if let Some((px, _)) = project_world_point(vp, p + Vec3::X * 10.0, width, height) {
+        (px.distance(screen_pos) / 10.0).clamp(0.15, 5.0)
+    } else {
+        1.0
+    };
+
+    let rotation_rad = match anchor.orientation {
+        OrientationMode::Billboard => 0.0,
+        OrientationMode::FlatOnMap => -(cam.bearing as f32).to_radians(),
+        OrientationMode::FollowPath => {
+            path_heading_rad.unwrap_or(0.0) as f32 - (cam.bearing as f32).to_radians()
+        }
+    };
+
+    let model_matrix = Mat4::from_translation(p) * Mat4::from_rotation_z(rotation_rad);
+    Some(AnchorScreenTransform {
+        screen_pos,
+        scale,
+        rotation_rad,
+        model_matrix,
+        depth,
+    })
+}
+
+/// Sample `[lon, lat]` and screen-plane heading (`atan2(dy, dx)`) along a polyline at `progress ∈ [0, 1]`.
+pub fn sample_path_at(points: &[[f64; 2]], progress: f64) -> ([f64; 2], f64) {
+    if points.is_empty() {
+        return ([0.0, 0.0], 0.0);
+    }
+    if points.len() == 1 {
+        return (points[0], 0.0);
+    }
+
+    let merc: Vec<(f64, f64)> = points
+        .iter()
+        .map(|p| lonlat_to_mercator(p[0], p[1]))
+        .collect();
+    let mut seg_lens = Vec::with_capacity(merc.len() - 1);
+    let mut total = 0.0;
+    for w in merc.windows(2) {
+        let d = ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        seg_lens.push(d);
+        total += d;
+    }
+    if total <= 1e-12 {
+        return (points[0], 0.0);
+    }
+
+    let target = progress.clamp(0.0, 1.0) * total;
+    let mut accum = 0.0;
+    for (i, &len) in seg_lens.iter().enumerate() {
+        if target <= accum + len || i == seg_lens.len() - 1 {
+            let local_u = if len > 1e-12 {
+                ((target - accum) / len).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let a = points[i];
+            let b = points[i + 1];
+            let lon = a[0] + shortest_lon_delta(a[0], b[0]) * local_u;
+            let lat = a[1] + (b[1] - a[1]) * local_u;
+            let heading = (merc[i + 1].1 - merc[i].1).atan2(merc[i + 1].0 - merc[i].0);
+            return ([lon, lat], heading);
+        }
+        accum += len;
+    }
+    (*points.last().unwrap(), 0.0)
+}
