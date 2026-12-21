@@ -88,6 +88,20 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
             });
             results.dedup_by(|a, b| a.display_name == b.display_name && a.category == b.category);
 
+            // If there is an exact country match for the query, show it first and hide noisy small towns
+            let q_low = app.search_query.trim().to_ascii_lowercase();
+            let has_exact_country = results
+                .iter()
+                .any(|r| r.category == "country" && r.display_name.to_ascii_lowercase().starts_with(&q_low));
+            if has_exact_country {
+                results.retain(|r| {
+                    matches!(
+                        r.category.as_str(),
+                        "country" | "sea" | "ocean" | "strait" | "island" | "state" | "province"
+                    )
+                });
+            }
+
             ui.separator();
             egui::Frame::NONE
                 .fill(egui::Color32::from_rgb(30, 33, 40))
@@ -95,7 +109,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!("Search Results ({})", results.len().min(6)))
+                            egui::RichText::new(format!("Search Results ({})", results.len().min(5)))
                                 .small()
                                 .strong(),
                         );
@@ -107,7 +121,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     });
 
                     let mut hovered_query: Option<String> = None;
-                    for r in results.iter().take(6) {
+                    for r in results.iter().take(5) {
                         ui.horizontal(|ui| {
                             let tag = friendly_category(&r.category);
                             ui.label(

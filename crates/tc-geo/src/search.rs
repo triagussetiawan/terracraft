@@ -251,11 +251,11 @@ impl SearchClient {
             return Ok(cached);
         }
 
-        // Photon primary (fast autocomplete)
+        // Photon primary (fast autocomplete, always request English labels)
         let photon_resp = self
             .http
             .get("https://photon.komoot.io/api/")
-            .query(&[("q", trimmed), ("limit", "8")])
+            .query(&[("q", trimmed), ("lang", "en"), ("limit", "8")])
             .send()
             .await;
 
