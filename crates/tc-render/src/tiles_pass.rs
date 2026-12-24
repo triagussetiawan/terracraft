@@ -5,10 +5,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
-use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
+use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels, GlobeCamera};
 use tc_anim::camera::CameraState;
-use tc_core::project::{BackgroundMode, MapBackground, MapStyle};
-use tc_geo::projection::lonlat_to_mercator;
+use tc_core::project::{BackgroundMode, GlobeAtmosphere, MapBackground, MapStyle, ProjectionMode};
+use tc_geo::projection::{lonlat_to_mercator, sphere_to_lonlat};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, CameraFrustum, TileCoord};
@@ -178,12 +178,19 @@ pub fn frustum_for_camera(
     width: u32,
     height: u32,
     max_zoom: u8,
+    projection: ProjectionMode,
 ) -> CameraFrustum {
     let res_scale = viewport_scale(height as f64);
+    let is_globe = projection == ProjectionMode::Globe;
+    let zoom = if is_globe {
+        cam.zoom + res_scale.log2()
+    } else {
+        (cam.zoom + res_scale.log2()).max(0.0)
+    };
     CameraFrustum {
         lon: cam.lon,
         lat: cam.lat,
-        zoom: (cam.zoom + res_scale.log2()).max(0.0),
+        zoom,
         pitch_deg: cam.pitch,
         bearing_deg: cam.bearing,
         roll_deg: cam.roll,
@@ -191,6 +198,7 @@ pub fn frustum_for_camera(
         width,
         height,
         max_zoom,
+        is_globe,
     }
 }
 
@@ -256,7 +264,9 @@ pub fn apply_map_style_rgb(rgb: [u8; 3], style: &MapStyle, px: u32, py: u32) -> 
 }
 
 /// Render basemap tiles into `pixmap` using exact inverse view-projection ray intersection
-/// onto the `z = 0` Web Mercator plane so tilted/rotated 2.5D tiles stay locked to anchors.
+/// onto the `z = 0` Web Mercator plane (or analytic `f64` ray-sphere intersection in `Globe` mode)
+/// so tilted/rotated 2.5D tiles stay locked to anchors.
+#[allow(clippy::too_many_arguments)]
 pub fn render_tiles_pass(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -266,14 +276,15 @@ pub fn render_tiles_pass(
     draft: bool,
     background: &MapBackground,
     map_style: &MapStyle,
+    projection: ProjectionMode,
+    atmosphere: &GlobeAtmosphere,
     bg_cache: &mut BackgroundCache,
 ) {
     let w = pixmap.width();
     let h = pixmap.height();
     fill_background(pixmap, background, bg_cache);
 
-    let res_scale = viewport_scale(h as f64);
-    let frustum = frustum_for_camera(cam, w, h, basemap.max_zoom);
+    let frustum = frustum_for_camera(cam, w, h, basemap.max_zoom, projection);
     let coords = visible_tiles_for_frustum(&frustum);
     let mut loaded: HashMap<TileCoord, Arc<RgbaImage>> = HashMap::new();
     let mut any_missing = false;
@@ -306,15 +317,31 @@ pub fn render_tiles_pass(
             }
         }
     }
-    if loaded.is_empty() {
-        return;
-    }
 
     let z_target = coords
         .iter()
         .map(|c| c.z)
         .max()
         .unwrap_or_else(|| frustum.zoom.round().clamp(0.0, basemap.max_zoom as f64) as u8);
+
+    if projection == ProjectionMode::Globe {
+        render_globe_tiles_pass(
+            pixmap,
+            cam,
+            &loaded,
+            z_target,
+            draft,
+            map_style,
+            atmosphere,
+        );
+        return;
+    }
+
+    if loaded.is_empty() {
+        return;
+    }
+
+    let res_scale = viewport_scale(h as f64);
     let vp = camera_view_proj(cam, w as f32, h as f32);
     let inv_vp = vp.inverse();
     let world_px = world_pixels(cam.zoom) * res_scale;
@@ -487,4 +514,158 @@ fn sample_tile_bilinear(img: &RgbaImage, n: f64, tx: u32, ty: u32, mx: f64, my: 
     }
     out[3] = 255;
     out
+}
+
+fn render_globe_tiles_pass(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    loaded: &HashMap<TileCoord, Arc<RgbaImage>>,
+    z_target: u8,
+    draft: bool,
+    map_style: &MapStyle,
+    atmosphere: &GlobeAtmosphere,
+) {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    if w == 0 || h == 0 {
+        return;
+    }
+    let atmo_intensity = (atmosphere.intensity as f64).clamp(0.0, 1.0);
+    let atmo_enabled = atmosphere.enabled && atmo_intensity > 1e-4;
+    if loaded.is_empty() && !atmo_enabled {
+        return;
+    }
+    let atmo_rgb = [
+        atmosphere.color[0] as f64,
+        atmosphere.color[1] as f64,
+        atmosphere.color[2] as f64,
+    ];
+    let stride = if draft { 2u32 } else { 1u32 };
+    let apply_style = !map_style.is_identity();
+    let globe_cam = GlobeCamera::from_camera(cam, w as f64, h as f64);
+    let n_target = (1u32 << z_target) as f64;
+    let w_f64 = w as f64;
+    let h_f64 = h as f64;
+    let row_bytes = (w * 4) as usize;
+    let strip_bytes = row_bytes * stride as usize;
+    let data = pixmap.data_mut();
+
+    const HALO_THICKNESS: f64 = 0.075;
+
+    data.par_chunks_mut(strip_bytes)
+        .enumerate()
+        .for_each(|(strip_idx, strip)| {
+            let py = strip_idx as u32 * stride;
+            let strip_h = (strip.len() / row_bytes) as u32;
+            let ndc_y = 1.0 - 2.0 * ((py as f64 + 0.5) / h_f64);
+
+            let mut last_key: Option<(u8, u32, u32)> = None;
+            let mut last_img: Option<&RgbaImage> = None;
+            let mut last_n: f64 = 1.0;
+            let mut last_tx: u32 = 0;
+            let mut last_ty: u32 = 0;
+
+            for px in (0..w).step_by(stride as usize) {
+                let ndc_x = 2.0 * ((px as f64 + 0.5) / w_f64) - 1.0;
+                let dir = globe_cam.ray_dir(ndc_x, ndc_y);
+                let max_dx = (w - px).min(stride);
+
+                if let Some(hit_p) = globe_cam.intersect_dir(dir) {
+                    let (lon, lat) = sphere_to_lonlat([hit_p.x, hit_p.y, hit_p.z]);
+                    let (mx, raw_my) = lonlat_to_mercator(lon, lat);
+                    let my = raw_my.clamp(0.0005, 0.9995);
+
+                    let tx_t = (mx * n_target).floor().clamp(0.0, n_target - 1.0) as u32;
+                    let ty_t = (my * n_target).floor().clamp(0.0, n_target - 1.0) as u32;
+                    let target_key = (z_target, tx_t, ty_t);
+                    if last_key != Some(target_key) {
+                        last_key = Some(target_key);
+                        last_img = None;
+                        for z in (0..=z_target).rev() {
+                            let n = (1u32 << z) as f64;
+                            let tx = (mx * n).floor().clamp(0.0, n - 1.0) as u32;
+                            let ty = (my * n).floor().clamp(0.0, n - 1.0) as u32;
+                            if let Some(img) = loaded.get(&TileCoord { z, x: tx, y: ty }) {
+                                last_img = Some(img.as_ref());
+                                last_n = n;
+                                last_tx = tx;
+                                last_ty = ty;
+                                break;
+                            }
+                        }
+                    }
+
+                    let mut rgb = if let Some(img) = last_img {
+                        let rgba = sample_tile_bilinear(img, last_n, last_tx, last_ty, mx, my);
+                        if apply_style {
+                            apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
+                        } else {
+                            [rgba[0], rgba[1], rgba[2]]
+                        }
+                    } else if atmo_enabled {
+                        [strip[(px * 4) as usize], strip[(px * 4 + 1) as usize], strip[(px * 4 + 2) as usize]]
+                    } else {
+                        continue;
+                    };
+
+                    if atmo_enabled {
+                        let ndotv = (-dir.dot(hit_p)).clamp(0.0, 1.0);
+                        let fresnel = (1.0 - ndotv).powi(3);
+                        let rim = (fresnel * atmo_intensity * 0.55).clamp(0.0, 0.85);
+                        if rim > 0.001 {
+                            let inv_rim = 1.0 - rim;
+                            rgb[0] = (rgb[0] as f64 * inv_rim + atmo_rgb[0] * rim)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgb[1] = (rgb[1] as f64 * inv_rim + atmo_rgb[1] * rim)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgb[2] = (rgb[2] as f64 * inv_rim + atmo_rgb[2] * rim)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+
+                    for dy in 0..strip_h {
+                        let row_offset = dy as usize * row_bytes;
+                        for dx in 0..max_dx {
+                            let idx = row_offset + ((px + dx) * 4) as usize;
+                            strip[idx] = rgb[0];
+                            strip[idx + 1] = rgb[1];
+                            strip[idx + 2] = rgb[2];
+                            strip[idx + 3] = 255;
+                        }
+                    }
+                } else if atmo_enabled {
+                    if let Some(b_dist) = globe_cam.ray_miss_closest_dist_dir(dir) {
+                        if b_dist >= 1.0 && b_dist < 1.0 + HALO_THICKNESS {
+                            let u = 1.0 - (b_dist - 1.0) / HALO_THICKNESS;
+                            let glow_alpha = (u * u * u * atmo_intensity * 0.85).clamp(0.0, 1.0);
+                            if glow_alpha > 0.001 {
+                                let inv_a = 1.0 - glow_alpha;
+                                for dy in 0..strip_h {
+                                    let row_offset = dy as usize * row_bytes;
+                                    for dx in 0..max_dx {
+                                        let idx = row_offset + ((px + dx) * 4) as usize;
+                                        strip[idx] = (strip[idx] as f64 * inv_a
+                                            + atmo_rgb[0] * glow_alpha)
+                                            .round()
+                                            .clamp(0.0, 255.0) as u8;
+                                        strip[idx + 1] = (strip[idx + 1] as f64 * inv_a
+                                            + atmo_rgb[1] * glow_alpha)
+                                            .round()
+                                            .clamp(0.0, 255.0) as u8;
+                                        strip[idx + 2] = (strip[idx + 2] as f64 * inv_a
+                                            + atmo_rgb[2] * glow_alpha)
+                                            .round()
+                                            .clamp(0.0, 255.0) as u8;
+                                        strip[idx + 3] = 255;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
 }

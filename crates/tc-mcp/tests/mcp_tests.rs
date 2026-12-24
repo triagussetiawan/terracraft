@@ -991,3 +991,74 @@ fn phase2_v15_mcp_parity_tools_and_offline_png_render() {
     assert!(!is_err, "clear failed: {clr_res}");
     assert_eq!(clr_res["subtitle_count"], 0);
 }
+
+#[test]
+fn set_project_settings_supports_globe_projection_atmosphere_and_renders_png() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("globe.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(&ctx, 1, "create_project", json!({ "path": proj_str }));
+    assert!(!is_err);
+
+    // Hex color + globe mode
+    let (is_err, res) = call_tool(
+        &ctx,
+        2,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "projection": "globe",
+            "globe_atmosphere": {
+                "enabled": true,
+                "color": "#5fa5ff",
+                "intensity": 0.75
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings failed: {res}");
+    assert_eq!(res["projection"], "globe");
+    assert_eq!(res["globe_atmosphere"]["color"], json!([95, 165, 255, 255]));
+    assert!((res["globe_atmosphere"]["intensity"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+    // Reflected in get_project_summary
+    let (is_err, summary) = call_tool(&ctx, 3, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    assert_eq!(summary["projection"], "globe");
+    assert_eq!(summary["globe_atmosphere"]["enabled"], true);
+    assert_eq!(summary["settings"]["projection"], "globe");
+
+    // Set camera to whole-globe zoom and render offline PNG cleanly
+    let (is_err, _) = call_tool(
+        &ctx,
+        4,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 0.0,
+            "lon": 114.5,
+            "lat": -2.0,
+            "zoom": 1.5
+        }),
+    );
+    assert!(!is_err);
+
+    let png_path = tmp.path().join("globe_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        5,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 0.0,
+            "output_png": png_path.to_string_lossy(),
+            "width": 160,
+            "height": 160,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "globe render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("globe PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

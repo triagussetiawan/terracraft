@@ -111,6 +111,7 @@ fn portrait_frustum(zoom: f64, pitch_deg: f64, bearing_deg: f64) -> CameraFrustu
         width: 1080,
         height: 1920,
         max_zoom: 18,
+        is_globe: false,
     }
 }
 

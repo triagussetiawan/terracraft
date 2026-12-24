@@ -1,18 +1,28 @@
+use glam::DVec3;
+use std::f64::consts::PI;
 use tc_anim::anchor::{
     camera_view_proj, evaluate_layer_entrance, lonlat_to_local_world_scaled, project_world_point,
-    viewport_scale,
+    viewport_scale, GlobeCamera,
 };
 use tc_anim::camera::CameraState;
-use tc_core::project::{LayerKind, PolygonStyle, RouteStyle, Scene};
-use tc_geo::projection::shortest_lon_delta;
+use tc_core::project::{LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene};
+use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
-pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scene, time_s: f64) {
+pub fn render_vector_layers(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    scene: &Scene,
+    time_s: f64,
+    projection: ProjectionMode,
+) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let vp = camera_view_proj(cam, w, h);
+    let globe_cam = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
 
     for layer in &scene.layers {
         if !scene.is_layer_effectively_visible(layer) || time_s < layer.in_s || time_s > layer.out_s
@@ -38,7 +48,11 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scen
                 ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
-                draw_polygon_layer(pixmap, cam, vp, rings, style, progress, opacity_mul);
+                if let Some(ref gc) = globe_cam {
+                    draw_polygon_layer_globe(pixmap, gc, rings, style, progress, opacity_mul);
+                } else {
+                    draw_polygon_layer(pixmap, cam, vp, rings, style, progress, opacity_mul);
+                }
             }
             LayerKind::Route {
                 points,
@@ -48,16 +62,28 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scen
                 ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
-                draw_route_layer(
-                    pixmap,
-                    cam,
-                    vp,
-                    points,
-                    style,
-                    progress,
-                    *curved_arc,
-                    opacity_mul,
-                );
+                if let Some(ref gc) = globe_cam {
+                    draw_route_layer_globe(
+                        pixmap,
+                        gc,
+                        points,
+                        style,
+                        progress,
+                        *curved_arc,
+                        opacity_mul,
+                    );
+                } else {
+                    draw_route_layer(
+                        pixmap,
+                        cam,
+                        vp,
+                        points,
+                        style,
+                        progress,
+                        *curved_arc,
+                        opacity_mul,
+                    );
+                }
             }
             _ => {}
         }
@@ -427,4 +453,522 @@ fn trim_points(pts: &[(f32, f32)], progress: f32) -> Vec<(f32, f32)> {
         }
     }
     out
+}
+
+const GLOBE_GEODESIC_STEP_DEG: f64 = 2.0;
+
+fn subdivide_polyline_geodesic(pts: &[[f64; 2]], closed: bool, max_step_deg: f64) -> Vec<[f64; 2]> {
+    if pts.len() < 2 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    out.push(pts[0]);
+    for w in pts.windows(2) {
+        let seg = subdivide_geodesic_segment(w[0], w[1], max_step_deg);
+        for &p in seg.iter().skip(1) {
+            out.push(p);
+        }
+    }
+    if closed {
+        let first = pts[0];
+        let last = *pts.last().unwrap();
+        if (first[0] - last[0]).abs() > 1e-9 || (first[1] - last[1]).abs() > 1e-9 {
+            let seg = subdivide_geodesic_segment(last, first, max_step_deg);
+            for &p in seg.iter().skip(1) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn find_horizon_crossing(gc: &GlobeCamera, p_vis: DVec3, p_occ: DVec3) -> DVec3 {
+    let r_vis = p_vis.length();
+    let r_occ = p_occ.length();
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let mut best = p_vis;
+    for _ in 0..8 {
+        let mid = (lo + hi) * 0.5;
+        let dir = p_vis.lerp(p_occ, mid).normalize_or_zero();
+        let r = r_vis + (r_occ - r_vis) * mid;
+        let cand = dir * r;
+        if gc.is_point_visible(cand) {
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
+#[inline]
+fn push_decimated(arc: &mut Vec<(f32, f32)>, pt: (f32, f32)) {
+    if let Some(&prev) = arc.last() {
+        let dx = pt.0 - prev.0;
+        let dy = pt.1 - prev.1;
+        if dx * dx + dy * dy < 1.44 {
+            return;
+        }
+    }
+    arc.push(pt);
+}
+
+struct ClippedGlobeArc {
+    screen: Vec<(f32, f32)>,
+    start_world: Option<DVec3>,
+    end_world: Option<DVec3>,
+}
+
+fn project_polyline_clipped_globe(
+    gc: &GlobeCamera,
+    pts: &[(f64, f64, f64)],
+) -> (Vec<ClippedGlobeArc>, bool, bool) {
+    if pts.is_empty() {
+        return (Vec::new(), false, false);
+    }
+    let mut arcs: Vec<ClippedGlobeArc> = Vec::new();
+    let mut current: Option<ClippedGlobeArc> = None;
+    let mut any_clipped = false;
+    let mut last_visible = false;
+
+    let mut prev_world = gc.lonlat_to_world(pts[0].0, pts[0].1, pts[0].2);
+    let mut prev_vis = gc.is_point_visible(prev_world);
+    if prev_vis {
+        if let Some((sp, _)) = gc.project_world_unchecked(prev_world) {
+            current = Some(ClippedGlobeArc {
+                screen: vec![(sp.x, sp.y)],
+                start_world: None,
+                end_world: None,
+            });
+        }
+    } else {
+        any_clipped = true;
+    }
+
+    for &(lon, lat, elev) in &pts[1..] {
+        let cur_world = gc.lonlat_to_world(lon, lat, elev);
+        let cur_vis = gc.is_point_visible(cur_world);
+
+        match (prev_vis, cur_vis) {
+            (true, true) => {
+                if let Some((sp, _)) = gc.project_world_unchecked(cur_world) {
+                    if let Some(ref mut arc) = current {
+                        push_decimated(&mut arc.screen, (sp.x, sp.y));
+                    } else {
+                        current = Some(ClippedGlobeArc {
+                            screen: vec![(sp.x, sp.y)],
+                            start_world: None,
+                            end_world: None,
+                        });
+                    }
+                }
+            }
+            (true, false) => {
+                any_clipped = true;
+                let limb = find_horizon_crossing(gc, prev_world, cur_world);
+                if let Some(mut arc) = current.take() {
+                    if let Some((sp, _)) = gc.project_world_unchecked(limb) {
+                        arc.screen.push((sp.x, sp.y));
+                    }
+                    arc.end_world = Some(limb);
+                    if arc.screen.len() >= 2 {
+                        arcs.push(arc);
+                    }
+                }
+            }
+            (false, true) => {
+                any_clipped = true;
+                let limb = find_horizon_crossing(gc, cur_world, prev_world);
+                let mut screen = Vec::new();
+                if let Some((sp, _)) = gc.project_world_unchecked(limb) {
+                    screen.push((sp.x, sp.y));
+                }
+                if let Some((sp, _)) = gc.project_world_unchecked(cur_world) {
+                    push_decimated(&mut screen, (sp.x, sp.y));
+                }
+                current = Some(ClippedGlobeArc {
+                    screen,
+                    start_world: Some(limb),
+                    end_world: None,
+                });
+            }
+            (false, false) => {
+                any_clipped = true;
+            }
+        }
+
+        prev_world = cur_world;
+        prev_vis = cur_vis;
+        last_visible = cur_vis;
+    }
+
+    if let Some(arc) = current.take() {
+        if arc.screen.len() >= 2 {
+            arcs.push(arc);
+        }
+    }
+    (arcs, any_clipped, last_visible)
+}
+
+fn globe_horizon_basis(gc: &GlobeCamera) -> Option<(DVec3, DVec3, DVec3, f64, f64)> {
+    let e_len = gc.eye.length();
+    if e_len <= 1.0 + 1e-6 || !e_len.is_finite() {
+        return None;
+    }
+    let eye_hat = gc.eye / e_len;
+    let cos_a = 1.0 / e_len;
+    let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+    let ref_axis = if eye_hat.z.abs() < 0.9 {
+        DVec3::Z
+    } else {
+        DVec3::X
+    };
+    let u = ref_axis.cross(eye_hat).normalize();
+    let v = eye_hat.cross(u).normalize();
+    Some((eye_hat, u, v, cos_a, sin_a))
+}
+
+fn globe_horizon_circle_screen(gc: &GlobeCamera, steps: usize) -> Option<Vec<(f32, f32)>> {
+    let (eye_hat, u, v, cos_a, sin_a) = globe_horizon_basis(gc)?;
+    let mut pts = Vec::with_capacity(steps);
+    for i in 0..steps {
+        let theta = 2.0 * PI * (i as f64 / steps as f64);
+        let p = eye_hat * cos_a + (u * theta.cos() + v * theta.sin()) * sin_a;
+        let (sp, _) = gc.project_world_unchecked(p)?;
+        pts.push((sp.x, sp.y));
+    }
+    Some(pts)
+}
+
+fn append_horizon_arc(gc: &GlobeCamera, out: &mut Vec<(f32, f32)>, from_p: DVec3, to_p: DVec3) {
+    let Some((eye_hat, u, v, cos_a, sin_a)) = globe_horizon_basis(gc) else {
+        return;
+    };
+    let a0 = from_p.dot(v).atan2(from_p.dot(u));
+    let a1 = to_p.dot(v).atan2(to_p.dot(u));
+    let mut delta = a1 - a0;
+    if delta > PI {
+        delta -= 2.0 * PI;
+    } else if delta < -PI {
+        delta += 2.0 * PI;
+    }
+    let steps = (delta.abs().to_degrees() / 4.0).ceil().clamp(2.0, 48.0) as usize;
+    for i in 1..steps {
+        let theta = a0 + delta * (i as f64 / steps as f64);
+        let p = eye_hat * cos_a + (u * theta.cos() + v * theta.sin()) * sin_a;
+        if let Some((sp, _)) = gc.project_world_unchecked(p) {
+            out.push((sp.x, sp.y));
+        }
+    }
+}
+
+fn draw_polygon_layer_globe(
+    pixmap: &mut Pixmap,
+    gc: &GlobeCamera,
+    rings: &[Vec<[f64; 2]>],
+    style: &PolygonStyle,
+    progress: f32,
+    opacity_mul: f32,
+) {
+    if opacity_mul <= 0.001 {
+        return;
+    }
+    let filtered = filter_polygon_rings(rings, style);
+    if filtered.is_empty() {
+        return;
+    }
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let rs = viewport_scale(h as f64) as f32;
+    let stroke_w = style.stroke_width * rs;
+    let glow_w = style.glow * rs;
+    let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
+
+    struct RingGlobeData {
+        arcs: Vec<ClippedGlobeArc>,
+        fill_ring: Vec<(f32, f32)>,
+        any_clipped: bool,
+    }
+
+    let mut ring_data: Vec<RingGlobeData> = Vec::with_capacity(filtered.len());
+    for raw_ring in filtered {
+        if raw_ring.len() < 3 {
+            continue;
+        }
+        let dense = subdivide_polyline_geodesic(raw_ring, true, GLOBE_GEODESIC_STEP_DEG);
+        let pts3d: Vec<(f64, f64, f64)> = dense.into_iter().map(|p| (p[0], p[1], 0.0)).collect();
+        let (arcs, any_clipped, _) = project_polyline_clipped_globe(gc, &pts3d);
+        if arcs.is_empty() {
+            continue;
+        }
+        if !arcs.iter().any(|a| ring_intersects_viewport(&a.screen, w, h, pad)) {
+            continue;
+        }
+
+        let mut fill_ring = Vec::new();
+        for (idx, arc) in arcs.iter().enumerate() {
+            if idx > 0 {
+                if let (Some(prev_end), Some(cur_start)) =
+                    (arcs[idx - 1].end_world, arc.start_world)
+                {
+                    append_horizon_arc(gc, &mut fill_ring, prev_end, cur_start);
+                }
+            }
+            fill_ring.extend_from_slice(&arc.screen);
+        }
+        if arcs.len() >= 1 && any_clipped {
+            if let (Some(last_end), Some(first_start)) =
+                (arcs.last().unwrap().end_world, arcs[0].start_world)
+            {
+                append_horizon_arc(gc, &mut fill_ring, last_end, first_start);
+            }
+        }
+
+        ring_data.push(RingGlobeData {
+            arcs,
+            fill_ring,
+            any_clipped,
+        });
+    }
+    if ring_data.is_empty() {
+        return;
+    }
+
+    // Silhouette-aware dim_outside mask (keeps space background un-dimmed).
+    if style.dim_outside > 0.001 {
+        let mut pb = PathBuilder::new();
+        if let Some(limb) = globe_horizon_circle_screen(gc, 96) {
+            pb.move_to(limb[0].0, limb[0].1);
+            for p in &limb[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            pb.close();
+        } else {
+            pb.move_to(0.0, 0.0);
+            pb.line_to(w, 0.0);
+            pb.line_to(w, h);
+            pb.line_to(0.0, h);
+            pb.close();
+        }
+        for rd in &ring_data {
+            if rd.fill_ring.len() >= 3 {
+                pb.move_to(rd.fill_ring[0].0, rd.fill_ring[0].1);
+                for p in &rd.fill_ring[1..] {
+                    pb.line_to(p.0, p.1);
+                }
+                pb.close();
+            }
+        }
+        if let Some(mask_path) = pb.finish() {
+            let alpha = (style.dim_outside.clamp(0.0, 1.0) * 255.0 * opacity_mul) as u8;
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
+            paint.anti_alias = true;
+            pixmap.fill_path(&mask_path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+        }
+    }
+
+    if style.fill[3] > 0 {
+        let mut pb = PathBuilder::new();
+        for rd in &ring_data {
+            if rd.fill_ring.len() >= 3 {
+                pb.move_to(rd.fill_ring[0].0, rd.fill_ring[0].1);
+                for p in &rd.fill_ring[1..] {
+                    pb.line_to(p.0, p.1);
+                }
+                pb.close();
+            }
+        }
+        if let Some(path) = pb.finish() {
+            let mut paint = Paint::default();
+            let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
+            paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+            paint.anti_alias = true;
+            pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+        }
+    }
+
+    // Glow + crisp outline stroke along each visible arc (never drawing chords across clipped horizon).
+    for rd in &ring_data {
+        let can_close = !rd.any_clipped && rd.arcs.len() == 1 && progress >= 0.999;
+        for arc in &rd.arcs {
+            let trimmed = trim_points(&arc.screen, progress);
+            if trimmed.len() < 2 {
+                continue;
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(trimmed[0].0, trimmed[0].1);
+            for p in &trimmed[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            if can_close {
+                pb.close();
+            }
+            let Some(path) = pb.finish() else { continue };
+
+            if style.glow > 0.5 {
+                let mut g_paint = Paint::default();
+                g_paint.set_color(Color::from_rgba8(
+                    style.stroke[0],
+                    style.stroke[1],
+                    style.stroke[2],
+                    (64.0 * opacity_mul) as u8,
+                ));
+                g_paint.anti_alias = true;
+                let g_stroke = Stroke {
+                    width: stroke_w + glow_w * 1.4,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
+            }
+
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(
+                style.stroke[0],
+                style.stroke[1],
+                style.stroke[2],
+                ((style.stroke[3] as f32) * opacity_mul) as u8,
+            ));
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: stroke_w,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_route_layer_globe(
+    pixmap: &mut Pixmap,
+    gc: &GlobeCamera,
+    points: &[[f64; 2]],
+    style: &RouteStyle,
+    progress: f32,
+    curved_arc: bool,
+    opacity_mul: f32,
+) {
+    if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
+        return;
+    }
+    let h = pixmap.height() as f32;
+    let rsf = viewport_scale(h as f64) as f32;
+    let route_w = style.width * rsf;
+
+    let expanded: Vec<(f64, f64, f64)> = if curved_arc && points.len() == 2 {
+        let pa = DVec3::from_array(lonlat_to_sphere(points[0][0], points[0][1]));
+        let pb = DVec3::from_array(lonlat_to_sphere(points[1][0], points[1][1]));
+        let angular_deg = pa.dot(pb).clamp(-1.0, 1.0).acos().to_degrees();
+        let max_h = (angular_deg * 8.0).clamp(20.0, 180.0);
+        let geo = subdivide_geodesic_segment(points[0], points[1], GLOBE_GEODESIC_STEP_DEG);
+        let denom = (geo.len().saturating_sub(1)).max(1) as f64;
+        geo.into_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let u = i as f64 / denom;
+                let elev = (PI * u).sin() * max_h;
+                (p[0], p[1], elev)
+            })
+            .collect()
+    } else {
+        subdivide_polyline_geodesic(points, false, GLOBE_GEODESIC_STEP_DEG)
+            .into_iter()
+            .map(|p| (p[0], p[1], 0.0))
+            .collect()
+    };
+
+    let (arcs, _, end_visible) = project_polyline_clipped_globe(gc, &expanded);
+    if arcs.is_empty() {
+        return;
+    }
+
+    let mut total_len = 0.0_f32;
+    let mut arc_lens = Vec::with_capacity(arcs.len());
+    for arc in &arcs {
+        let mut l = 0.0_f32;
+        for w in arc.screen.windows(2) {
+            l += ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt();
+        }
+        arc_lens.push(l);
+        total_len += l;
+    }
+    let target_len = total_len * progress.clamp(0.0, 1.0);
+
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        style.color[0],
+        style.color[1],
+        style.color[2],
+        ((style.color[3] as f32) * opacity_mul) as u8,
+    ));
+    paint.anti_alias = true;
+    let dash = if style.dashed {
+        StrokeDash::new(vec![route_w * 3.0, route_w * 2.0], 0.0)
+    } else {
+        None
+    };
+    let stroke = Stroke {
+        width: route_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        dash,
+        ..Stroke::default()
+    };
+
+    let mut accum = 0.0_f32;
+    let mut last_tip: Option<((f32, f32), (f32, f32))> = None;
+    for (idx, arc) in arcs.iter().enumerate() {
+        let alen = arc_lens[idx];
+        let trimmed = if progress >= 0.999 || accum + alen <= target_len {
+            accum += alen;
+            arc.screen.clone()
+        } else if accum < target_len {
+            let local_p = if alen > 1e-6 {
+                ((target_len - accum) / alen).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            accum = target_len;
+            trim_points(&arc.screen, local_p)
+        } else {
+            break;
+        };
+
+        if trimmed.len() >= 2 {
+            let mut pb = PathBuilder::new();
+            pb.move_to(trimmed[0].0, trimmed[0].1);
+            for p in &trimmed[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            if let Some(path) = pb.finish() {
+                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+            }
+            last_tip = Some((trimmed[trimmed.len() - 2], trimmed[trimmed.len() - 1]));
+        }
+    }
+
+    if style.arrow_head && (progress < 0.999 || end_visible) {
+        if let Some((a, b)) = last_tip {
+            let ang = (b.1 - a.1).atan2(b.0 - a.0);
+            let len = (route_w * 3.5).max(10.0 * rsf);
+            let p1 = (b.0 - len * (ang - 0.5).cos(), b.1 - len * (ang - 0.5).sin());
+            let p2 = (b.0 - len * (ang + 0.5).cos(), b.1 - len * (ang + 0.5).sin());
+            let mut ab = PathBuilder::new();
+            ab.move_to(b.0, b.1);
+            ab.line_to(p1.0, p1.1);
+            ab.line_to(p2.0, p2.1);
+            ab.close();
+            if let Some(arrow) = ab.finish() {
+                pixmap.fill_path(&arrow, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
 }

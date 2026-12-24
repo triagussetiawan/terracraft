@@ -14,14 +14,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
+use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, project_anchor_globe};
 use tc_anim::camera::{evaluate_scene_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::preset::{load_presets_from_dir, save_preset_to_dir, StylePreset};
 use tc_core::project::{
     sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerGroup,
-    LayerKeyframe, LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
-    SubtitleCue,
+    LayerKeyframe, LayerKind, OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle,
+    Scene, SubtitleCue,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
@@ -76,6 +76,7 @@ pub struct TerraCraftApp {
     pub graph_drag_undo_snapshot: Option<Project>,
     pub map_style_drag_undo_snapshot: Option<Project>,
     pub post_fx_drag_undo_snapshot: Option<Project>,
+    pub globe_atmo_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
     pub orbit_angle_deg: f64,
@@ -196,6 +197,7 @@ impl TerraCraftApp {
             graph_drag_undo_snapshot: None,
             map_style_drag_undo_snapshot: None,
             post_fx_drag_undo_snapshot: None,
+            globe_atmo_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
             orbit_angle_deg: 180.0,
@@ -857,7 +859,13 @@ impl TerraCraftApp {
         let basemap = basemap_by_id(&self.project.settings.basemap_id);
         let w = self.project.meta.width.max(2);
         let h = self.project.meta.height.max(2);
-        let unique = collect_corridor_tiles(self.active_scene(), w, h, basemap.max_zoom);
+        let unique = collect_corridor_tiles(
+            self.active_scene(),
+            w,
+            h,
+            basemap.max_zoom,
+            self.project.settings.projection,
+        );
         let total = unique.len() as u64;
         if total == 0 {
             self.status_msg = "No corridor tiles to cache".into();
@@ -1662,7 +1670,11 @@ impl eframe::App for TerraCraftApp {
                     eff.lon = wrap_lon(eff.lon + delta.0);
                     eff.lat += delta.1;
                     eff.height += delta.2;
-                    if let Some(tx) = project_anchor(cam, &eff, None, vw, vh) {
+                    if let Some(tx) = if app.project.settings.projection == ProjectionMode::Globe {
+                        project_anchor_globe(cam, &eff, None, vw, vh)
+                    } else {
+                        project_anchor(cam, &eff, None, vw, vh)
+                    } {
                         let sp = egui::pos2(
                             rect.left() + tx.screen_pos.x,
                             rect.top() + tx.screen_pos.y,
@@ -1675,6 +1687,8 @@ impl eframe::App for TerraCraftApp {
                 }
                 hit.map(|(i, _)| i)
             };
+
+            let projection = self.project.settings.projection;
 
             // Scroll zoom + right/middle drag tilt/bearing always remain available.
             let orbit_zoom = handle_camera_orbit_and_zoom(ui, &response, &mut cam);
@@ -1705,6 +1719,7 @@ impl eframe::App for TerraCraftApp {
                                     &cam,
                                     nodes,
                                     self.active_vertex_idx,
+                                    projection,
                                 );
                             }
                             if hovered_vertex_target.is_none() {
@@ -1728,6 +1743,7 @@ impl eframe::App for TerraCraftApp {
                                     &cam,
                                     nodes,
                                     self.active_vertex_idx,
+                                    projection,
                                 )
                             {
                                 let min_nodes = if *closed { 3 } else { 2 };
@@ -1768,6 +1784,7 @@ impl eframe::App for TerraCraftApp {
                                     &cam,
                                     nodes,
                                     self.active_vertex_idx,
+                                    projection,
                                 ) {
                                     self.active_vertex_idx = Some(target.node_index());
                                     self.dragging_vertex = Some(target);
@@ -1793,7 +1810,7 @@ impl eframe::App for TerraCraftApp {
                         consumed_drag = true;
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         if pointer_delta.length_sq() > 0.01 {
-                            if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
+                            if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam, projection) {
                                 if let Some(prev) = self.pending_undo_snapshot.take() {
                                     self.record_snapshot(prev);
                                 }
@@ -1831,7 +1848,8 @@ impl eframe::App for TerraCraftApp {
                         consumed_drag = true;
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         if pointer_delta.length_sq() > 0.01 {
-                            if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
+                            if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam, projection)
+                            {
                                 if let Some(prev) = self.pending_undo_snapshot.take() {
                                     self.record_snapshot(prev);
                                 }
@@ -1867,7 +1885,7 @@ impl eframe::App for TerraCraftApp {
 
                     // Empty map drag OR Alt + Left Drag always pans the camera.
                     if !consumed_drag && response.dragged_by(egui::PointerButton::Primary) {
-                        pan_camera(&mut cam, rect, response.drag_delta());
+                        pan_camera(&mut cam, rect, response.drag_delta(), projection);
                         self.camera_override = Some(cam);
                         if self.auto_keyframe && !self.playing {
                             self.auto_kf_camera_dirty = true;
@@ -1882,7 +1900,7 @@ impl eframe::App for TerraCraftApp {
                     {
                         ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
                         if pointer_delta.length_sq() > 0.01 {
-                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
+                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam, projection) {
                                 apply_draft_target_drag(
                                     &mut self.draft_nodes,
                                     target,
@@ -1899,7 +1917,7 @@ impl eframe::App for TerraCraftApp {
                     ) {
                         // Holding and dragging right after pointer down pulls symmetric Bezier handles.
                         if pos.distance(press_pos) >= 3.0 {
-                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
+                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam, projection) {
                                 if let Some(node) = self.draft_nodes.get_mut(node_idx) {
                                     apply_handle_drag(
                                         node,
@@ -1912,7 +1930,7 @@ impl eframe::App for TerraCraftApp {
                         }
                     } else if alt_held {
                         if response.dragged_by(egui::PointerButton::Primary) {
-                            pan_camera(&mut cam, rect, response.drag_delta());
+                            pan_camera(&mut cam, rect, response.drag_delta(), projection);
                             self.camera_override = Some(cam);
                             if self.auto_keyframe && !self.playing {
                                 self.auto_kf_camera_dirty = true;
@@ -1930,6 +1948,7 @@ impl eframe::App for TerraCraftApp {
                                     self.draft_nodes[0].pos[1],
                                     rect,
                                     &cam,
+                                    projection,
                                 ) {
                                     if first_sp.distance(pos) <= CLOSE_POLYGON_RADIUS_PX {
                                         pen_close_hover = true;
@@ -1944,6 +1963,7 @@ impl eframe::App for TerraCraftApp {
                                     &cam,
                                     &self.draft_nodes,
                                     active_idx,
+                                    projection,
                                 );
                             }
                             if response.hovered() {
@@ -1969,7 +1989,9 @@ impl eframe::App for TerraCraftApp {
                                     self.pen_drag_target = Some(target);
                                     self.pen_press_pos = Some(pos);
                                 } else if !ctrl_held {
-                                    if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
+                                    if let Some(lonlat) =
+                                        screen_to_lonlat(pos, rect, &cam, projection)
+                                    {
                                         let idx = push_draft_node(
                                             &mut self.draft_nodes,
                                             &mut self.draft_redo_nodes,
@@ -2030,6 +2052,7 @@ impl eframe::App for TerraCraftApp {
             let bg = scene.effective_background(&self.project.settings);
             let map_style = &self.project.settings.map_style;
             let post_fx = &self.project.settings.post_fx;
+            let atmosphere = &self.project.settings.globe_atmosphere;
             let frame_seed = (global_subtitle_t.max(0.0) * self.project.meta.fps.max(1) as f64)
                 .round() as u32;
             let rt_handle = self.rt.handle();
@@ -2047,6 +2070,8 @@ impl eframe::App for TerraCraftApp {
                 &self.project.subtitles,
                 &self.project.subtitle_style,
                 global_subtitle_t,
+                projection,
+                atmosphere,
                 cfg,
             );
 
@@ -2083,7 +2108,7 @@ impl eframe::App for TerraCraftApp {
                 if self.tool == DrawTool::Pen {
                     let cursor_lonlat = pointer_pos
                         .filter(|p| rect.contains(*p))
-                        .and_then(|p| screen_to_lonlat(p, rect, &cam));
+                        .and_then(|p| screen_to_lonlat(p, rect, &cam, projection));
                     paint_pen_overlay(
                         painter,
                         rect,
@@ -2095,6 +2120,7 @@ impl eframe::App for TerraCraftApp {
                             .or_else(|| self.pen_drag_target.map(|t| t.node_index())),
                         pen_hover_target.or(self.pen_drag_target),
                         pen_close_hover,
+                        projection,
                     );
                 } else {
                     // Draw editable vertex dots & Bezier handles for selected manual Route/Polygon
@@ -2106,6 +2132,7 @@ impl eframe::App for TerraCraftApp {
                             nodes,
                             self.active_vertex_idx,
                             hovered_vertex_target.or(self.dragging_vertex),
+                            projection,
                         );
                     }
 
@@ -2135,7 +2162,11 @@ impl eframe::App for TerraCraftApp {
                                 eff.lon = wrap_lon(eff.lon + delta.0);
                                 eff.lat += delta.1;
                                 eff.height += delta.2;
-                                if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
+                                if let Some(tx) = if projection == ProjectionMode::Globe {
+                                    project_anchor_globe(&cam, &eff, None, vw, vh)
+                                } else {
+                                    project_anchor(&cam, &eff, None, vw, vh)
+                                } {
                                     let sp = egui::pos2(
                                         rect.left() + tx.screen_pos.x,
                                         rect.top() + tx.screen_pos.y,
@@ -2538,13 +2569,14 @@ pub fn collect_corridor_tiles(
     width: u32,
     height: u32,
     max_zoom: u8,
+    projection: ProjectionMode,
 ) -> Vec<TileCoord> {
     let dur = scene.duration_s.max(0.0);
     let max_step = (dur * 2.0).floor() as usize;
     let mut needed: HashSet<TileCoord> = HashSet::new();
     let mut sample_at = |t: f64| {
         let cam = evaluate_scene_camera(scene, t);
-        let frustum = frustum_for_camera(&cam, width, height, max_zoom);
+        let frustum = frustum_for_camera(&cam, width, height, max_zoom, projection);
         for coord in visible_tiles_for_frustum(&frustum) {
             needed.insert(coord);
             for parent in parent_tiles(coord, 1) {

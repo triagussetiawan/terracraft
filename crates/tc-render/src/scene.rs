@@ -5,7 +5,10 @@ use crate::subtitle_pass::render_subtitles_pass;
 use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use tc_anim::camera::CameraState;
-use tc_core::project::{MapBackground, MapStyle, PostFxSettings, Scene, SubtitleCue, SubtitleStyle};
+use tc_core::project::{
+    GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, ProjectionMode, Scene, SubtitleCue,
+    SubtitleStyle,
+};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
 use tiny_skia::Pixmap;
@@ -74,6 +77,8 @@ impl CpuFrameRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
+        projection: ProjectionMode,
+        atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Pixmap {
         let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
@@ -86,10 +91,12 @@ impl CpuFrameRenderer {
             cfg.draft,
             background,
             map_style,
+            projection,
+            atmosphere,
             &mut self.bg_cache,
         );
-        render_vector_layers(&mut pixmap, cam, scene, time_s);
-        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
+        render_vector_layers(&mut pixmap, cam, scene, time_s, projection);
+        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, projection);
         render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
         render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
         render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
@@ -111,6 +118,8 @@ impl CpuFrameRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
+        projection: ProjectionMode,
+        atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Vec<u8> {
         let pixmap = self.compose_pixmap(
@@ -127,6 +136,8 @@ impl CpuFrameRenderer {
             subtitles,
             subtitle_style,
             subtitle_time_s,
+            projection,
+            atmosphere,
             cfg,
         );
         pixmap.data().to_vec()
@@ -233,6 +244,8 @@ impl SceneRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
+        projection: ProjectionMode,
+        atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Pixmap {
         self.cpu.compose_pixmap(
@@ -249,6 +262,8 @@ impl SceneRenderer {
             subtitles,
             subtitle_style,
             subtitle_time_s,
+            projection,
+            atmosphere,
             cfg,
         )
     }
@@ -358,6 +373,8 @@ impl SceneRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
+        projection: ProjectionMode,
+        atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
         let pixmap = self.compose_pixmap(
@@ -374,6 +391,8 @@ impl SceneRenderer {
             subtitles,
             subtitle_style,
             subtitle_time_s,
+            projection,
+            atmosphere,
             cfg,
         );
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {

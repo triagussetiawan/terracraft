@@ -3,9 +3,9 @@ use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, Layer, LayerGroup, LayerKeyframe,
-    LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle, PostFxSettings, RouteStyle,
-    Scene, SubtitleStyle, TextStyle,
+    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, GlobeAtmosphere, Layer, LayerGroup,
+    LayerKeyframe, LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle,
+    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleStyle, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -89,6 +89,8 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             &[],
             &SubtitleStyle::default(),
             0.0,
+            ProjectionMode::Mercator,
+            &GlobeAtmosphere::default(),
             cfg,
         )
         .expect("render rgba");
@@ -130,6 +132,8 @@ fn dim_outside_darkens_background_outside_polygon() {
             &[],
             &SubtitleStyle::default(),
             0.0,
+            ProjectionMode::Mercator,
+            &GlobeAtmosphere::default(),
             cfg,
         )
         .expect("base render");
@@ -150,6 +154,8 @@ fn dim_outside_darkens_background_outside_polygon() {
             &[],
             &SubtitleStyle::default(),
             0.0,
+            ProjectionMode::Mercator,
+            &GlobeAtmosphere::default(),
             cfg,
         )
         .expect("dim render");
@@ -181,7 +187,7 @@ fn frustum_ray_matches_camera_view_proj_inverse() {
                     roll,
                     fov: 45.0,
                 };
-                let frustum = frustum_for_camera(&cam, w, h, 18);
+                let frustum = frustum_for_camera(&cam, w, h, 18, ProjectionMode::Mercator);
                 let inv_vp = camera_view_proj(&cam, w as f32, h as f32).inverse();
                 let world_px = world_pixels(cam.zoom) * viewport_scale(h as f64);
                 let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
@@ -236,7 +242,7 @@ fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
     };
     let w = 270u32;
     let h = 480u32;
-    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom);
+    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom, ProjectionMode::Mercator);
     let coords = visible_tiles_for_frustum(&frustum);
     assert!(coords.len() >= 2);
 
@@ -262,6 +268,8 @@ fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
         false,
         &MapBackground::default(),
         &MapStyle::default(),
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
         &mut bg_cache,
     );
 
@@ -336,6 +344,8 @@ fn polar_outside_mercator_preserves_solid_background_and_fades_edge() {
         false,
         &bg,
         &MapStyle::default(),
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
         &mut bg_cache,
     );
 
@@ -390,6 +400,8 @@ fn polar_outside_mercator_preserves_vertical_gradient_background() {
         false,
         &bg,
         &MapStyle::default(),
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
         &mut bg_cache,
     );
 
@@ -451,6 +463,8 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         false,
         &bg_img,
         &MapStyle::default(),
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
         &mut bg_cache,
     );
     let left = px_rgb(&pixmap, 4, 40);
@@ -472,6 +486,8 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         false,
         &bg_missing,
         &MapStyle::default(),
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
         &mut bg_cache,
     );
     assert_eq!(px_rgb(&pixmap, 20, 40), [77, 88, 99]);
@@ -561,7 +577,19 @@ fn render_tiles_pass_styles_tiles_without_tinting_background() {
     };
     let mut pixmap = Pixmap::new(w, h).expect("pixmap");
     let mut bg_cache = BackgroundCache::default();
-    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg, &style, &mut bg_cache);
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &style,
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
+        &mut bg_cache,
+    );
 
     assert_eq!(px_rgb(&pixmap, w / 2, 2), [12, 34, 210], "background must remain untinted");
     let tile_px = px_rgb(&pixmap, w / 2, h - 2);
@@ -683,7 +711,7 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
         );
         let mut scene = Scene::default_indonesia("Archipelago Test");
         scene.layers.push(layer);
-        render_vector_layers(&mut pixmap, &cam, &scene, 0.0);
+        render_vector_layers(&mut pixmap, &cam, &scene, 0.0, ProjectionMode::Mercator);
         pixmap
     };
 
@@ -755,12 +783,12 @@ fn render_vector_layers_hides_polygon_when_group_hidden() {
     };
 
     let mut hidden_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0);
+    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
     assert!(hidden_pm.data().iter().all(|&b| b == 0));
 
     scene.groups[0].visible = true;
     let mut visible_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0);
+    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
     assert!(visible_pm.data().iter().any(|&b| b > 200));
 }
 
@@ -892,13 +920,13 @@ fn vector_fade_in_skips_at_start_and_scales_alpha_midway() {
     scene.layers[0].fade_in_s = 2.0;
 
     let mut start_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut start_pm, &cam, &scene, 1.0);
+    render_vector_layers(&mut start_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
     assert!(start_pm.data().iter().all(|&b| b == 0));
 
     let mut mid_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0);
+    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0, ProjectionMode::Mercator);
     let mut full_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut full_pm, &cam, &scene, 5.0);
+    render_vector_layers(&mut full_pm, &cam, &scene, 5.0, ProjectionMode::Mercator);
 
     let mid_sum: u64 = mid_pm.data().iter().map(|&b| b as u64).sum();
     let full_sum: u64 = full_pm.data().iter().map(|&b| b as u64).sum();
@@ -940,11 +968,11 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
     let mut assets = AnchorAssets::new();
 
     let mut zero_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets);
+    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator);
     assert!(zero_pm.data().iter().all(|&b| b == 0));
 
     let mut full_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets);
+    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator);
     assert!(full_pm.data().iter().any(|&b| b > 200));
 
     // Compare against no-shadow/no-stem to confirm shadow & stem draw extra pixels.
@@ -954,7 +982,7 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
         a.show_stem = false;
     }
     let mut plain_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets);
+    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator);
     let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
@@ -1028,14 +1056,14 @@ fn callout_presets_render_pixels_and_respect_fade() {
         scene.layers.push(layer);
 
         let mut faded = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets);
+        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator);
         assert!(
             faded.data().iter().all(|&b| b == 0),
             "expected no pixels at fade-in start for {preset:?}"
         );
 
         let mut visible = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets);
+        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator);
         let nz = visible.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(
             nz > 100,
@@ -1060,7 +1088,7 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
     };
     let w = 131u32;
     let h = 97u32;
-    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom);
+    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom, ProjectionMode::Mercator);
     let coords = visible_tiles_for_frustum(&frustum);
     assert!(coords.len() >= 3);
 
@@ -1107,8 +1135,32 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
         let mut bg_cache = BackgroundCache::default();
         let mut pm1 = Pixmap::new(w, h).expect("pixmap");
         let mut pm2 = Pixmap::new(w, h).expect("pixmap");
-        render_tiles_pass(&mut pm1, &cam, bm, &tiles, None, draft, &bg, &style, &mut bg_cache);
-        render_tiles_pass(&mut pm2, &cam, bm, &tiles, None, draft, &bg, &style, &mut bg_cache);
+        render_tiles_pass(
+            &mut pm1,
+            &cam,
+            bm,
+            &tiles,
+            None,
+            draft,
+            &bg,
+            &style,
+            ProjectionMode::Mercator,
+            &GlobeAtmosphere::default(),
+            &mut bg_cache,
+        );
+        render_tiles_pass(
+            &mut pm2,
+            &cam,
+            bm,
+            &tiles,
+            None,
+            draft,
+            &bg,
+            &style,
+            ProjectionMode::Mercator,
+            &GlobeAtmosphere::default(),
+            &mut bg_cache,
+        );
         assert_eq!(pm1.data(), pm2.data(), "render_tiles_pass must be deterministic (draft={draft})");
 
         // Build pure sequential reference using the exact pre-PERF-01 formula.
@@ -1234,4 +1286,127 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
             "parallel scanline tiles pass must match sequential reference (draft={draft})"
         );
     }
+}
+
+#[test]
+fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 4 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+    let green_png = make_solid_png([30, 140, 60, 255]);
+    cache
+        .put(bm.id, tc_tiles::frustum::TileCoord { z: 0, x: 0, y: 0 }, &green_png)
+        .expect("seed z0");
+    let tiles = TileManager::new(cache, 1);
+
+    let cam = CameraState {
+        lon: 20.0,
+        lat: 10.0,
+        zoom: 1.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let w = 128u32;
+    let h = 128u32;
+    let bg = MapBackground {
+        mode: BackgroundMode::Solid,
+        color_top: [8, 12, 22, 255],
+        color_bottom: [8, 12, 22, 255],
+        image_path: None,
+        edge_fade: 0.0,
+    };
+    let atmo = GlobeAtmosphere {
+        enabled: true,
+        color: [95, 165, 255, 255],
+        intensity: 0.85,
+    };
+
+    // 1. Tile + space background + outer atmosphere halo
+    let mut pm = Pixmap::new(w, h).expect("pixmap");
+    let mut bg_cache = BackgroundCache::default();
+    render_tiles_pass(
+        &mut pm,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &MapStyle::default(),
+        ProjectionMode::Globe,
+        &atmo,
+        &mut bg_cache,
+    );
+
+    let center = px_rgb(&pm, w / 2, h / 2);
+    assert!(center[1] > 120 && center[0] < 60, "expected green globe center, got {center:?}");
+    let corner = px_rgb(&pm, 2, 2);
+    assert_eq!(corner, [8, 12, 22], "far space corner must preserve background");
+
+    // Walk right from center until first pixel outside sphere; verify outer glow tint exceeds space bg.
+    let mut saw_halo = false;
+    for x in (w / 2)..w {
+        let p = px_rgb(&pm, x, h / 2);
+        if p[2] > bg.color_top[2] + 20 && p[1] < 130 && p[0] < 90 {
+            saw_halo = true;
+            break;
+        }
+    }
+    assert!(saw_halo, "expected atmosphere halo tint near globe limb");
+
+    // 2. Anchor backface culling: front pin draws red, antipode pin draws nothing.
+    let mut assets = AnchorAssets::new();
+    let mut scene_anti = Scene::default_indonesia("Anti");
+    scene_anti.layers.push(Layer::new(
+        "Antipode Pin",
+        10.0,
+        LayerKind::Pin {
+            label: "".into(),
+            anchor: Anchor {
+                lon: cam.lon + 180.0,
+                lat: -cam.lat,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            color: [255, 30, 30, 255],
+            radius_px: 20.0,
+        },
+    ));
+    let mut pm_anti = Pixmap::new(w, h).expect("pixmap");
+    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe);
+    assert!(
+        pm_anti.data().iter().all(|&b| b == 0),
+        "antipode pin must be completely culled"
+    );
+
+    let mut scene_front = Scene::default_indonesia("Front");
+    scene_front.layers.push(Layer::new(
+        "Front Pin",
+        10.0,
+        LayerKind::Pin {
+            label: "".into(),
+            anchor: Anchor {
+                lon: cam.lon,
+                lat: cam.lat,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            color: [255, 30, 30, 255],
+            radius_px: 20.0,
+        },
+    ));
+    let mut pm_front = Pixmap::new(w, h).expect("pixmap");
+    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe);
+    let fc = px_rgb(&pm_front, w / 2, h / 2);
+    assert!(fc[0] > 200 && fc[1] < 80, "front pin must render red at center, got {fc:?}");
 }

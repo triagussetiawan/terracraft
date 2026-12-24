@@ -149,7 +149,13 @@ pub async fn export_project_mp4(
             for f in 0..scene_frames {
                 let t = f as f64 / fps as f64;
                 let cam = evaluate_scene_camera(scene, t);
-                let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
+                let frustum = frustum_for_camera(
+                    &cam,
+                    w,
+                    h,
+                    basemap.max_zoom,
+                    project.settings.projection,
+                );
                 for coord in visible_tiles_for_frustum(&frustum) {
                     needed.insert(coord);
                     for parent in parent_tiles(coord, 2) {
@@ -254,7 +260,13 @@ pub async fn export_project_mp4(
             let cam = evaluate_scene_camera(scene, t);
 
             if settings.fetch_online_tiles {
-                let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
+                let frustum = frustum_for_camera(
+                    &cam,
+                    w,
+                    h,
+                    basemap.max_zoom,
+                    project.settings.projection,
+                );
                 let coords = visible_tiles_for_frustum(&frustum);
                 let _ = tiles
                     .ensure_tiles_for_view(basemap, &coords, settings.wait_for_tiles_timeout)
@@ -264,6 +276,8 @@ pub async fn export_project_mp4(
             let bg = scene.effective_background(&project.settings);
             let map_style = &project.settings.map_style;
             let post_fx = &project.settings.post_fx;
+            let projection = project.settings.projection;
+            let atmosphere = &project.settings.globe_atmosphere;
             let frame_seed = global_frame as u32;
             let use_mb = post_fx.motion_blur_enabled && post_fx.motion_blur_samples >= 2;
             let frame_bytes = if use_mb {
@@ -294,6 +308,8 @@ pub async fn export_project_mp4(
                             &project.subtitles,
                             &project.subtitle_style,
                             sub_global_t,
+                            projection,
+                            atmosphere,
                             cfg,
                         );
                         sub_frames.push(bytes);
@@ -313,6 +329,8 @@ pub async fn export_project_mp4(
                         &project.subtitles,
                         &project.subtitle_style,
                         global_t,
+                        projection,
+                        atmosphere,
                         cfg,
                     )
                 }
@@ -330,6 +348,8 @@ pub async fn export_project_mp4(
                     &project.subtitles,
                     &project.subtitle_style,
                     global_t,
+                    projection,
+                    atmosphere,
                     cfg,
                 )
             };

@@ -239,6 +239,42 @@ impl Default for PostFxSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionMode {
+    #[default]
+    Mercator,
+    Globe,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GlobeAtmosphere {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_atmosphere_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_atmosphere_intensity")]
+    pub intensity: f32,
+}
+
+fn default_atmosphere_color() -> [u8; 4] {
+    [95, 165, 255, 255]
+}
+
+fn default_atmosphere_intensity() -> f32 {
+    0.65
+}
+
+impl Default for GlobeAtmosphere {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            color: default_atmosphere_color(),
+            intensity: default_atmosphere_intensity(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
@@ -250,6 +286,10 @@ pub struct ProjectSettings {
     pub map_style: MapStyle,
     #[serde(default)]
     pub post_fx: PostFxSettings,
+    #[serde(default)]
+    pub projection: ProjectionMode,
+    #[serde(default)]
+    pub globe_atmosphere: GlobeAtmosphere,
 }
 
 impl Default for ProjectSettings {
@@ -261,6 +301,8 @@ impl Default for ProjectSettings {
             default_background: MapBackground::default(),
             map_style: MapStyle::default(),
             post_fx: PostFxSettings::default(),
+            projection: ProjectionMode::default(),
+            globe_atmosphere: GlobeAtmosphere::default(),
         }
     }
 }
@@ -1023,5 +1065,33 @@ mod tests {
         assert!((parsed.settings.post_fx.watermark_scale - 0.12).abs() < 1e-6);
         assert!((parsed.settings.post_fx.watermark_opacity - 0.85).abs() < 1e-6);
         assert!(!parsed.scenes[0].layers[0].motion_blur);
+    }
+
+    #[test]
+    fn legacy_project_json_without_projection_or_atmosphere_deserializes_as_mercator() {
+        let mut project = Project::default_portrait("Legacy Globe Test");
+        let mut val = serde_json::to_value(&project).unwrap();
+        let settings = val["settings"].as_object_mut().unwrap();
+        settings.remove("projection");
+        settings.remove("globe_atmosphere");
+
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.settings.projection, ProjectionMode::Mercator);
+        assert!(parsed.settings.globe_atmosphere.enabled);
+        assert_eq!(parsed.settings.globe_atmosphere.color, [95, 165, 255, 255]);
+        assert!((parsed.settings.globe_atmosphere.intensity - 0.65).abs() < 1e-6);
+
+        project.settings.projection = ProjectionMode::Globe;
+        project.settings.globe_atmosphere = GlobeAtmosphere {
+            enabled: false,
+            color: [120, 180, 255, 255],
+            intensity: 0.4,
+        };
+        let json = serde_json::to_string(&project).unwrap();
+        let roundtrip: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip.settings.projection, ProjectionMode::Globe);
+        assert!(!roundtrip.settings.globe_atmosphere.enabled);
+        assert_eq!(roundtrip.settings.globe_atmosphere.color, [120, 180, 255, 255]);
+        assert!((roundtrip.settings.globe_atmosphere.intensity - 0.4).abs() < 1e-6);
     }
 }

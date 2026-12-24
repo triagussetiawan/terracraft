@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tc_anim::anchor::{
     camera_view_proj, evaluate_layer_entrance, evaluate_layer_keyframe,
-    lonlat_to_local_world_scaled, project_anchor, project_world_point, sample_path_at,
-    viewport_scale,
+    lonlat_to_local_world_scaled, project_anchor, project_anchor_with_globe, project_world_point,
+    sample_path_at, viewport_scale, AnchorScreenTransform, GlobeCamera,
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, CalloutPreset, CalloutStyle, Layer, LayerKind, OrientationMode, Scene, TextStyle,
+    Anchor, CalloutPreset, CalloutStyle, Layer, LayerKind, OrientationMode, ProjectionMode, Scene,
+    TextStyle,
 };
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
 use tiny_skia::{
@@ -98,17 +99,49 @@ impl AnchorAssets {
     }
 }
 
+#[inline]
+fn project_anchor_dispatch(
+    globe_cam: Option<&GlobeCamera>,
+    cam: &CameraState,
+    anchor: &Anchor,
+    heading: Option<f64>,
+    w: f32,
+    h: f32,
+) -> Option<AnchorScreenTransform> {
+    if let Some(gc) = globe_cam {
+        project_anchor_with_globe(gc, anchor, heading)
+    } else {
+        project_anchor(cam, anchor, heading, w, h)
+    }
+}
+
+#[inline]
+fn standing_squash_dispatch(globe_cam: Option<&GlobeCamera>, anchor: &Anchor, pitch_deg: f64) -> f32 {
+    if let Some(gc) = globe_cam {
+        let p = gc.lonlat_to_world(anchor.lon, anchor.lat, anchor.height);
+        let ndotv = gc.surface_ndotv(p);
+        let local_pitch_deg = ndotv.acos().to_degrees();
+        standing_pitch_squash(local_pitch_deg)
+    } else {
+        standing_pitch_squash(pitch_deg)
+    }
+}
+
 pub fn render_anchor_layers(
     pixmap: &mut Pixmap,
     cam: &CameraState,
     scene: &Scene,
     time_s: f64,
     assets: &mut AnchorAssets,
+    projection: ProjectionMode,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
     let vp = camera_view_proj(cam, w, h);
+    let globe_cam = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
+    let gc_ref = globe_cam.as_ref();
     let layers = &scene.layers;
 
     for layer in layers {
@@ -177,11 +210,12 @@ pub fn render_anchor_layers(
             } => {
                 let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
                     let s = tx.scale * eff_scale_mul * zs * rs;
                     let r = (*radius_px * s).clamp(2.0, 256.0 * rs);
                     draw_shadow_and_stem(
                         pixmap,
+                        gc_ref,
                         cam,
                         vp,
                         &eff,
@@ -191,8 +225,8 @@ pub fn render_anchor_layers(
                         h,
                         rs,
                     );
+                    let squash = standing_squash_dispatch(gc_ref, &eff, cam.pitch);
                     let (pin_cx, pin_cy) = if eff.orientation == OrientationMode::Standing3D {
-                        let squash = standing_pitch_squash(cam.pitch);
                         let lift = r * squash + 2.0 * rs;
                         (
                             tx.screen_pos.x + lift * tx.rotation_rad.sin(),
@@ -218,7 +252,7 @@ pub fn render_anchor_layers(
                                     pin_cx + gap * tx.rotation_rad.sin(),
                                     pin_cy - gap * tx.rotation_rad.cos(),
                                     tx.rotation_rad,
-                                    standing_pitch_squash(cam.pitch),
+                                    squash,
                                 )
                             } else {
                                 (
@@ -248,7 +282,7 @@ pub fn render_anchor_layers(
             } => {
                 let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
                     let fs = style.font_size * tx.scale * eff_scale_mul * zs * rs;
                     // Real 3D fly-through feel: hide smoothly when zoomed too far out
                     // or when camera flies right through/past the floating label
@@ -265,6 +299,7 @@ pub fn render_anchor_layers(
                             .clamp(10.0 * rs, 180.0 * rs);
                         draw_shadow_and_stem(
                             pixmap,
+                            gc_ref,
                             cam,
                             vp,
                             &eff,
@@ -283,9 +318,16 @@ pub fn render_anchor_layers(
                         };
                         let pitch_squash = match eff.orientation {
                             OrientationMode::FlatOnMap => {
-                                (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
+                                if let Some(gc) = gc_ref {
+                                    let p = gc.lonlat_to_world(eff.lon, eff.lat, eff.height);
+                                    (gc.surface_ndotv(p) as f32).clamp(0.25, 1.0)
+                                } else {
+                                    (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
+                                }
                             }
-                            OrientationMode::Standing3D => standing_pitch_squash(cam.pitch),
+                            OrientationMode::Standing3D => {
+                                standing_squash_dispatch(gc_ref, &eff, cam.pitch)
+                            }
                             _ => 1.0,
                         };
                         draw_text_transformed(
@@ -314,13 +356,14 @@ pub fn render_anchor_layers(
                     resolve_path_anchor(&eff_base, path_layer_id.as_deref(), layers, time_s);
                 let effective_anchor = apply_delta(effective_anchor);
                 if let (Some(tx), Some(img)) = (
-                    project_anchor(cam, &effective_anchor, heading, w, h),
+                    project_anchor_dispatch(gc_ref, cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
                 ) {
                     let dw = (*width_px * tx.scale * eff_scale_mul * zs * rs).max(1.0);
                     let dh = (*height_px * tx.scale * eff_scale_mul * zs * rs).max(1.0);
                     draw_shadow_and_stem(
                         pixmap,
+                        gc_ref,
                         cam,
                         vp,
                         &effective_anchor,
@@ -331,7 +374,7 @@ pub fn render_anchor_layers(
                         rs,
                     );
                     let (cx, cy, draw_h) = if effective_anchor.orientation == OrientationMode::Standing3D {
-                        let dh_eff = (dh * standing_pitch_squash(cam.pitch)).max(1.0);
+                        let dh_eff = (dh * standing_squash_dispatch(gc_ref, &effective_anchor, cam.pitch)).max(1.0);
                         // Position bottom-center at `tx.screen_pos` so standing image rests on ground/stem.
                         let cx = tx.screen_pos.x + dh_eff * 0.5 * tx.rotation_rad.sin();
                         let cy = tx.screen_pos.y - dh_eff * 0.5 * tx.rotation_rad.cos();
@@ -359,11 +402,12 @@ pub fn render_anchor_layers(
             } => {
                 let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
                     let s = tx.scale * eff_scale_mul * zs * rs;
                     if s > 0.01 && s <= 12.0 * rs.max(1.0) {
                         draw_shadow_and_stem(
                             pixmap,
+                            gc_ref,
                             cam,
                             vp,
                             &eff,
@@ -408,6 +452,7 @@ fn standing_pitch_squash(pitch_deg: f64) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn draw_shadow_and_stem(
     pixmap: &mut Pixmap,
+    globe_cam: Option<&GlobeCamera>,
     cam: &CameraState,
     vp: glam::Mat4,
     anchor: &Anchor,
@@ -420,16 +465,26 @@ fn draw_shadow_and_stem(
     if (!anchor.show_shadow && !(anchor.show_stem && anchor.height > 0.5)) || opacity <= 0.001 {
         return;
     }
-    let ground_world =
-        lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, 0.0, rs as f64);
-    let Some((ground_pos, _)) = project_world_point(vp, ground_world, w, h) else {
+    let ground_opt = if let Some(gc) = globe_cam {
+        gc.project_lonlat(anchor.lon, anchor.lat, 0.0)
+    } else {
+        let ground_world =
+            lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, 0.0, rs as f64);
+        project_world_point(vp, ground_world, w, h)
+    };
+    let Some((ground_pos, _)) = ground_opt else {
         return;
     };
 
     if anchor.show_shadow {
         let height_factor = (1.0 - (anchor.height.max(0.0) as f32 / 600.0).min(0.45)).clamp(0.55, 1.0);
         let rx = (base_shadow_rx * height_factor).max(3.0 * rs);
-        let ry = (rx * (cam.pitch as f32).to_radians().cos().max(0.22)).max(1.5 * rs);
+        let ry_cos = if let Some(gc) = globe_cam {
+            gc.surface_ndotv(gc.lonlat_to_world(anchor.lon, anchor.lat, 0.0)) as f32
+        } else {
+            (cam.pitch as f32).to_radians().cos()
+        };
+        let ry = (rx * ry_cos.max(0.22)).max(1.5 * rs);
         let shadow_alpha = (105.0 * opacity * (0.7 + 0.3 * height_factor)).clamp(0.0, 255.0) as u8;
         if shadow_alpha > 0 {
             draw_ellipse(pixmap, ground_pos.x, ground_pos.y, rx, ry, [0, 0, 0, shadow_alpha]);
@@ -437,9 +492,14 @@ fn draw_shadow_and_stem(
     }
 
     if anchor.show_stem && anchor.height > 0.5 {
-        let top_world =
-            lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, anchor.height, rs as f64);
-        if let Some((top_pos, _)) = project_world_point(vp, top_world, w, h) {
+        let top_opt = if let Some(gc) = globe_cam {
+            gc.project_lonlat(anchor.lon, anchor.lat, anchor.height)
+        } else {
+            let top_world =
+                lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, anchor.height, rs as f64);
+            project_world_point(vp, top_world, w, h)
+        };
+        if let Some((top_pos, _)) = top_opt {
             let mut pb = PathBuilder::new();
             pb.move_to(ground_pos.x, ground_pos.y);
             pb.line_to(top_pos.x, top_pos.y);

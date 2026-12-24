@@ -9,7 +9,7 @@ use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
     CameraKeyframe, EasingKind, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
-    RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
+    ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
@@ -99,12 +99,27 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "set_project_settings",
-            "description": "Update project basemap, scene duration, default map background, map style, post-FX settings, or camera auto-follow layer.",
+            "description": "Update project basemap, projection mode, globe atmosphere, scene duration, default map background, map style, post-FX settings, or camera auto-follow layer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to .terracraft.json file." },
                     "basemap_id": { "type": "string", "description": "Basemap identifier." },
+                    "projection": { "type": "string", "enum": ["mercator", "globe"], "description": "Map projection mode ('mercator' or 'globe')." },
+                    "globe_atmosphere": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "color": {
+                                "oneOf": [
+                                    rgba_schema,
+                                    { "type": "string", "description": "Hex color '#rrggbb' or '#rrggbbaa'." }
+                                ]
+                            },
+                            "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        },
+                        "additionalProperties": false
+                    },
                     "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Duration in seconds for the active/first scene." },
                     "camera_follow_layer_id": { "type": ["string", "null"], "description": "Layer ID for camera auto-follow, or null to disable." },
                     "background": {
@@ -600,6 +615,35 @@ fn tool_create_project(args: &Value) -> Result<Value, String> {
     if let Some(bm) = opt_str(args, "basemap_id") {
         project.settings.basemap_id = bm.to_string();
     }
+    if let Some(proj_str) = opt_str(args, "projection") {
+        project.settings.projection = match proj_str {
+            "mercator" => ProjectionMode::Mercator,
+            "globe" => ProjectionMode::Globe,
+            other => {
+                return Err(format!(
+                    "Invalid projection '{other}': expected 'mercator' or 'globe'"
+                ))
+            }
+        };
+    }
+    if let Some(atmo_val) = args.get("globe_atmosphere") {
+        let atmo_obj = atmo_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'globe_atmosphere' must be an object".to_string())?;
+        let atmo = &mut project.settings.globe_atmosphere;
+        if let Some(v) = atmo_obj.get("enabled") {
+            atmo.enabled = v.as_bool().ok_or_else(|| {
+                "Parameter 'globe_atmosphere.enabled' must be a boolean".to_string()
+            })?;
+        }
+        if let Some(v) = atmo_obj.get("color") {
+            atmo.color = parse_color_hex_or_rgba(v, "globe_atmosphere.color")?;
+        }
+        if let Some(v) = atmo_obj.get("intensity") {
+            atmo.intensity =
+                parse_finite_f64_value(v, "globe_atmosphere.intensity")?.clamp(0.0, 1.0) as f32;
+        }
+    }
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
@@ -643,6 +687,8 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
         "schema_version": project.schema_version,
         "meta": project.meta,
         "settings": project.settings,
+        "projection": project.settings.projection,
+        "globe_atmosphere": project.settings.globe_atmosphere,
         "map_style": project.settings.map_style,
         "post_fx": project.settings.post_fx,
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
@@ -716,6 +762,35 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
 
     if let Some(bm) = opt_str(args, "basemap_id") {
         project.settings.basemap_id = bm.to_string();
+    }
+    if let Some(proj_str) = opt_str(args, "projection") {
+        project.settings.projection = match proj_str {
+            "mercator" => ProjectionMode::Mercator,
+            "globe" => ProjectionMode::Globe,
+            other => {
+                return Err(format!(
+                    "Invalid projection '{other}': expected 'mercator' or 'globe'"
+                ))
+            }
+        };
+    }
+    if let Some(atmo_val) = args.get("globe_atmosphere") {
+        let atmo_obj = atmo_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'globe_atmosphere' must be an object".to_string())?;
+        let atmo = &mut project.settings.globe_atmosphere;
+        if let Some(v) = atmo_obj.get("enabled") {
+            atmo.enabled = v.as_bool().ok_or_else(|| {
+                "Parameter 'globe_atmosphere.enabled' must be a boolean".to_string()
+            })?;
+        }
+        if let Some(v) = atmo_obj.get("color") {
+            atmo.color = parse_color_hex_or_rgba(v, "globe_atmosphere.color")?;
+        }
+        if let Some(v) = atmo_obj.get("intensity") {
+            atmo.intensity =
+                parse_finite_f64_value(v, "globe_atmosphere.intensity")?.clamp(0.0, 1.0) as f32;
+        }
     }
     if let Some(dur) = opt_f64(args, "duration_s")? {
         if dur <= 0.0 {
@@ -872,6 +947,8 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "path": path.to_string_lossy(),
         "basemap_id": project.settings.basemap_id,
+        "projection": project.settings.projection,
+        "globe_atmosphere": project.settings.globe_atmosphere,
         "duration_s": project.scenes.first().map(|s| s.duration_s).unwrap_or(0.0),
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
         "default_background": project.settings.default_background,
@@ -1881,7 +1958,13 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     let basemap = basemap_by_id(&project.settings.basemap_id);
 
     if fetch_online {
-        let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
+        let frustum = frustum_for_camera(
+            &cam,
+            w,
+            h,
+            basemap.max_zoom,
+            project.settings.projection,
+        );
         let mut needed: HashSet<TileCoord> = HashSet::new();
         for coord in visible_tiles_for_frustum(&frustum) {
             needed.insert(coord);
@@ -1908,6 +1991,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     let mut assets = AnchorAssets::new();
     let background = scene.effective_background(&project.settings);
     let map_style = &project.settings.map_style;
+    let projection = project.settings.projection;
+    let atmosphere = &project.settings.globe_atmosphere;
 
     render_tiles_pass(
         &mut pixmap,
@@ -1918,11 +2003,13 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         false,
         background,
         map_style,
+        projection,
+        atmosphere,
         &mut bg_cache,
     );
     let frame_seed = (t.max(0.0) * project.meta.fps.max(1) as f64).round() as u32;
-    render_vector_layers(&mut pixmap, &cam, scene, local_t);
-    render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets);
+    render_vector_layers(&mut pixmap, &cam, scene, local_t, projection);
+    render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, projection);
     tc_render::postfx_pass::render_vignette_and_grain_pass(
         &mut pixmap,
         &project.settings.post_fx,
@@ -2111,6 +2198,31 @@ fn parse_rgba_value(v: &Value, key: &str) -> Result<[u8; 4], String> {
         out[i] = n as u8;
     }
     Ok(out)
+}
+
+fn parse_color_hex_or_rgba(v: &Value, key: &str) -> Result<[u8; 4], String> {
+    if let Some(s) = v.as_str() {
+        let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+        if hex.len() == 6 || hex.len() == 8 {
+            let r = u8::from_str_radix(&hex[0..2], 16)
+                .map_err(|_| format!("Invalid hex color for '{key}': '{s}'"))?;
+            let g = u8::from_str_radix(&hex[2..4], 16)
+                .map_err(|_| format!("Invalid hex color for '{key}': '{s}'"))?;
+            let b = u8::from_str_radix(&hex[4..6], 16)
+                .map_err(|_| format!("Invalid hex color for '{key}': '{s}'"))?;
+            let a = if hex.len() == 8 {
+                u8::from_str_radix(&hex[6..8], 16)
+                    .map_err(|_| format!("Invalid hex color for '{key}': '{s}'"))?
+            } else {
+                255
+            };
+            return Ok([r, g, b, a]);
+        }
+        return Err(format!(
+            "Parameter '{key}' hex string must be '#rrggbb' or '#rrggbbaa', got '{s}'"
+        ));
+    }
+    parse_rgba_value(v, key)
 }
 
 fn parse_finite_f64_value(v: &Value, key: &str) -> Result<f64, String> {

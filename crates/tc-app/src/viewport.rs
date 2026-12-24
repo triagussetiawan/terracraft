@@ -2,12 +2,15 @@ use crate::theme;
 use eframe::egui::{self, Color32, Painter, Pos2, Shape, Stroke};
 use tc_anim::anchor::{
     camera_view_proj, lonlat_to_local_world_scaled, project_world_point, viewport_scale,
-    world_pixels,
+    world_pixels, GlobeCamera,
 };
 use tc_anim::camera::CameraState;
-use tc_core::project::{eval_cubic_bezier, sample_bezier_path, BezierNode, LayerKind};
+use tc_core::project::{
+    eval_cubic_bezier, sample_bezier_path, BezierNode, LayerKind, ProjectionMode,
+};
 use tc_geo::projection::{
-    lonlat_to_mercator, mercator_to_lonlat, shortest_lon_delta, wrap_lon, MAX_MERCATOR_LAT,
+    lonlat_to_mercator, mercator_to_lonlat, shortest_lon_delta, sphere_to_lonlat, wrap_lon,
+    MAX_MERCATOR_LAT,
 };
 
 pub const MAX_LEGACY_EDITABLE_POINTS: usize = 200;
@@ -82,7 +85,7 @@ pub fn handle_camera_orbit_and_zoom(
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
-            cam.zoom = (cam.zoom + (scroll as f64) * 0.008).clamp(0.8, 19.0);
+            cam.zoom = (cam.zoom + (scroll as f64) * 0.008).clamp(0.5, 19.0);
             result.zoomed = true;
         }
     }
@@ -100,7 +103,26 @@ pub fn handle_camera_orbit_and_zoom(
 }
 
 /// Pan the map camera by a screen-space drag delta.
-pub fn pan_camera(cam: &mut CameraState, rect: egui::Rect, delta: egui::Vec2) {
+pub fn pan_camera(
+    cam: &mut CameraState,
+    rect: egui::Rect,
+    delta: egui::Vec2,
+    projection: ProjectionMode,
+) {
+    if projection == ProjectionMode::Globe {
+        let h = rect.height().max(1.0) as f64;
+        let gc = GlobeCamera::from_camera(cam, rect.width().max(1.0) as f64, h);
+        let deg_per_px = (gc.span_rad / h).to_degrees().min(180.0 / h * 1.4);
+        let br = (cam.bearing as f64).to_radians();
+        let dx = -delta.x as f64 * deg_per_px;
+        let dy = delta.y as f64 * deg_per_px;
+        let east_deg = dx * br.cos() + dy * br.sin();
+        let north_deg = -dx * br.sin() + dy * br.cos();
+        let cos_lat = cam.lat.clamp(-85.0, 85.0).to_radians().cos().max(0.15);
+        cam.lon = wrap_lon(cam.lon + east_deg / cos_lat);
+        cam.lat = (cam.lat + north_deg).clamp(-85.0, 85.0);
+        return;
+    }
     let wp = world_pixels(cam.zoom) * viewport_scale(rect.height() as f64);
     let br = (cam.bearing as f64).to_radians();
     let dx_local = (-delta.x as f64) * br.cos() - (-delta.y as f64) * br.sin();
@@ -113,8 +135,24 @@ pub fn pan_camera(cam: &mut CameraState, rect: egui::Rect, delta: egui::Vec2) {
     cam.lat = nlat.clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
 }
 
-/// Exact inverse ray-plane intersection from viewport screen position onto `z = 0` Mercator plane.
-pub fn screen_to_lonlat(pos: egui::Pos2, rect: egui::Rect, cam: &CameraState) -> Option<[f64; 2]> {
+/// Exact inverse ray intersection from viewport screen position onto the `z = 0` Mercator plane
+/// (or unit sphere in `Globe` mode; returns `None` when clicking empty space off the globe).
+pub fn screen_to_lonlat(
+    pos: egui::Pos2,
+    rect: egui::Rect,
+    cam: &CameraState,
+    projection: ProjectionMode,
+) -> Option<[f64; 2]> {
+    if projection == ProjectionMode::Globe {
+        let w = rect.width().max(1.0) as f64;
+        let h = rect.height().max(1.0) as f64;
+        let ndc_x = 2.0 * ((pos.x - rect.left()) as f64 / w) - 1.0;
+        let ndc_y = 1.0 - 2.0 * ((pos.y - rect.top()) as f64 / h);
+        let gc = GlobeCamera::from_camera(cam, w, h);
+        let p = gc.intersect_sphere(ndc_x, ndc_y)?;
+        let (lon, lat) = sphere_to_lonlat([p.x, p.y, p.z]);
+        return Some([lon, lat]);
+    }
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
     let ndc_x = 2.0 * ((pos.x - rect.left()) / w) - 1.0;
@@ -145,14 +183,20 @@ pub fn screen_to_lonlat(pos: egui::Pos2, rect: egui::Rect, cam: &CameraState) ->
     Some([lon, lat])
 }
 
-/// Project `(lon, lat)` at `z = 0` onto viewport screen coordinates using a precomputed `vp`.
+/// Project `(lon, lat)` at `z = 0` onto viewport screen coordinates using a precomputed `vp`
+/// or optional `GlobeCamera`.
 pub fn project_lonlat_with_vp(
     lon: f64,
     lat: f64,
     rect: egui::Rect,
     cam: &CameraState,
     vp: glam::Mat4,
+    globe_cam: Option<&GlobeCamera>,
 ) -> Option<Pos2> {
+    if let Some(gc) = globe_cam {
+        let (sp, _) = gc.project_lonlat(lon, lat, 0.0)?;
+        return Some(egui::pos2(rect.left() + sp.x, rect.top() + sp.y));
+    }
     let w = rect.width().max(1.0);
     let h = rect.height().max(1.0);
     let rs = viewport_scale(h as f64);
@@ -163,9 +207,19 @@ pub fn project_lonlat_with_vp(
 }
 
 /// Project `(lon, lat)` at `z = 0` onto viewport screen coordinates.
-pub fn project_lonlat(lon: f64, lat: f64, rect: egui::Rect, cam: &CameraState) -> Option<Pos2> {
-    let vp = camera_view_proj(cam, rect.width().max(1.0), rect.height().max(1.0));
-    project_lonlat_with_vp(lon, lat, rect, cam, vp)
+pub fn project_lonlat(
+    lon: f64,
+    lat: f64,
+    rect: egui::Rect,
+    cam: &CameraState,
+    projection: ProjectionMode,
+) -> Option<Pos2> {
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let vp = camera_view_proj(cam, w, h);
+    let gc = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
+    project_lonlat_with_vp(lon, lat, rect, cam, vp, gc.as_ref())
 }
 
 fn total_polygon_points(rings: &[Vec<[f64; 2]>]) -> usize {
@@ -349,8 +403,13 @@ fn hit_test_nodes_with_radius(
     active_node_idx: Option<usize>,
     vertex_radius_px: f32,
     handle_radius_px: f32,
+    projection: ProjectionMode,
 ) -> Option<VertexDragTarget> {
-    let vp = camera_view_proj(cam, rect.width().max(1.0), rect.height().max(1.0));
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let vp = camera_view_proj(cam, w, h);
+    let gc = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
     let mut best_handle: Option<(VertexDragTarget, f32)> = None;
     for (i, node) in nodes.iter().enumerate() {
         if !should_show_handles(i, node, active_node_idx) {
@@ -363,6 +422,7 @@ fn hit_test_nodes_with_radius(
                 rect,
                 cam,
                 vp,
+                gc.as_ref(),
             ) {
                 let d = hp.distance(pos);
                 if d <= handle_radius_px && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
@@ -377,6 +437,7 @@ fn hit_test_nodes_with_radius(
                 rect,
                 cam,
                 vp,
+                gc.as_ref(),
             ) {
                 let d = hp.distance(pos);
                 if d <= handle_radius_px && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
@@ -391,7 +452,8 @@ fn hit_test_nodes_with_radius(
 
     let mut best_node: Option<(VertexDragTarget, f32)> = None;
     for (i, node) in nodes.iter().enumerate() {
-        if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) {
+        if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp, gc.as_ref())
+        {
             let d = sp.distance(pos);
             if d <= vertex_radius_px && best_node.map(|(_, bd)| d < bd).unwrap_or(true) {
                 best_node = Some((VertexDragTarget::Node(i), d));
@@ -408,6 +470,7 @@ pub fn hit_test_vertices_and_handles(
     cam: &CameraState,
     nodes: &[BezierNode],
     active_node_idx: Option<usize>,
+    projection: ProjectionMode,
 ) -> Option<VertexDragTarget> {
     hit_test_nodes_with_radius(
         pos,
@@ -417,6 +480,7 @@ pub fn hit_test_vertices_and_handles(
         active_node_idx,
         VERTEX_HIT_RADIUS_PX,
         HANDLE_HIT_RADIUS_PX,
+        projection,
     )
 }
 
@@ -427,6 +491,7 @@ pub fn hit_test_draft_vertices_and_handles(
     cam: &CameraState,
     nodes: &[BezierNode],
     active_node_idx: Option<usize>,
+    projection: ProjectionMode,
 ) -> Option<VertexDragTarget> {
     hit_test_nodes_with_radius(
         pos,
@@ -436,14 +501,17 @@ pub fn hit_test_draft_vertices_and_handles(
         active_node_idx,
         DRAFT_HIT_RADIUS_PX,
         DRAFT_HIT_RADIUS_PX,
+        projection,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_handle_pair(
     painter: &Painter,
     rect: egui::Rect,
     cam: &CameraState,
     vp: glam::Mat4,
+    gc: Option<&GlobeCamera>,
     node: &BezierNode,
     node_idx: usize,
     node_screen: Pos2,
@@ -463,6 +531,7 @@ fn draw_handle_pair(
             rect,
             cam,
             vp,
+            gc,
         ) {
             painter.line_segment([node_screen, hp], line_stroke);
             let hovered = hover_target == Some(VertexDragTarget::Handle(node_idx, side));
@@ -594,20 +663,27 @@ pub fn paint_edit_vertices_overlay(
     nodes: &[BezierNode],
     active_node_idx: Option<usize>,
     hover_target: Option<VertexDragTarget>,
+    projection: ProjectionMode,
 ) {
-    let vp = camera_view_proj(cam, rect.width().max(1.0), rect.height().max(1.0));
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let vp = camera_view_proj(cam, w, h);
+    let gc = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
     let clipped = painter.with_clip_rect(rect);
 
     for (i, node) in nodes.iter().enumerate() {
-        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) else {
+        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp, gc.as_ref())
+        else {
             continue;
         };
         if should_show_handles(i, node, active_node_idx) {
-            draw_handle_pair(&clipped, rect, cam, vp, node, i, sp, hover_target);
+            draw_handle_pair(&clipped, rect, cam, vp, gc.as_ref(), node, i, sp, hover_target);
         }
     }
     for (i, node) in nodes.iter().enumerate() {
-        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) else {
+        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp, gc.as_ref())
+        else {
             continue;
         };
         let active = active_node_idx == Some(i);
@@ -618,6 +694,7 @@ pub fn paint_edit_vertices_overlay(
 
 /// Paint real-time Pen tool preview: fill, sampled Bezier stroke, rubber-band preview,
 /// vertex dots (with close ring on node 0), and active Bezier handles.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_pen_overlay(
     painter: &Painter,
     rect: egui::Rect,
@@ -628,17 +705,22 @@ pub fn paint_pen_overlay(
     active_drag_node: Option<usize>,
     hover_target: Option<VertexDragTarget>,
     close_hover: bool,
+    projection: ProjectionMode,
 ) {
     if draft_nodes.is_empty() {
         return;
     }
-    let vp = camera_view_proj(cam, rect.width().max(1.0), rect.height().max(1.0));
+    let w = rect.width().max(1.0);
+    let h = rect.height().max(1.0);
+    let vp = camera_view_proj(cam, w, h);
+    let gc = (projection == ProjectionMode::Globe)
+        .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
     let clipped = painter.with_clip_rect(rect);
 
     let sampled = sample_bezier_path(draft_nodes, false, DEFAULT_BEZIER_SEGMENTS);
     let screen_pts: Vec<Pos2> = sampled
         .iter()
-        .filter_map(|p| project_lonlat_with_vp(p[0], p[1], rect, cam, vp))
+        .filter_map(|p| project_lonlat_with_vp(p[0], p[1], rect, cam, vp, gc.as_ref()))
         .collect();
 
     // Semi-transparent polygon fill preview while drawing >= 3 nodes
@@ -647,7 +729,8 @@ pub fn paint_pen_overlay(
         let mut fill_poly = screen_pts.clone();
         if let Some(cur) = cursor_lonlat {
             if !close_hover {
-                if let Some(cp) = project_lonlat_with_vp(cur[0], cur[1], rect, cam, vp) {
+                if let Some(cp) = project_lonlat_with_vp(cur[0], cur[1], rect, cam, vp, gc.as_ref())
+                {
                     fill_poly.push(cp);
                 }
             }
@@ -684,13 +767,13 @@ pub fn paint_pen_overlay(
                 (0..=16)
                     .filter_map(|s| {
                         let p = eval_cubic_bezier(last, &target_node, s as f64 / 16.0);
-                        project_lonlat_with_vp(p[0], p[1], rect, cam, vp)
+                        project_lonlat_with_vp(p[0], p[1], rect, cam, vp, gc.as_ref())
                     })
                     .collect()
             } else {
                 [last.pos, target]
                     .iter()
-                    .filter_map(|p| project_lonlat_with_vp(p[0], p[1], rect, cam, vp))
+                    .filter_map(|p| project_lonlat_with_vp(p[0], p[1], rect, cam, vp, gc.as_ref()))
                     .collect()
             };
             draw_dashed_polyline(&clipped, &rubber_pts, rubber_stroke, 6.0, 4.0);
@@ -703,14 +786,16 @@ pub fn paint_pen_overlay(
         if !should_show_handles(i, node, active_idx) {
             continue;
         }
-        if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) {
-            draw_handle_pair(&clipped, rect, cam, vp, node, i, sp, hover_target);
+        if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp, gc.as_ref())
+        {
+            draw_handle_pair(&clipped, rect, cam, vp, gc.as_ref(), node, i, sp, hover_target);
         }
     }
 
     // Vertex dots (with close ring on first node when hovering to close a Polygon)
     for (i, node) in draft_nodes.iter().enumerate() {
-        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) else {
+        let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp, gc.as_ref())
+        else {
             continue;
         };
         if i == 0 && close_hover && pen_kind == PenKind::Polygon && draft_nodes.len() >= 3 {
@@ -829,8 +914,8 @@ mod tests {
             handle_in: [-1.5, 0.0],
             handle_out: [1.5, 0.0],
         }];
-        let vp_pos = project_lonlat(0.0, 0.0, rect, &cam).unwrap();
-        let hp_out = project_lonlat(1.5, 0.0, rect, &cam).unwrap();
+        let vp_pos = project_lonlat(0.0, 0.0, rect, &cam, ProjectionMode::Mercator).unwrap();
+        let hp_out = project_lonlat(1.5, 0.0, rect, &cam, ProjectionMode::Mercator).unwrap();
 
         // 9.5px away from vertex still hits because draft radius is 10px
         let hit_node = hit_test_draft_vertices_and_handles(
@@ -839,6 +924,7 @@ mod tests {
             &cam,
             &nodes,
             Some(0),
+            ProjectionMode::Mercator,
         );
         assert_eq!(hit_node, Some(VertexDragTarget::Node(0)));
 
@@ -849,6 +935,7 @@ mod tests {
             &cam,
             &nodes,
             Some(0),
+            ProjectionMode::Mercator,
         );
         assert_eq!(
             hit_handle,
@@ -863,6 +950,7 @@ mod tests {
                 &cam,
                 &nodes,
                 Some(0),
+                ProjectionMode::Mercator,
             ),
             None
         );

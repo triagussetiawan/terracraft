@@ -9,8 +9,8 @@ use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
     Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind, Layer,
-    LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
-    WatermarkCorner,
+    LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle, Scene,
+    TextStyle, WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -176,6 +176,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.selected_subtitle_idx = None;
     app.subtitle_drag_undo_snapshot = None;
     app.post_fx_drag_undo_snapshot = None;
+    app.globe_atmo_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
@@ -467,6 +468,113 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                 }
             });
     });
+
+    ui.add_space(3.0);
+
+    // Compact segmented Projection toggle directly under Basemap
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            egui::RichText::new("Projection:")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+        let current_proj = app.project.settings.projection;
+        let seg_btn = |ui: &mut egui::Ui, label: &str, active: bool| -> egui::Response {
+            let (fill, text, stroke) = if active {
+                (
+                    theme::ACCENT_AMBER,
+                    theme::ACCENT_DARK_TEXT,
+                    Stroke::new(1.0_f32, theme::ACCENT_AMBER),
+                )
+            } else {
+                (
+                    theme::SURFACE_ELEVATED,
+                    theme::TEXT_PRIMARY,
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                )
+            };
+            ui.add(
+                egui::Button::new(egui::RichText::new(label).small().color(text))
+                    .fill(fill)
+                    .stroke(stroke)
+                    .corner_radius(CornerRadius::same(theme::ROUNDING)),
+            )
+        };
+        if seg_btn(ui, "Flat", current_proj == ProjectionMode::Mercator).clicked()
+            && current_proj != ProjectionMode::Mercator
+        {
+            let prev = app.project.clone();
+            app.project.settings.projection = ProjectionMode::Mercator;
+            app.globe_atmo_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+            app.status_msg = "Projection: Flat Mercator".into();
+        }
+        if seg_btn(ui, "3D Globe", current_proj == ProjectionMode::Globe).clicked()
+            && current_proj != ProjectionMode::Globe
+        {
+            let prev = app.project.clone();
+            app.project.settings.projection = ProjectionMode::Globe;
+            app.globe_atmo_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+            app.status_msg = "Projection: 3D Globe".into();
+        }
+    });
+
+    // Inline Globe Atmosphere row shown only when 3D Globe mode is active
+    if app.project.settings.projection == ProjectionMode::Globe {
+        let mut atmo = app.project.settings.globe_atmosphere.clone();
+        let mut discrete_changed = false;
+        let mut drag_started = false;
+        let mut drag_stopped = false;
+        let mut value_changed = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if ui.checkbox(&mut atmo.enabled, "Atmosphere").changed() {
+                discrete_changed = true;
+            }
+            let c_resp = ui
+                .color_edit_button_srgba_unmultiplied(&mut atmo.color)
+                .on_hover_text("Atmosphere rim glow color");
+            if c_resp.changed() {
+                discrete_changed = true;
+            }
+            let slider_w = (ui.available_width() - 48.0).max(54.0);
+            ui.spacing_mut().slider_width = slider_w;
+            let s_resp = ui
+                .add(
+                    egui::Slider::new(&mut atmo.intensity, 0.0..=1.0)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                )
+                .on_hover_text("Atmosphere rim glow intensity");
+            drag_started |= s_resp.drag_started();
+            drag_stopped |= s_resp.drag_stopped();
+            value_changed |= s_resp.changed();
+        });
+
+        if discrete_changed {
+            let prev = app.project.clone();
+            app.project.settings.globe_atmosphere = atmo;
+            app.globe_atmo_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+        } else {
+            if drag_started && app.globe_atmo_drag_undo_snapshot.is_none() {
+                app.globe_atmo_drag_undo_snapshot = Some(app.project.clone());
+            }
+            if value_changed {
+                app.project.settings.globe_atmosphere = atmo;
+            }
+            if drag_stopped {
+                if let Some(prev) = app.globe_atmo_drag_undo_snapshot.take() {
+                    if prev.settings.globe_atmosphere != app.project.settings.globe_atmosphere {
+                        app.record_snapshot(prev);
+                    }
+                }
+            }
+        }
+    }
 
     ui.add_space(3.0);
 
