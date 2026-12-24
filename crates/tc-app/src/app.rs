@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
 use tc_anim::camera::{evaluate_scene_camera, CameraState};
 use tc_core::history::HistoryStack;
+use tc_core::preset::{load_presets_from_dir, save_preset_to_dir, StylePreset};
 use tc_core::project::{
     sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerGroup,
     LayerKeyframe, LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
@@ -31,9 +32,11 @@ use tc_geo::projection::wrap_lon;
 use tc_geo::search::{SearchClient, SearchResult};
 use tc_render::anchor_pass::resolve_parent_delta;
 use tc_render::scene::{RenderConfig, SceneRenderer};
+use tc_render::tiles_pass::frustum_for_camera;
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::cache::DiskTileCache;
-use tc_tiles::fetcher::TileManager;
+use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
+use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
 use uuid::Uuid;
 
 pub struct ExportState {
@@ -117,6 +120,14 @@ pub struct TerraCraftApp {
     pub expanded_layers: HashSet<String>,
     pub cached_tile_mb: f64,
     pub last_cache_check: Instant,
+    pub prefetch_running: Arc<AtomicBool>,
+    pub prefetch_cancel: Arc<AtomicBool>,
+    pub prefetch_progress: Arc<Mutex<(u64, u64)>>,
+    pub prefetch_status: Arc<Mutex<Option<String>>>,
+    pub presets_dir: PathBuf,
+    pub style_presets: Vec<StylePreset>,
+    pub selected_preset_idx: usize,
+    pub new_preset_name: String,
     pub last_disk_mtime: Option<SystemTime>,
     pub last_mtime_check: Instant,
 }
@@ -124,9 +135,10 @@ pub struct TerraCraftApp {
 impl TerraCraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        let cache_dir = std::env::current_dir()
-            .unwrap_or_else(|_| PathBuf::from("."))
-            .join("cache");
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let cache_dir = cwd.join("cache");
+        let presets_dir = cwd.join("presets");
+        let style_presets = load_presets_from_dir(&presets_dir);
         let tiles = TileManager::new(
             DiskTileCache::new(cache_dir.join("tiles"), 2048 * 1024 * 1024),
             4,
@@ -231,6 +243,14 @@ impl TerraCraftApp {
             expanded_layers: HashSet::new(),
             cached_tile_mb,
             last_cache_check: Instant::now(),
+            prefetch_running: Arc::new(AtomicBool::new(false)),
+            prefetch_cancel: Arc::new(AtomicBool::new(false)),
+            prefetch_progress: Arc::new(Mutex::new((0, 0))),
+            prefetch_status: Arc::new(Mutex::new(None)),
+            presets_dir,
+            style_presets,
+            selected_preset_idx: 0,
+            new_preset_name: String::new(),
             last_disk_mtime: None,
             last_mtime_check: Instant::now(),
         }
@@ -776,6 +796,102 @@ impl TerraCraftApp {
         });
     }
 
+    pub fn apply_selected_style_preset(&mut self) {
+        let Some(preset) = self.style_presets.get(self.selected_preset_idx).cloned() else {
+            return;
+        };
+        let prev = self.project.clone();
+        preset.apply_to(&mut self.project);
+        self.map_style_drag_undo_snapshot = None;
+        self.post_fx_drag_undo_snapshot = None;
+        self.record_snapshot(prev);
+        self.status_msg = format!("Applied preset '{}'", preset.name);
+    }
+
+    pub fn save_current_style_preset(&mut self) {
+        let name = self.new_preset_name.trim().to_string();
+        if name.is_empty() {
+            self.status_msg = "Enter a preset name first".into();
+            return;
+        }
+        let preset = StylePreset::from_project(&name, &self.project);
+        match save_preset_to_dir(&self.presets_dir, &preset) {
+            Ok(_) => {
+                self.style_presets = load_presets_from_dir(&self.presets_dir);
+                if let Some(pos) = self.style_presets.iter().position(|p| p.name == preset.name) {
+                    self.selected_preset_idx = pos;
+                }
+                self.new_preset_name.clear();
+                self.status_msg = format!("Saved preset '{}'", preset.name);
+            }
+            Err(e) => {
+                self.status_msg = format!("Preset save failed: {e}");
+            }
+        }
+    }
+
+    pub fn start_corridor_prefetch(&mut self) {
+        if self.prefetch_running.load(Ordering::Relaxed) {
+            return;
+        }
+        let basemap = basemap_by_id(&self.project.settings.basemap_id);
+        let w = self.project.meta.width.max(2);
+        let h = self.project.meta.height.max(2);
+        let unique = collect_corridor_tiles(self.active_scene(), w, h, basemap.max_zoom);
+        let total = unique.len() as u64;
+        if total == 0 {
+            self.status_msg = "No corridor tiles to cache".into();
+            return;
+        }
+
+        let tiles = self.tiles.clone();
+        let running = self.prefetch_running.clone();
+        let cancel = self.prefetch_cancel.clone();
+        let progress = self.prefetch_progress.clone();
+        let status = self.prefetch_status.clone();
+
+        cancel.store(false, Ordering::Relaxed);
+        running.store(true, Ordering::Relaxed);
+        *progress.lock().unwrap() = (0, total);
+        self.status_msg = format!("Pre-caching 0 / {total} tiles...");
+
+        self.rt.spawn(async move {
+            let missing = tiles
+                .ensure_tiles_concurrent(
+                    basemap,
+                    &unique,
+                    Duration::from_secs(6),
+                    DEFAULT_FETCH_PARALLELISM,
+                    Some(&cancel),
+                    |done, tot| {
+                        *progress.lock().unwrap() = (done as u64, tot as u64);
+                    },
+                )
+                .await;
+            let (done, _) = *progress.lock().unwrap();
+            let msg = if cancel.load(Ordering::Relaxed) {
+                format!("Tile pre-cache cancelled ({done}/{total} tiles)")
+            } else if missing.is_empty() {
+                format!("Cached {total} corridor tiles")
+            } else {
+                format!(
+                    "Cached {}/{total} tiles ({} unavailable)",
+                    total.saturating_sub(missing.len() as u64),
+                    missing.len()
+                )
+            };
+            *status.lock().unwrap() = Some(msg);
+            running.store(false, Ordering::Relaxed);
+        });
+    }
+
+    pub fn cancel_corridor_prefetch(&mut self) {
+        if self.prefetch_running.load(Ordering::Relaxed) {
+            self.prefetch_cancel.store(true, Ordering::Relaxed);
+            self.status_msg = "Cancelling tile pre-cache...".into();
+        }
+    }
+
     pub fn set_hover_preview(&mut self, query: Option<String>) {
         if self.hover_preview_query == query {
             return;
@@ -1105,6 +1221,14 @@ impl eframe::App for TerraCraftApp {
             self.status_msg = msg;
         }
         if self.historical_busy.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(msg) = self.prefetch_status.lock().unwrap().take() {
+            self.status_msg = msg;
+            self.cached_tile_mb = self.tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
+            self.last_cache_check = now;
+        }
+        if self.prefetch_running.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
@@ -2309,6 +2433,36 @@ pub fn move_layer_to_slot(
     let layer = layers.remove(from_idx);
     layers.insert(target_idx, layer);
     (true, target_idx)
+}
+
+pub fn collect_corridor_tiles(
+    scene: &Scene,
+    width: u32,
+    height: u32,
+    max_zoom: u8,
+) -> Vec<TileCoord> {
+    let dur = scene.duration_s.max(0.0);
+    let max_step = (dur * 2.0).floor() as usize;
+    let mut needed: HashSet<TileCoord> = HashSet::new();
+    let mut sample_at = |t: f64| {
+        let cam = evaluate_scene_camera(scene, t);
+        let frustum = frustum_for_camera(&cam, width, height, max_zoom);
+        for coord in visible_tiles_for_frustum(&frustum) {
+            needed.insert(coord);
+            for parent in parent_tiles(coord, 1) {
+                needed.insert(parent);
+            }
+        }
+    };
+    for step in 0..=max_step {
+        sample_at((step as f64 * 0.5).min(dur));
+    }
+    if dur > max_step as f64 * 0.5 + 1e-6 {
+        sample_at(dur);
+    }
+    let mut unique: Vec<TileCoord> = needed.into_iter().collect();
+    unique.sort_by_key(|c| (c.z, c.y, c.x));
+    unique
 }
 
 #[cfg(test)]

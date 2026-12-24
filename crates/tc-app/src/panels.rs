@@ -446,14 +446,14 @@ pub fn draw_right_dock(app: &mut TerraCraftApp, ctx: &egui::Context) {
 fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     ui.add_space(2.0);
 
-    // Basemap + cache size + Clear
+    // Basemap selector
     ui.horizontal(|ui| {
         let bm_name = BASEMAPS
             .iter()
             .find(|b| b.id == app.project.settings.basemap_id)
             .map(|b| b.name)
             .unwrap_or("Esri Satellite");
-        let combo_w = (ui.available_width() - 108.0).clamp(110.0, 220.0);
+        let combo_w = ui.available_width().max(120.0);
         egui::ComboBox::from_id_salt("basemap_combo")
             .selected_text(bm_name)
             .width(combo_w)
@@ -466,7 +466,47 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                     );
                 }
             });
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+    });
+
+    ui.add_space(3.0);
+
+    // Cache size + Clear + Smart Corridor Pre-Cache Path (or live progress + Cancel)
+    let prefetch_running = app.prefetch_running.load(Ordering::Relaxed);
+    ui.horizontal(|ui| {
+        if prefetch_running {
+            let (done, total) = *app.prefetch_progress.lock().unwrap();
+            let frac = if total > 0 {
+                (done as f32 / total as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let cancel_reserve = 62.0;
+            let bar_w = (ui.available_width() - cancel_reserve).max(90.0);
+            ui.add(
+                egui::ProgressBar::new(frac)
+                    .desired_width(bar_w)
+                    .desired_height(18.0)
+                    .text(
+                        egui::RichText::new(format!("Caching {done} / {total} tiles"))
+                            .small()
+                            .color(theme::TEXT_PRIMARY),
+                    ),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Cancel")
+                    .on_hover_text("Cancel background tile pre-caching")
+                    .clicked()
+                {
+                    app.cancel_corridor_prefetch();
+                }
+            });
+        } else {
+            ui.label(
+                egui::RichText::new(format!("Cache: {:.1} MB", app.cached_tile_mb))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
             if ui
                 .small_button("Clear")
                 .on_hover_text("Clear cached map tiles from disk")
@@ -481,12 +521,18 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                     Err(e) => app.status_msg = format!("Clear cache failed: {e}"),
                 }
             }
-            ui.label(
-                egui::RichText::new(format!("{:.1} MB", app.cached_tile_mb))
-                    .small()
-                    .color(theme::TEXT_MUTED),
-            );
-        });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Pre-Cache Path")
+                    .on_hover_text(
+                        "Pre-download map tiles along the camera's entire timeline path for smooth offline editing",
+                    )
+                    .clicked()
+                {
+                    app.start_corridor_prefetch();
+                }
+            });
+        }
     });
 
     ui.add_space(4.0);
@@ -665,6 +711,8 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     }
 
     ui.add_space(4.0);
+    draw_style_presets_controls(app, ui);
+    ui.add_space(4.0);
     draw_background_controls(app, ui);
     ui.add_space(4.0);
     draw_map_style_controls(app, ui);
@@ -672,6 +720,90 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     draw_historical_era_controls(app, ui);
     ui.add_space(4.0);
     draw_post_fx_controls(app, ui);
+}
+
+fn draw_style_presets_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let mut wants_apply = false;
+    let mut wants_save = false;
+
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Style Presets")
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("style_presets_header")
+    .default_open(false)
+    .show(ui, |ui| {
+        egui::Frame::NONE
+            .fill(theme::CARD_FILL)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                ui.horizontal(|ui| {
+                    let count = app.style_presets.len();
+                    if count > 0 {
+                        app.selected_preset_idx = app.selected_preset_idx.min(count - 1);
+                    }
+                    let selected_name = app
+                        .style_presets
+                        .get(app.selected_preset_idx)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| "None".into());
+                    let combo_w = (ui.available_width() - 56.0).max(96.0);
+                    egui::ComboBox::from_id_salt("style_preset_combo")
+                        .selected_text(truncate_chars(&selected_name, 24))
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for (i, preset) in app.style_presets.iter().enumerate() {
+                                ui.selectable_value(
+                                    &mut app.selected_preset_idx,
+                                    i,
+                                    &preset.name,
+                                );
+                            }
+                        });
+                    if ui
+                        .add_enabled(count > 0, egui::Button::new("Apply").small())
+                        .on_hover_text(
+                            "Apply basemap, background, map style, post-FX, and subtitle style (keeps scenes, layers, and audio)",
+                        )
+                        .clicked()
+                    {
+                        wants_apply = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    let input_w = (ui.available_width() - 88.0).max(80.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut app.new_preset_name)
+                            .desired_width(input_w)
+                            .hint_text("Preset name..."),
+                    );
+                    let enter_save =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let can_save = !app.new_preset_name.trim().is_empty();
+                    if (enter_save && can_save)
+                        || ui
+                            .add_enabled(can_save, egui::Button::new("Save Preset").small())
+                            .on_hover_text("Save current visual look to presets/ folder")
+                            .clicked()
+                    {
+                        wants_save = true;
+                    }
+                });
+            });
+    });
+
+    if wants_apply {
+        app.apply_selected_style_preset();
+    } else if wants_save {
+        app.save_current_style_preset();
+    }
 }
 
 fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
