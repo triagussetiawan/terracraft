@@ -15,6 +15,7 @@ pub const DEFAULT_BEZIER_SEGMENTS: usize = 20;
 pub const CLOSE_POLYGON_RADIUS_PX: f32 = 12.0;
 pub const VERTEX_HIT_RADIUS_PX: f32 = 9.0;
 pub const HANDLE_HIT_RADIUS_PX: f32 = 9.0;
+pub const DRAFT_HIT_RADIUS_PX: f32 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawTool {
@@ -305,13 +306,36 @@ fn should_show_handles(idx: usize, node: &BezierNode, active_node_idx: Option<us
     active_node_idx == Some(idx) || node.has_handle_in() || node.has_handle_out()
 }
 
-/// Hit-test visible Bezier handle tips first, then vertex nodes.
-pub fn hit_test_vertices_and_handles(
+/// Apply a live drag update to a draft Bezier node or handle.
+/// Moving a node preserves its relative `handle_in` / `handle_out` offsets.
+pub fn apply_draft_target_drag(
+    nodes: &mut [BezierNode],
+    target: VertexDragTarget,
+    cursor_lonlat: [f64; 2],
+    break_symmetry: bool,
+) {
+    match target {
+        VertexDragTarget::Node(i) => {
+            if let Some(node) = nodes.get_mut(i) {
+                node.pos = cursor_lonlat;
+            }
+        }
+        VertexDragTarget::Handle(i, side) => {
+            if let Some(node) = nodes.get_mut(i) {
+                apply_handle_drag(node, side, cursor_lonlat, break_symmetry);
+            }
+        }
+    }
+}
+
+fn hit_test_nodes_with_radius(
     pos: Pos2,
     rect: egui::Rect,
     cam: &CameraState,
     nodes: &[BezierNode],
     active_node_idx: Option<usize>,
+    vertex_radius_px: f32,
+    handle_radius_px: f32,
 ) -> Option<VertexDragTarget> {
     let vp = camera_view_proj(cam, rect.width().max(1.0), rect.height().max(1.0));
     let mut best_handle: Option<(VertexDragTarget, f32)> = None;
@@ -328,7 +352,7 @@ pub fn hit_test_vertices_and_handles(
                 vp,
             ) {
                 let d = hp.distance(pos);
-                if d <= HANDLE_HIT_RADIUS_PX && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
+                if d <= handle_radius_px && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
                     best_handle = Some((VertexDragTarget::Handle(i, HandleSide::In), d));
                 }
             }
@@ -342,7 +366,7 @@ pub fn hit_test_vertices_and_handles(
                 vp,
             ) {
                 let d = hp.distance(pos);
-                if d <= HANDLE_HIT_RADIUS_PX && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
+                if d <= handle_radius_px && best_handle.map(|(_, bd)| d < bd).unwrap_or(true) {
                     best_handle = Some((VertexDragTarget::Handle(i, HandleSide::Out), d));
                 }
             }
@@ -356,12 +380,50 @@ pub fn hit_test_vertices_and_handles(
     for (i, node) in nodes.iter().enumerate() {
         if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) {
             let d = sp.distance(pos);
-            if d <= VERTEX_HIT_RADIUS_PX && best_node.map(|(_, bd)| d < bd).unwrap_or(true) {
+            if d <= vertex_radius_px && best_node.map(|(_, bd)| d < bd).unwrap_or(true) {
                 best_node = Some((VertexDragTarget::Node(i), d));
             }
         }
     }
     best_node.map(|(t, _)| t)
+}
+
+/// Hit-test visible Bezier handle tips first, then vertex nodes.
+pub fn hit_test_vertices_and_handles(
+    pos: Pos2,
+    rect: egui::Rect,
+    cam: &CameraState,
+    nodes: &[BezierNode],
+    active_node_idx: Option<usize>,
+) -> Option<VertexDragTarget> {
+    hit_test_nodes_with_radius(
+        pos,
+        rect,
+        cam,
+        nodes,
+        active_node_idx,
+        VERTEX_HIT_RADIUS_PX,
+        HANDLE_HIT_RADIUS_PX,
+    )
+}
+
+/// Hit-test in-progress Pen draft handle tips and vertices within `10px`.
+pub fn hit_test_draft_vertices_and_handles(
+    pos: Pos2,
+    rect: egui::Rect,
+    cam: &CameraState,
+    nodes: &[BezierNode],
+    active_node_idx: Option<usize>,
+) -> Option<VertexDragTarget> {
+    hit_test_nodes_with_radius(
+        pos,
+        rect,
+        cam,
+        nodes,
+        active_node_idx,
+        DRAFT_HIT_RADIUS_PX,
+        DRAFT_HIT_RADIUS_PX,
+    )
 }
 
 fn draw_handle_pair(
@@ -551,6 +613,7 @@ pub fn paint_pen_overlay(
     pen_kind: PenKind,
     cursor_lonlat: Option<[f64; 2]>,
     active_drag_node: Option<usize>,
+    hover_target: Option<VertexDragTarget>,
     close_hover: bool,
 ) {
     if draft_nodes.is_empty() {
@@ -628,7 +691,7 @@ pub fn paint_pen_overlay(
             continue;
         }
         if let Some(sp) = project_lonlat_with_vp(node.pos[0], node.pos[1], rect, cam, vp) {
-            draw_handle_pair(&clipped, rect, cam, vp, node, i, sp, None);
+            draw_handle_pair(&clipped, rect, cam, vp, node, i, sp, hover_target);
         }
     }
 
@@ -641,7 +704,8 @@ pub fn paint_pen_overlay(
             clipped.circle_filled(sp, 10.0, Color32::from_rgba_unmultiplied(229, 160, 77, 65));
             clipped.circle_stroke(sp, 10.0, Stroke::new(2.0_f32, theme::ACCENT_AMBER));
         }
-        draw_vertex_dot(&clipped, sp, active_idx == Some(i), false);
+        let hovered = hover_target == Some(VertexDragTarget::Node(i));
+        draw_vertex_dot(&clipped, sp, active_idx == Some(i), hovered);
     }
 }
 
@@ -733,5 +797,98 @@ mod tests {
         apply_handle_drag(&mut node, HandleSide::Out, [12.0, 9.0], true);
         assert_eq!(node.handle_out, [2.0, 4.0]);
         assert_eq!(node.handle_in, [-2.0, 0.0]);
+    }
+
+    #[test]
+    fn draft_hit_test_uses_10px_and_prefers_handles_over_vertices() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let cam = CameraState {
+            lon: 0.0,
+            lat: 0.0,
+            zoom: 5.0,
+            pitch: 0.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 45.0,
+        };
+        let nodes = vec![BezierNode {
+            pos: [0.0, 0.0],
+            handle_in: [-1.5, 0.0],
+            handle_out: [1.5, 0.0],
+        }];
+        let vp_pos = project_lonlat(0.0, 0.0, rect, &cam).unwrap();
+        let hp_out = project_lonlat(1.5, 0.0, rect, &cam).unwrap();
+
+        // 9.5px away from vertex still hits because draft radius is 10px
+        let hit_node = hit_test_draft_vertices_and_handles(
+            vp_pos + egui::vec2(0.0, 9.5),
+            rect,
+            &cam,
+            &nodes,
+            Some(0),
+        );
+        assert_eq!(hit_node, Some(VertexDragTarget::Node(0)));
+
+        // 9.5px away from handle tip hits the handle
+        let hit_handle = hit_test_draft_vertices_and_handles(
+            hp_out + egui::vec2(0.0, 9.5),
+            rect,
+            &cam,
+            &nodes,
+            Some(0),
+        );
+        assert_eq!(
+            hit_handle,
+            Some(VertexDragTarget::Handle(0, HandleSide::Out))
+        );
+
+        // 11px away misses
+        assert_eq!(
+            hit_test_draft_vertices_and_handles(
+                vp_pos + egui::vec2(0.0, 11.0),
+                rect,
+                &cam,
+                &nodes,
+                Some(0),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn move_draft_vertex_preserves_handles_and_node_count() {
+        let mut draft = vec![
+            BezierNode {
+                pos: [10.0, 5.0],
+                handle_in: [-1.0, 0.5],
+                handle_out: [1.0, -0.5],
+            },
+            BezierNode::sharp([14.0, 6.0]),
+        ];
+        apply_draft_target_drag(&mut draft, VertexDragTarget::Node(0), [12.0, 8.0], false);
+        assert_eq!(draft.len(), 2);
+        assert_eq!(draft[0].pos, [12.0, 8.0]);
+        assert_eq!(draft[0].handle_in, [-1.0, 0.5]);
+        assert_eq!(draft[0].handle_out, [1.0, -0.5]);
+        assert_eq!(draft[1].pos, [14.0, 6.0]);
+
+        // Handle drag mirrors unless break_symmetry (Alt) is true
+        apply_draft_target_drag(
+            &mut draft,
+            VertexDragTarget::Handle(0, HandleSide::Out),
+            [15.0, 10.0],
+            false,
+        );
+        assert_eq!(draft[0].handle_out, [3.0, 2.0]);
+        assert_eq!(draft[0].handle_in, [-3.0, -2.0]);
+
+        apply_draft_target_drag(
+            &mut draft,
+            VertexDragTarget::Handle(0, HandleSide::Out),
+            [16.0, 11.0],
+            true,
+        );
+        assert_eq!(draft[0].handle_out, [4.0, 3.0]);
+        assert_eq!(draft[0].handle_in, [-3.0, -2.0]);
     }
 }

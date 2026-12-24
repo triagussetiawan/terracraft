@@ -2,10 +2,11 @@ use crate::audio_play::PreviewAudio;
 use crate::panels;
 use crate::theme;
 use crate::viewport::{
-    apply_handle_drag, handle_camera_orbit_and_zoom, hit_test_vertices_and_handles,
-    layer_display_nodes, mutate_bezier_nodes_and_resample, paint_anchor_highlight,
-    paint_edit_vertices_overlay, paint_pen_overlay, pan_camera, project_lonlat, screen_to_lonlat,
-    DrawTool, PenKind, VertexDragTarget, CLOSE_POLYGON_RADIUS_PX, DEFAULT_BEZIER_SEGMENTS,
+    apply_draft_target_drag, apply_handle_drag, handle_camera_orbit_and_zoom,
+    hit_test_draft_vertices_and_handles, hit_test_vertices_and_handles, layer_display_nodes,
+    mutate_bezier_nodes_and_resample, paint_anchor_highlight, paint_edit_vertices_overlay,
+    paint_pen_overlay, pan_camera, project_lonlat, screen_to_lonlat, DrawTool, PenKind,
+    VertexDragTarget, CLOSE_POLYGON_RADIUS_PX, DEFAULT_BEZIER_SEGMENTS,
 };
 use eframe::egui;
 use std::path::PathBuf;
@@ -56,7 +57,9 @@ pub struct TerraCraftApp {
     pub tool: DrawTool,
     pub pen_kind: PenKind,
     pub draft_nodes: Vec<BezierNode>,
+    pub draft_redo_nodes: Vec<BezierNode>,
     pub pen_dragging_node: Option<usize>,
+    pub pen_drag_target: Option<VertexDragTarget>,
     pub pen_press_pos: Option<egui::Pos2>,
     pub active_vertex_idx: Option<usize>,
     pub dragging_vertex: Option<VertexDragTarget>,
@@ -126,7 +129,9 @@ impl TerraCraftApp {
             tool: DrawTool::Select,
             pen_kind: PenKind::Route,
             draft_nodes: Vec::new(),
+            draft_redo_nodes: Vec::new(),
             pen_dragging_node: None,
+            pen_drag_target: None,
             pen_press_pos: None,
             active_vertex_idx: None,
             dragging_vertex: None,
@@ -184,6 +189,54 @@ impl TerraCraftApp {
         self.history.push(prev, next);
     }
 
+    pub fn can_undo(&self) -> bool {
+        can_undo_unified(self.tool, &self.draft_nodes, &self.history)
+    }
+
+    pub fn can_redo(&self) -> bool {
+        can_redo_unified(self.tool, &self.draft_redo_nodes, &self.history)
+    }
+
+    pub fn clear_draft(&mut self) {
+        self.draft_nodes.clear();
+        self.draft_redo_nodes.clear();
+        self.pen_dragging_node = None;
+        self.pen_drag_target = None;
+        self.pen_press_pos = None;
+    }
+
+    pub fn perform_undo(&mut self) {
+        if self.tool == DrawTool::Pen && !self.draft_nodes.is_empty() {
+            self.pen_dragging_node = None;
+            self.pen_drag_target = None;
+            self.pen_press_pos = None;
+        }
+        perform_undo_unified(
+            self.tool,
+            &mut self.draft_nodes,
+            &mut self.draft_redo_nodes,
+            &mut self.history,
+            &mut self.project,
+            &mut self.status_msg,
+        );
+    }
+
+    pub fn perform_redo(&mut self) {
+        if self.tool == DrawTool::Pen && !self.draft_redo_nodes.is_empty() {
+            self.pen_dragging_node = None;
+            self.pen_drag_target = None;
+            self.pen_press_pos = None;
+        }
+        perform_redo_unified(
+            self.tool,
+            &mut self.draft_nodes,
+            &mut self.draft_redo_nodes,
+            &mut self.history,
+            &mut self.project,
+            &mut self.status_msg,
+        );
+    }
+
     pub fn select_layer(&mut self, idx: usize) {
         if self.selected_layer_idx != Some(idx) {
             self.active_vertex_idx = None;
@@ -233,6 +286,7 @@ impl TerraCraftApp {
                 self.playing = false;
                 self.audio.stop();
                 self.camera_override = None;
+                self.clear_draft();
                 self.status_msg = status;
             }
             Err(e) => self.status_msg = format!("Open failed: {e}"),
@@ -562,7 +616,9 @@ impl TerraCraftApp {
         let new_idx = self.active_scene().layers.len() - 1;
         self.select_layer(new_idx);
         self.tool = DrawTool::Select;
+        self.draft_redo_nodes.clear();
         self.pen_dragging_node = None;
+        self.pen_drag_target = None;
         self.pen_press_pos = None;
         self.record_snapshot(prev);
         self.status_msg = format!("Added {label}");
@@ -625,6 +681,7 @@ impl eframe::App for TerraCraftApp {
                 && self.dragging_layer_idx.is_none()
                 && self.dragging_vertex.is_none()
                 && self.pen_dragging_node.is_none()
+                && self.pen_drag_target.is_none()
                 && !self.export.running
             {
                 if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
@@ -706,6 +763,7 @@ impl eframe::App for TerraCraftApp {
             if ctx.input(|i| i.key_pressed(egui::Key::V)) {
                 self.tool = DrawTool::Select;
                 self.pen_dragging_node = None;
+                self.pen_drag_target = None;
                 self.pen_press_pos = None;
             }
             if ctx.input(|i| i.key_pressed(egui::Key::P)) {
@@ -718,18 +776,15 @@ impl eframe::App for TerraCraftApp {
                 && !self.export.open_dialog
                 && self.pending_autosave_recovery.is_none()
             {
-                if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
-                    self.draft_nodes.pop();
-                    self.pen_dragging_node = None;
-                    self.pen_press_pos = None;
+                if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) && !self.draft_nodes.is_empty()
+                {
+                    self.perform_undo();
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.finish_draft_shape();
                 }
                 if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    self.draft_nodes.clear();
-                    self.pen_dragging_node = None;
-                    self.pen_press_pos = None;
+                    self.clear_draft();
                     self.tool = DrawTool::Select;
                     self.status_msg = "Cancelled draft".into();
                 }
@@ -738,16 +793,10 @@ impl eframe::App for TerraCraftApp {
                 self.save_project(false);
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Z)) {
-                if let Some(prev) = self.history.undo(self.project.clone()) {
-                    self.project = prev;
-                    self.status_msg = "Undo".into();
-                }
+                self.perform_undo();
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
-                if let Some(next) = self.history.redo(self.project.clone()) {
-                    self.project = next;
-                    self.status_msg = "Redo".into();
-                }
+                self.perform_redo();
             }
         }
 
@@ -791,12 +840,13 @@ impl eframe::App for TerraCraftApp {
             );
 
             let mut cam = self.current_camera();
-            let (primary_down, primary_pressed, alt_held, pointer_pos, pointer_delta) =
+            let (primary_down, primary_pressed, alt_held, ctrl_held, pointer_pos, pointer_delta) =
                 ui.input(|i| {
                     (
                         i.pointer.primary_down(),
                         i.pointer.primary_pressed(),
                         i.modifiers.alt,
+                        i.modifiers.ctrl,
                         i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
                         i.pointer.delta(),
                     )
@@ -805,6 +855,7 @@ impl eframe::App for TerraCraftApp {
                 self.dragging_layer_idx = None;
                 self.dragging_vertex = None;
                 self.pen_dragging_node = None;
+                self.pen_drag_target = None;
                 self.pen_press_pos = None;
                 self.pending_undo_snapshot = None;
             }
@@ -833,6 +884,7 @@ impl eframe::App for TerraCraftApp {
 
             let mut hovered_vertex_target: Option<VertexDragTarget> = None;
             let mut hovered_anchor_idx: Option<usize> = None;
+            let mut pen_hover_target: Option<VertexDragTarget> = None;
             let mut pen_close_hover = false;
 
             // Compute screen-space anchored element hit-test helper
@@ -1057,65 +1109,105 @@ impl eframe::App for TerraCraftApp {
                     }
                 }
                 DrawTool::Pen => {
-                    // Check if hovering first vertex to close a Polygon (>= 3 nodes)
-                    if let Some(pos) = pointer_pos {
-                        if self.pen_kind == PenKind::Polygon && self.draft_nodes.len() >= 3 {
-                            if let Some(first_sp) = project_lonlat(
-                                self.draft_nodes[0].pos[0],
-                                self.draft_nodes[0].pos[1],
-                                rect,
-                                &cam,
-                            ) {
-                                if first_sp.distance(pos) <= CLOSE_POLYGON_RADIUS_PX {
-                                    pen_close_hover = true;
+                    // Active drag on an existing draft vertex or handle (evaluated before Alt-pan
+                    // so holding Alt mid-drag breaks handle symmetry instead of panning).
+                    if let (Some(target), true, Some(pos)) =
+                        (self.pen_drag_target, primary_down, pointer_pos)
+                    {
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if pointer_delta.length_sq() > 0.01 {
+                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
+                                apply_draft_target_drag(
+                                    &mut self.draft_nodes,
+                                    target,
+                                    cur,
+                                    alt_held,
+                                );
+                            }
+                        }
+                    } else if let (Some(node_idx), true, Some(pos), Some(press_pos)) = (
+                        self.pen_dragging_node,
+                        primary_down,
+                        pointer_pos,
+                        self.pen_press_pos,
+                    ) {
+                        // Holding and dragging right after pointer down pulls symmetric Bezier handles.
+                        if pos.distance(press_pos) >= 3.0 {
+                            if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
+                                if let Some(node) = self.draft_nodes.get_mut(node_idx) {
+                                    apply_handle_drag(
+                                        node,
+                                        crate::viewport::HandleSide::Out,
+                                        cur,
+                                        alt_held,
+                                    );
                                 }
                             }
                         }
-                        if response.hovered() {
-                            ctx.set_cursor_icon(if pen_close_hover {
-                                egui::CursorIcon::PointingHand
-                            } else {
-                                egui::CursorIcon::Crosshair
-                            });
-                        }
-                    }
-
-                    if alt_held {
+                    } else if alt_held {
                         if response.dragged_by(egui::PointerButton::Primary) {
                             pan_camera(&mut cam, rect, response.drag_delta());
                             self.camera_override = Some(cam);
                         }
                     } else {
-                        // Pointer down appends a new BezierNode immediately (or closes Polygon).
+                        if let Some(pos) = pointer_pos {
+                            // Without Ctrl held, hovering within 12px of node 0 offers Polygon close.
+                            if self.pen_kind == PenKind::Polygon
+                                && self.draft_nodes.len() >= 3
+                                && !ctrl_held
+                            {
+                                if let Some(first_sp) = project_lonlat(
+                                    self.draft_nodes[0].pos[0],
+                                    self.draft_nodes[0].pos[1],
+                                    rect,
+                                    &cam,
+                                ) {
+                                    if first_sp.distance(pos) <= CLOSE_POLYGON_RADIUS_PX {
+                                        pen_close_hover = true;
+                                    }
+                                }
+                            }
+                            if !pen_close_hover {
+                                let active_idx = self.draft_nodes.len().checked_sub(1);
+                                pen_hover_target = hit_test_draft_vertices_and_handles(
+                                    pos,
+                                    rect,
+                                    &cam,
+                                    &self.draft_nodes,
+                                    active_idx,
+                                );
+                            }
+                            if response.hovered() {
+                                ctx.set_cursor_icon(if pen_close_hover {
+                                    egui::CursorIcon::PointingHand
+                                } else if pen_hover_target.is_some() {
+                                    egui::CursorIcon::Grab
+                                } else if ctrl_held {
+                                    egui::CursorIcon::Default
+                                } else {
+                                    egui::CursorIcon::Crosshair
+                                });
+                            }
+                        }
+
+                        // Pointer down priority: close polygon (without Ctrl) -> drag existing draft
+                        // vertex/handle (direct or Ctrl+Drag) -> append new node (without Ctrl).
                         if primary_pressed && response.hovered() {
                             if let Some(pos) = pointer_pos {
                                 if pen_close_hover {
                                     self.finish_draft_shape();
-                                } else if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
-                                    self.draft_nodes.push(BezierNode::sharp(lonlat));
-                                    let idx = self.draft_nodes.len() - 1;
-                                    self.pen_dragging_node = Some(idx);
+                                } else if let Some(target) = pen_hover_target {
+                                    self.pen_drag_target = Some(target);
                                     self.pen_press_pos = Some(pos);
-                                }
-                            }
-                        }
-
-                        // Holding and dragging right after pointer down pulls symmetric Bezier handles.
-                        if let (Some(node_idx), true, Some(pos), Some(press_pos)) = (
-                            self.pen_dragging_node,
-                            primary_down,
-                            pointer_pos,
-                            self.pen_press_pos,
-                        ) {
-                            if pos.distance(press_pos) >= 3.0 {
-                                if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
-                                    if let Some(node) = self.draft_nodes.get_mut(node_idx) {
-                                        apply_handle_drag(
-                                            node,
-                                            crate::viewport::HandleSide::Out,
-                                            cur,
-                                            false,
+                                } else if !ctrl_held {
+                                    if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
+                                        let idx = push_draft_node(
+                                            &mut self.draft_nodes,
+                                            &mut self.draft_redo_nodes,
+                                            BezierNode::sharp(lonlat),
                                         );
+                                        self.pen_dragging_node = Some(idx);
+                                        self.pen_press_pos = Some(pos);
                                     }
                                 }
                             }
@@ -1215,7 +1307,9 @@ impl eframe::App for TerraCraftApp {
                         &self.draft_nodes,
                         self.pen_kind,
                         cursor_lonlat,
-                        self.pen_dragging_node,
+                        self.pen_dragging_node
+                            .or_else(|| self.pen_drag_target.map(|t| t.node_index())),
+                        pen_hover_target.or(self.pen_drag_target),
                         pen_close_hover,
                     );
                 } else {
@@ -1267,5 +1361,204 @@ impl eframe::App for TerraCraftApp {
                 }
             }
         });
+    }
+}
+
+pub fn push_draft_node(
+    draft_nodes: &mut Vec<BezierNode>,
+    draft_redo_nodes: &mut Vec<BezierNode>,
+    node: BezierNode,
+) -> usize {
+    draft_redo_nodes.clear();
+    draft_nodes.push(node);
+    draft_nodes.len() - 1
+}
+
+pub fn can_undo_unified(
+    tool: DrawTool,
+    draft_nodes: &[BezierNode],
+    history: &HistoryStack,
+) -> bool {
+    (tool == DrawTool::Pen && !draft_nodes.is_empty()) || history.can_undo()
+}
+
+pub fn can_redo_unified(
+    tool: DrawTool,
+    draft_redo_nodes: &[BezierNode],
+    history: &HistoryStack,
+) -> bool {
+    (tool == DrawTool::Pen && !draft_redo_nodes.is_empty()) || history.can_redo()
+}
+
+pub fn perform_undo_unified(
+    tool: DrawTool,
+    draft_nodes: &mut Vec<BezierNode>,
+    draft_redo_nodes: &mut Vec<BezierNode>,
+    history: &mut HistoryStack,
+    project: &mut Project,
+    status_msg: &mut String,
+) -> bool {
+    if tool == DrawTool::Pen && !draft_nodes.is_empty() {
+        if let Some(node) = draft_nodes.pop() {
+            draft_redo_nodes.push(node);
+            *status_msg = "Undo Pen point".into();
+            return true;
+        }
+    }
+    if let Some(prev) = history.undo(project.clone()) {
+        *project = prev;
+        *status_msg = "Undo".into();
+        return true;
+    }
+    false
+}
+
+pub fn perform_redo_unified(
+    tool: DrawTool,
+    draft_nodes: &mut Vec<BezierNode>,
+    draft_redo_nodes: &mut Vec<BezierNode>,
+    history: &mut HistoryStack,
+    project: &mut Project,
+    status_msg: &mut String,
+) -> bool {
+    if tool == DrawTool::Pen && !draft_redo_nodes.is_empty() {
+        if let Some(node) = draft_redo_nodes.pop() {
+            draft_nodes.push(node);
+            *status_msg = "Redo Pen point".into();
+            return true;
+        }
+    }
+    if let Some(next) = history.redo(project.clone()) {
+        *project = next;
+        *status_msg = "Redo".into();
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_undo_redo_pen_draft_and_fallthrough_to_history() {
+        let initial_project = Project::default_portrait("Before");
+        let mut project = initial_project.clone();
+        project.meta.title = "After".into();
+        let mut history = HistoryStack::new(20);
+        history.push(initial_project.clone(), project.clone());
+
+        let mut draft_nodes = Vec::new();
+        let mut draft_redo_nodes = Vec::new();
+        let mut status = String::new();
+        let n1 = BezierNode::sharp([100.0, -6.0]);
+        let n2 = BezierNode::sharp([105.0, -6.5]);
+        let n3 = BezierNode::sharp([110.0, -7.0]);
+
+        push_draft_node(&mut draft_nodes, &mut draft_redo_nodes, n1);
+        push_draft_node(&mut draft_nodes, &mut draft_redo_nodes, n2);
+        assert_eq!(draft_nodes.len(), 2);
+        assert!(can_undo_unified(DrawTool::Pen, &draft_nodes, &history));
+        assert!(!can_redo_unified(DrawTool::Pen, &draft_redo_nodes, &history));
+
+        // Undo pops node 2 into draft_redo_nodes
+        assert!(perform_undo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert_eq!(draft_nodes, vec![n1]);
+        assert_eq!(draft_redo_nodes, vec![n2]);
+        assert_eq!(status, "Undo Pen point");
+        assert!(can_redo_unified(DrawTool::Pen, &draft_redo_nodes, &history));
+
+        // Redo restores node 2
+        assert!(perform_redo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert_eq!(draft_nodes, vec![n1, n2]);
+        assert!(draft_redo_nodes.is_empty());
+        assert_eq!(status, "Redo Pen point");
+
+        // Undo again, then placing a new node clears draft_redo_nodes
+        assert!(perform_undo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert_eq!(draft_redo_nodes.len(), 1);
+        push_draft_node(&mut draft_nodes, &mut draft_redo_nodes, n3);
+        assert!(draft_redo_nodes.is_empty());
+        assert_eq!(draft_nodes, vec![n1, n3]);
+
+        // Undo past empty draft_nodes falls through cleanly to project history undo
+        assert!(perform_undo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert!(perform_undo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert!(draft_nodes.is_empty());
+        assert_eq!(project.meta.title, "After");
+
+        assert!(perform_undo_unified(
+            DrawTool::Pen,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert_eq!(project.meta.title, "Before");
+        assert_eq!(status, "Undo");
+    }
+
+    #[test]
+    fn unified_undo_redo_ignores_draft_nodes_outside_pen_mode() {
+        let initial_project = Project::default_portrait("Before");
+        let mut project = initial_project.clone();
+        project.meta.title = "After".into();
+        let mut history = HistoryStack::new(20);
+        history.push(initial_project, project.clone());
+
+        let mut draft_nodes = vec![BezierNode::sharp([10.0, 20.0])];
+        let mut draft_redo_nodes = vec![BezierNode::sharp([30.0, 40.0])];
+        let mut status = String::new();
+
+        assert!(perform_undo_unified(
+            DrawTool::Select,
+            &mut draft_nodes,
+            &mut draft_redo_nodes,
+            &mut history,
+            &mut project,
+            &mut status,
+        ));
+        assert_eq!(draft_nodes.len(), 1);
+        assert_eq!(draft_redo_nodes.len(), 1);
+        assert_eq!(project.meta.title, "Before");
+        assert_eq!(status, "Undo");
+
+        assert!(!can_redo_unified(DrawTool::Select, &draft_redo_nodes, &HistoryStack::new(5)));
     }
 }

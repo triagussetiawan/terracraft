@@ -68,22 +68,18 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 });
 
                 if ui
-                    .add_enabled(app.history.can_undo(), egui::Button::new("Undo"))
+                    .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+                    .on_hover_text("Undo last action or Pen point (Ctrl+Z)")
                     .clicked()
                 {
-                    if let Some(prev) = app.history.undo(app.project.clone()) {
-                        app.project = prev;
-                        app.status_msg = "Undo".into();
-                    }
+                    app.perform_undo();
                 }
                 if ui
-                    .add_enabled(app.history.can_redo(), egui::Button::new("Redo"))
+                    .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+                    .on_hover_text("Redo last undone action or Pen point (Ctrl+Y)")
                     .clicked()
                 {
-                    if let Some(next) = app.history.redo(app.project.clone()) {
-                        app.project = next;
-                        app.status_msg = "Redo".into();
-                    }
+                    app.perform_redo();
                 }
 
                 ui.separator();
@@ -173,9 +169,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.playing = false;
     app.audio.stop();
     app.camera_override = None;
-    app.draft_nodes.clear();
-    app.pen_dragging_node = None;
-    app.pen_press_pos = None;
+    app.clear_draft();
     app.dragging_vertex = None;
     app.active_vertex_idx = None;
     app.pending_undo_snapshot = None;
@@ -205,12 +199,13 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 {
                     app.tool = DrawTool::Select;
                     app.pen_dragging_node = None;
+                    app.pen_drag_target = None;
                     app.pen_press_pos = None;
                 }
                 if ui
                     .selectable_label(app.tool == DrawTool::Pen, "Pen (P)")
                     .on_hover_text(
-                        "Click to place corners, click-and-drag for Cubic Bezier curves (Backspace undo, Enter finish, Esc cancel)",
+                        "Click to place corners, click-and-drag for Cubic Bezier curves | Drag dot / Ctrl+Drag: adjust | Ctrl+Z: Undo | Enter: Finish | Esc: Cancel",
                     )
                     .clicked()
                 {
@@ -231,15 +226,6 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             .small()
                             .color(theme::ACCENT_AMBER),
                     );
-                    if ui
-                        .add_enabled(!app.draft_nodes.is_empty(), egui::Button::new("Undo Pt").small())
-                        .on_hover_text("Remove last placed point (Backspace)")
-                        .clicked()
-                    {
-                        app.draft_nodes.pop();
-                        app.pen_dragging_node = None;
-                        app.pen_press_pos = None;
-                    }
                     let can_finish = app.draft_nodes.len() >= app.pen_kind.min_points();
                     if ui
                         .add_enabled(can_finish, egui::Button::new("Finish").small())
@@ -253,9 +239,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         .on_hover_text("Discard draft and return to Select (Esc)")
                         .clicked()
                     {
-                        app.draft_nodes.clear();
-                        app.pen_dragging_node = None;
-                        app.pen_press_pos = None;
+                        app.clear_draft();
                         app.tool = DrawTool::Select;
                     }
                 }
