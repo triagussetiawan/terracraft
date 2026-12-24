@@ -2159,6 +2159,9 @@ impl eframe::App for TerraCraftApp {
                 || self.dragging_layer_idx.is_some()
                 || self.pen_dragging_node.is_some()
                 || self.pen_drag_target.is_some()
+                || self.terrain_drag_undo_snapshot.is_some()
+                || self.map_style_drag_undo_snapshot.is_some()
+                || self.globe_atmo_drag_undo_snapshot.is_some()
                 || response.dragged_by(egui::PointerButton::Primary)
                 || response.dragged_by(egui::PointerButton::Secondary)
                 || response.dragged_by(egui::PointerButton::Middle);
