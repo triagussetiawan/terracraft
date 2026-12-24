@@ -1219,3 +1219,208 @@ fn set_project_settings_supports_terrain_summary_and_renders_png() {
     let png_bytes = std::fs::read(&png_path).expect("terrain PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn font_family_parity_across_label_callout_update_subtitles_and_render_png() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("vis01_proj.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    // Ensure tool count remains 18 and schemas expose font_family where specified.
+    let list = call_rpc(
+        &ctx,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 18, "must keep exactly 18 MCP tools");
+
+    for tname in ["add_label_layer", "add_callout_layer", "update_or_remove_layer"] {
+        let tool = tools.iter().find(|t| t["name"] == tname).unwrap();
+        assert!(
+            tool["inputSchema"]["properties"].get("font_family").is_some(),
+            "{tname} missing font_family"
+        );
+    }
+    let sub_tool = tools.iter().find(|t| t["name"] == "manage_subtitles").unwrap();
+    assert!(
+        sub_tool["inputSchema"]["properties"]["style"]["properties"]
+            .get("font_family")
+            .is_some(),
+        "manage_subtitles style missing font_family"
+    );
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        2,
+        "create_project",
+        json!({ "path": proj_str, "title": "VIS-01 MCP", "aspect": "16:9" }),
+    );
+    assert!(!is_err);
+
+    // Invalid font_family must fail cleanly on all 4 entry points.
+    let (is_err, _) = call_tool(
+        &ctx,
+        3,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "Bad",
+            "lon": 114.5,
+            "lat": 0.0,
+            "font_family": "comic_sans"
+        }),
+    );
+    assert!(is_err, "invalid font_family on add_label_layer must error");
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        4,
+        "add_callout_layer",
+        json!({
+            "path": proj_str,
+            "title": "Bad",
+            "lon": 114.5,
+            "lat": 0.0,
+            "font_family": "papyrus"
+        }),
+    );
+    assert!(is_err, "invalid font_family on add_callout_layer must error");
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        5,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "set_style",
+            "style": { "font_family": "invalid_font" }
+        }),
+    );
+    assert!(is_err, "invalid font_family on manage_subtitles must error");
+
+    // Valid font_family on label, callout, update, and subtitles.
+    let (is_err, lbl) = call_tool(
+        &ctx,
+        6,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "Majapahit",
+            "lon": 114.5,
+            "lat": 0.0,
+            "font_family": "serif"
+        }),
+    );
+    assert!(!is_err, "add_label_layer failed: {lbl}");
+    let lbl_id = lbl["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, cal) = call_tool(
+        &ctx,
+        7,
+        "add_callout_layer",
+        json!({
+            "path": proj_str,
+            "title": "1815",
+            "subtitle": "Tambora",
+            "lon": 118.0,
+            "lat": -8.25,
+            "preset": "era_badge",
+            "font_family": "condensed"
+        }),
+    );
+    assert!(!is_err, "add_callout_layer failed: {cal}");
+    let cal_id = cal["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        8,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": lbl_id,
+            "font_family": "invalid"
+        }),
+    );
+    assert!(is_err, "invalid font_family on update_or_remove_layer must error");
+
+    let (is_err, upd) = call_tool(
+        &ctx,
+        9,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": lbl_id,
+            "font_family": "mono"
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer label failed: {upd}");
+    assert_eq!(upd["font_family"], "mono");
+
+    let (is_err, upd_cal) = call_tool(
+        &ctx,
+        10,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": cal_id,
+            "font_family": "serif"
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer callout failed: {upd_cal}");
+    assert_eq!(upd_cal["font_family"], "serif");
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        11,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "add_cue",
+            "start_s": 0.0,
+            "end_s": 3.0,
+            "text": "1815 TerraCraft"
+        }),
+    );
+    assert!(!is_err);
+
+    let (is_err, sub_res) = call_tool(
+        &ctx,
+        12,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "set_style",
+            "style": { "font_family": "condensed" }
+        }),
+    );
+    assert!(!is_err, "manage_subtitles set_style failed: {sub_res}");
+    assert_eq!(sub_res["subtitle_style"]["font_family"], "condensed");
+
+    let (is_err, summary) = call_tool(&ctx, 13, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    assert_eq!(summary["subtitle_style"]["font_family"], "condensed");
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    let lbl_sum = layers.iter().find(|l| l["id"] == lbl_id).unwrap();
+    let cal_sum = layers.iter().find(|l| l["id"] == cal_id).unwrap();
+    assert_eq!(lbl_sum["font_family"], "mono");
+    assert_eq!(cal_sum["font_family"], "serif");
+
+    let png_path = tmp.path().join("vis01_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        14,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 1.0,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("vis01 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

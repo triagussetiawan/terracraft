@@ -64,6 +64,7 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
             },
             subtitle_style: SubtitleStyle {
                 enabled: true,
+                font_family: crate::project::FontFamily::Sans,
                 font_size: 28.0,
                 color: [248, 244, 234, 255],
                 stroke_color: [10, 12, 16, 235],
@@ -99,6 +100,7 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
             },
             subtitle_style: SubtitleStyle {
                 enabled: true,
+                font_family: crate::project::FontFamily::Sans,
                 font_size: 28.0,
                 color: [250, 240, 215, 255],
                 stroke_color: [44, 30, 18, 235],
@@ -130,6 +132,7 @@ pub fn builtin_style_presets() -> Vec<StylePreset> {
             post_fx: PostFxSettings::default(),
             subtitle_style: SubtitleStyle {
                 enabled: true,
+                font_family: crate::project::FontFamily::Sans,
                 font_size: 28.0,
                 color: [255, 255, 255, 255],
                 stroke_color: [0, 0, 0, 245],

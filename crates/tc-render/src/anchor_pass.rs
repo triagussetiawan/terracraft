@@ -1,3 +1,4 @@
+use crate::fonts::bundled_font;
 use crate::terrain::ElevationField;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::RgbaImage;
@@ -12,8 +13,8 @@ use tc_anim::anchor::{
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, CalloutPreset, CalloutStyle, Layer, LayerKind, OrientationMode, ProjectionMode, Scene,
-    TextStyle,
+    Anchor, CalloutPreset, CalloutStyle, FontFamily, Layer, LayerKind, OrientationMode,
+    ProjectionMode, Scene, TextStyle,
 };
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
 use tiny_skia::{
@@ -21,7 +22,6 @@ use tiny_skia::{
 };
 
 pub struct AnchorAssets {
-    font: Option<FontArc>,
     images: HashMap<PathBuf, (Option<SystemTime>, Arc<RgbaImage>)>,
 }
 
@@ -31,31 +31,9 @@ impl Default for AnchorAssets {
     }
 }
 
-pub(crate) fn load_system_font() -> Option<FontArc> {
-    let candidates = [
-        // Windows
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-        // Linux (Google Colab / Debian / Ubuntu)
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    ];
-    candidates.iter().find_map(|p| {
-        let bytes = std::fs::read(p).ok()?;
-        FontArc::try_from_vec(bytes).ok()
-    })
-}
-
 impl AnchorAssets {
     pub fn new() -> Self {
         Self {
-            font: load_system_font(),
             images: HashMap::new(),
         }
     }
@@ -251,6 +229,7 @@ pub fn render_anchor_layers(
                     draw_pin(pixmap, pin_cx, pin_cy, r, col, eff_opacity);
                     if !label.is_empty() && s > 0.08 * rs {
                         let style = TextStyle {
+                            font_family: FontFamily::Sans,
                             color: [255, 255, 255, (255.0 * eff_opacity) as u8],
                             font_size: (24.0 * s).clamp(4.0, 320.0 * rs),
                             stroke_color: [0, 0, 0, (220.0 * eff_opacity) as u8],
@@ -275,7 +254,7 @@ pub fn render_anchor_layers(
                             };
                         draw_text_transformed(
                             pixmap,
-                            assets.font.as_ref(),
+                            bundled_font(FontFamily::Sans),
                             label,
                             lbl_x,
                             lbl_y,
@@ -349,7 +328,7 @@ pub fn render_anchor_layers(
                         };
                         draw_text_transformed(
                             pixmap,
-                            assets.font.as_ref(),
+                            bundled_font(style.font_family),
                             text,
                             tx.screen_pos.x,
                             tx.screen_pos.y,
@@ -459,7 +438,7 @@ pub fn render_anchor_layers(
                         .clamp(0.0, 1.0);
                         draw_callout_layer(
                             pixmap,
-                            assets.font.as_ref(),
+                            bundled_font(style.font_family),
                             tx.screen_pos.x,
                             tx.screen_pos.y,
                             title,
@@ -700,7 +679,7 @@ pub fn format_callout_counter(
 #[allow(clippy::too_many_arguments)]
 fn draw_callout_layer(
     pixmap: &mut Pixmap,
-    font: Option<&FontArc>,
+    font: &FontArc,
     ax: f32,
     ay: f32,
     title: &str,
@@ -1184,10 +1163,7 @@ fn stroke_rounded_rect(
     }
 }
 
-pub(crate) fn measure_text_width(font: Option<&FontArc>, text: &str, font_size: f32) -> f32 {
-    let Some(font) = font else {
-        return text.chars().count() as f32 * font_size * 0.56;
-    };
+pub(crate) fn measure_text_width(font: &FontArc, text: &str, font_size: f32) -> f32 {
     let scale = PxScale::from(font_size);
     let scaled = font.as_scaled(scale);
     text.chars()
@@ -1198,7 +1174,7 @@ pub(crate) fn measure_text_width(font: Option<&FontArc>, text: &str, font_size: 
 #[allow(clippy::too_many_arguments)]
 fn draw_text_aligned(
     pixmap: &mut Pixmap,
-    font: Option<&FontArc>,
+    font: &FontArc,
     text: &str,
     anchor_x: f32,
     baseline_y: f32,
@@ -1206,7 +1182,6 @@ fn draw_text_aligned(
     color: [u8; 4],
     centered: bool,
 ) {
-    let Some(font) = font else { return };
     if text.is_empty() || color[3] == 0 {
         return;
     }
@@ -1287,7 +1262,7 @@ fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4], 
 #[allow(clippy::too_many_arguments)]
 fn draw_text_transformed(
     pixmap: &mut Pixmap,
-    font: Option<&FontArc>,
+    font: &FontArc,
     text: &str,
     cx: f32,
     baseline_y: f32,
@@ -1295,7 +1270,6 @@ fn draw_text_transformed(
     rot_rad: f32,
     y_squash: f32,
 ) {
-    let Some(font) = font else { return };
     let scale = PxScale::from(style.font_size);
     let scaled = font.as_scaled(scale);
 

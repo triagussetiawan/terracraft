@@ -1,14 +1,9 @@
-use crate::anchor_pass::{fill_rounded_rect, load_system_font, measure_text_width};
+use crate::anchor_pass::{fill_rounded_rect, measure_text_width};
+use crate::fonts::bundled_font;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
-use std::sync::OnceLock;
 use tc_anim::anchor::viewport_scale;
 use tc_core::project::{SubtitleCue, SubtitleStyle};
 use tiny_skia::Pixmap;
-
-fn cached_subtitle_font() -> Option<&'static FontArc> {
-    static FONT: OnceLock<Option<FontArc>> = OnceLock::new();
-    FONT.get_or_init(load_system_font).as_ref()
-}
 
 /// Word-wrap `text` to fit within `max_width` using `measure`, preserving explicit `\n` breaks.
 pub fn wrap_subtitle_lines(
@@ -89,7 +84,7 @@ pub fn render_subtitles_pass(
         return;
     };
 
-    let font = cached_subtitle_font();
+    let font = bundled_font(style.font_family);
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
@@ -126,9 +121,6 @@ pub fn render_subtitles_pass(
         fill_rounded_rect(pixmap, box_x, box_y, box_w, box_h, radius, style.bg_color);
     }
 
-    let Some(font) = font else {
-        return;
-    };
     let scaled = font.as_scaled(PxScale::from(fs));
     let ascent = scaled.ascent();
     let descent = scaled.descent();

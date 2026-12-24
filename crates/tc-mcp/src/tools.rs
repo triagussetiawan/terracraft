@@ -8,8 +8,8 @@ use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
-    CameraKeyframe, EasingKind, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
-    ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
+    CameraKeyframe, EasingKind, FontFamily, Layer, LayerKind, OrientationMode, PolygonStyle,
+    Project, ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
@@ -283,6 +283,7 @@ pub fn tool_definitions() -> Value {
                     "parent_id": { "type": ["string", "null"] },
                     "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
+                    "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Bundled font family (default: 'sans')." },
                     "font_size": { "type": "number", "exclusiveMinimum": 0 },
                     "stroke_color": rgba_schema,
                     "stroke_width": { "type": "number", "minimum": 0 }
@@ -427,6 +428,7 @@ pub fn tool_definitions() -> Value {
                     "motion_blur": { "type": "boolean" },
                     "show_shadow": { "type": "boolean" },
                     "show_stem": { "type": "boolean" },
+                    "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Text/Callout only: bundled font family." },
                     "mainland_only": { "type": "boolean", "description": "Polygon only: render only the single largest ring (non-destructive)." },
                     "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." }
                 },
@@ -453,6 +455,7 @@ pub fn tool_definitions() -> Value {
                         "minItems": 2,
                         "maxItems": 2
                     },
+                    "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Bundled font family (default: 'sans')." },
                     "font_size": { "type": "number", "exclusiveMinimum": 0 },
                     "bg_color": rgba_schema,
                     "accent_color": rgba_schema,
@@ -521,6 +524,7 @@ pub fn tool_definitions() -> Value {
                         "type": "object",
                         "properties": {
                             "enabled": { "type": "boolean" },
+                            "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Bundled font family (default: 'sans')." },
                             "font_size": { "type": "number", "exclusiveMinimum": 0 },
                             "bottom_margin_pct": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
                             "color": rgba_schema,
@@ -798,6 +802,9 @@ fn layer_summary(layer: &Layer) -> Value {
             obj["mainland_only"] = json!(style.mainland_only);
             obj["min_island_ratio"] = json!(style.min_island_ratio);
         }
+        LayerKind::Text { style, .. } => {
+            obj["font_family"] = json!(font_family_to_str(style.font_family));
+        }
         LayerKind::Callout {
             title,
             subtitle,
@@ -805,6 +812,7 @@ fn layer_summary(layer: &Layer) -> Value {
             ..
         } => {
             obj["preset"] = json!(callout_preset_to_str(style.preset));
+            obj["font_family"] = json!(font_family_to_str(style.font_family));
             obj["title"] = json!(title);
             obj["subtitle"] = json!(subtitle);
         }
@@ -1265,6 +1273,12 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
     let ref_zoom = opt_f64(args, "ref_zoom")?;
 
     let mut style = TextStyle::default();
+    if let Some(v) = args.get("font_family") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "Parameter 'font_family' must be a string".to_string())?;
+        style.font_family = parse_font_family(s)?;
+    }
     if let Some(v) = args.get("color") {
         style.color = parse_rgba_value(v, "color")?;
     }
@@ -1312,13 +1326,18 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
         layer.parent_id = Some(pid);
     }
     let layer_id = layer.id.clone();
+    let font_family_str = match &layer.kind {
+        LayerKind::Text { style, .. } => font_family_to_str(style.font_family),
+        _ => "sans",
+    };
     scene.layers.push(layer);
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
     Ok(json!({
         "layer_id": layer_id,
-        "name": text
+        "name": text,
+        "font_family": font_family_str
     }))
 }
 
@@ -1616,11 +1635,32 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
 
     let mainland_arg = opt_bool(args, "mainland_only")?;
     let min_ratio_arg = opt_f64(args, "min_island_ratio")?.map(|r| (r as f32).clamp(0.0, 1.0));
+    let font_family_arg = match args.get("font_family") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .ok_or_else(|| "Parameter 'font_family' must be a string".to_string())?;
+            Some(parse_font_family(s)?)
+        }
+    };
     let show_shadow_arg = opt_bool(args, "show_shadow")?;
     let show_stem_arg = opt_bool(args, "show_stem")?;
     let next_parent_opt = parse_optional_parent_id(args, layer_id, &project.scenes[si])?;
 
-    let (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur, poly_filter) = {
+    let (
+        name,
+        visible,
+        in_s,
+        out_s,
+        parent_id,
+        fade_in_s,
+        fade_out_s,
+        pop_in_s,
+        motion_blur,
+        poly_filter,
+        updated_font_family,
+    ) = {
         let layer = &mut project.scenes[si].layers[li];
         if let Some(new_name) = opt_str(args, "name") {
             layer.name = new_name.to_string();
@@ -1649,16 +1689,32 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 anchor.show_stem = s;
             }
         }
-        let poly_filter = if let LayerKind::Polygon { style, .. } = &mut layer.kind {
-            if let Some(m) = mainland_arg {
-                style.mainland_only = m;
+        let mut updated_font_family = None;
+        let poly_filter = match &mut layer.kind {
+            LayerKind::Polygon { style, .. } => {
+                if let Some(m) = mainland_arg {
+                    style.mainland_only = m;
+                }
+                if let Some(r) = min_ratio_arg {
+                    style.min_island_ratio = r;
+                }
+                Some((style.mainland_only, style.min_island_ratio))
             }
-            if let Some(r) = min_ratio_arg {
-                style.min_island_ratio = r;
+            LayerKind::Text { style, .. } => {
+                if let Some(ff) = font_family_arg {
+                    style.font_family = ff;
+                }
+                updated_font_family = Some(font_family_to_str(style.font_family));
+                None
             }
-            Some((style.mainland_only, style.min_island_ratio))
-        } else {
-            None
+            LayerKind::Callout { style, .. } => {
+                if let Some(ff) = font_family_arg {
+                    style.font_family = ff;
+                }
+                updated_font_family = Some(font_family_to_str(style.font_family));
+                None
+            }
+            _ => None,
         };
         (
             layer.name.clone(),
@@ -1671,6 +1727,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             layer.pop_in_s,
             layer.motion_blur,
             poly_filter,
+            updated_font_family,
         )
     };
 
@@ -1693,6 +1750,9 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         out["mainland_only"] = json!(mainland_only);
         out["min_island_ratio"] = json!(min_island_ratio);
     }
+    if let Some(ff) = updated_font_family {
+        out["font_family"] = json!(ff);
+    }
     Ok(out)
 }
 
@@ -1707,6 +1767,12 @@ fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
     let mut style = CalloutStyle::default();
     if let Some(p) = opt_str(args, "preset") {
         style.preset = parse_callout_preset(p)?;
+    }
+    if let Some(v) = args.get("font_family") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "Parameter 'font_family' must be a string".to_string())?;
+        style.font_family = parse_font_family(s)?;
     }
     if let Some(offset) = opt_f32_pair(args, "offset_px")? {
         style.offset_px = offset;
@@ -1750,6 +1816,7 @@ fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
     let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
 
     let preset_str = callout_preset_to_str(style.preset);
+    let font_family_str = font_family_to_str(style.font_family);
     let mut layer = Layer::new(
         title,
         out_s,
@@ -1782,7 +1849,8 @@ fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "layer_id": layer_id,
         "name": title,
-        "preset": preset_str
+        "preset": preset_str,
+        "font_family": font_family_str
     }))
 }
 
@@ -1962,6 +2030,12 @@ fn tool_manage_subtitles(args: &Value) -> Result<Value, String> {
                 st.enabled = v
                     .as_bool()
                     .ok_or_else(|| "Parameter 'style.enabled' must be a boolean".to_string())?;
+            }
+            if let Some(v) = st_obj.get("font_family") {
+                let s = v
+                    .as_str()
+                    .ok_or_else(|| "Parameter 'style.font_family' must be a string".to_string())?;
+                st.font_family = parse_font_family(s)?;
             }
             if let Some(v) = st_obj.get("font_size") {
                 let fs = parse_finite_f64_value(v, "style.font_size")?;
@@ -2490,6 +2564,27 @@ fn orientation_to_str(orientation: OrientationMode) -> &'static str {
         OrientationMode::Billboard => "billboard",
         OrientationMode::FollowPath => "follow_path",
         OrientationMode::Standing3D => "standing_3d",
+    }
+}
+
+fn parse_font_family(s: &str) -> Result<FontFamily, String> {
+    match s {
+        "sans" => Ok(FontFamily::Sans),
+        "serif" => Ok(FontFamily::Serif),
+        "condensed" => Ok(FontFamily::Condensed),
+        "mono" => Ok(FontFamily::Mono),
+        other => Err(format!(
+            "Invalid font_family '{other}': expected 'sans', 'serif', 'condensed', or 'mono'"
+        )),
+    }
+}
+
+fn font_family_to_str(family: FontFamily) -> &'static str {
+    match family {
+        FontFamily::Sans => "sans",
+        FontFamily::Serif => "serif",
+        FontFamily::Condensed => "condensed",
+        FontFamily::Mono => "mono",
     }
 }
 

@@ -815,10 +815,22 @@ pub enum CalloutPreset {
     Counter,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FontFamily {
+    #[default]
+    Sans,
+    Serif,
+    Condensed,
+    Mono,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CalloutStyle {
     #[serde(default)]
     pub preset: CalloutPreset,
+    #[serde(default)]
+    pub font_family: FontFamily,
     #[serde(default = "default_callout_bg")]
     pub bg_color: [u8; 4],
     #[serde(default = "default_callout_accent")]
@@ -873,6 +885,7 @@ impl Default for CalloutStyle {
     fn default() -> Self {
         Self {
             preset: CalloutPreset::Card,
+            font_family: FontFamily::Sans,
             bg_color: default_callout_bg(),
             accent_color: default_callout_accent(),
             text_color: default_callout_text(),
@@ -939,6 +952,8 @@ impl Default for RouteStyle {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextStyle {
+    #[serde(default)]
+    pub font_family: FontFamily,
     pub color: [u8; 4],
     pub font_size: f32,
     pub stroke_color: [u8; 4],
@@ -948,6 +963,7 @@ pub struct TextStyle {
 impl Default for TextStyle {
     fn default() -> Self {
         Self {
+            font_family: FontFamily::Sans,
             color: [255, 255, 255, 255],
             font_size: 42.0,
             stroke_color: [0, 0, 0, 220],
@@ -1001,6 +1017,8 @@ impl SubtitleCue {
 pub struct SubtitleStyle {
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default)]
+    pub font_family: FontFamily,
     #[serde(default = "default_subtitle_font_size")]
     pub font_size: f32,
     #[serde(default = "default_subtitle_color")]
@@ -1045,6 +1063,7 @@ impl Default for SubtitleStyle {
     fn default() -> Self {
         Self {
             enabled: true,
+            font_family: FontFamily::Sans,
             font_size: default_subtitle_font_size(),
             color: default_subtitle_color(),
             stroke_color: default_subtitle_stroke_color(),
@@ -1205,5 +1224,55 @@ mod tests {
         let json = serde_json::to_string(&project).unwrap();
         let rt: Project = serde_json::from_str(&json).unwrap();
         assert_eq!(rt.settings.terrain, project.settings.terrain);
+    }
+
+    #[test]
+    fn legacy_styles_without_font_family_default_to_sans_and_roundtrip() {
+        let legacy_text: TextStyle = serde_json::from_value(serde_json::json!({
+            "color": [255, 255, 255, 255],
+            "font_size": 42.0,
+            "stroke_color": [0, 0, 0, 220],
+            "stroke_width": 4.0
+        }))
+        .unwrap();
+        assert_eq!(legacy_text.font_family, FontFamily::Sans);
+
+        let legacy_callout: CalloutStyle = serde_json::from_value(serde_json::json!({
+            "preset": "card"
+        }))
+        .unwrap();
+        assert_eq!(legacy_callout.font_family, FontFamily::Sans);
+
+        let legacy_sub: SubtitleStyle = serde_json::from_value(serde_json::json!({
+            "enabled": true
+        }))
+        .unwrap();
+        assert_eq!(legacy_sub.font_family, FontFamily::Sans);
+
+        for (fam, expected_json) in [
+            (FontFamily::Sans, "\"sans\""),
+            (FontFamily::Serif, "\"serif\""),
+            (FontFamily::Condensed, "\"condensed\""),
+            (FontFamily::Mono, "\"mono\""),
+        ] {
+            assert_eq!(serde_json::to_string(&fam).unwrap(), expected_json);
+            let mut ts = TextStyle::default();
+            ts.font_family = fam;
+            let rt_ts: TextStyle =
+                serde_json::from_str(&serde_json::to_string(&ts).unwrap()).unwrap();
+            assert_eq!(rt_ts.font_family, fam);
+
+            let mut cs = CalloutStyle::default();
+            cs.font_family = fam;
+            let rt_cs: CalloutStyle =
+                serde_json::from_str(&serde_json::to_string(&cs).unwrap()).unwrap();
+            assert_eq!(rt_cs.font_family, fam);
+
+            let mut ss = SubtitleStyle::default();
+            ss.font_family = fam;
+            let rt_ss: SubtitleStyle =
+                serde_json::from_str(&serde_json::to_string(&ss).unwrap()).unwrap();
+            assert_eq!(rt_ss.font_family, fam);
+        }
     }
 }

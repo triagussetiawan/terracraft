@@ -3,9 +3,10 @@ use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, GlobeAtmosphere, Layer, LayerGroup,
-    LayerKeyframe, LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle,
-    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleStyle, TerrainSettings, TextStyle,
+    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, FontFamily, GlobeAtmosphere, Layer,
+    LayerGroup, LayerKeyframe, LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle,
+    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleCue, SubtitleStyle, TerrainSettings,
+    TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -2113,6 +2114,7 @@ fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
                     show_stem: false,
                 },
                 style: TextStyle {
+                    font_family: FontFamily::Sans,
                     color: [255, 255, 255, 255],
                     font_size: 48.0,
                     stroke_color: [0, 0, 0, 0],
@@ -2171,5 +2173,141 @@ fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
     assert!(
         max_dx <= 38,
         "Standing3D text shadow half-width {max_dx}px exceeded compact 36px cap (+AA)"
+    );
+}
+
+#[test]
+fn bundled_fonts_load_with_distinct_widths_and_render_text_and_subtitles() {
+    use ab_glyph::{Font, PxScale, ScaleFont};
+
+    let sample = "1815 TerraCraft";
+    let scale = PxScale::from(40.0);
+    let measure = |family: FontFamily| -> f32 {
+        let font = tc_render::fonts::bundled_font(family);
+        let scaled = font.as_scaled(scale);
+        sample
+            .chars()
+            .map(|ch| {
+                let gid = scaled.glyph_id(ch);
+                assert_ne!(gid.0, 0, "missing glyph '{ch}' in {family:?}");
+                scaled.h_advance(gid)
+            })
+            .sum()
+    };
+
+    let w_sans = measure(FontFamily::Sans);
+    let w_serif = measure(FontFamily::Serif);
+    let w_cond = measure(FontFamily::Condensed);
+    let w_mono = measure(FontFamily::Mono);
+
+    for (label, w) in [
+        ("sans", w_sans),
+        ("serif", w_serif),
+        ("condensed", w_cond),
+        ("mono", w_mono),
+    ] {
+        assert!(w > 100.0, "expected positive width for {label}, got {w}");
+    }
+    assert!(
+        w_cond < w_sans && w_cond < w_mono,
+        "expected Condensed ({w_cond}) narrower than Sans ({w_sans}) and Mono ({w_mono})"
+    );
+    assert!(
+        (w_sans - w_serif).abs() > 1.0 && (w_sans - w_mono).abs() > 1.0,
+        "expected distinct widths across families: sans={w_sans}, serif={w_serif}, mono={w_mono}"
+    );
+
+    // Render Text with Serif and verify non-empty pixels differ from Sans.
+    let render_text_pm = |family: FontFamily| -> Pixmap {
+        let mut scene = Scene::default_indonesia("Font Test");
+        scene.camera_keyframes.clear();
+        scene.layers.push(Layer::new(
+            "Serif Label",
+            10.0,
+            LayerKind::Text {
+                text: sample.into(),
+                anchor: Anchor {
+                    lon: 114.5,
+                    lat: 0.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: Some(5.0),
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                style: TextStyle {
+                    font_family: family,
+                    color: [255, 255, 255, 255],
+                    font_size: 48.0,
+                    stroke_color: [0, 0, 0, 220],
+                    stroke_width: 0.0,
+                },
+            },
+        ));
+        let cam = CameraState {
+            lon: 114.5,
+            lat: 0.0,
+            zoom: 5.0,
+            pitch: 0.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 45.0,
+        };
+        let mut assets = AnchorAssets::new();
+        let mut pm = Pixmap::new(640, 360).expect("pixmap");
+        render_anchor_layers(
+            &mut pm,
+            &cam,
+            &scene,
+            5.0,
+            &mut assets,
+            ProjectionMode::Mercator,
+            None,
+            None,
+        );
+        pm
+    };
+
+    let pm_sans = render_text_pm(FontFamily::Sans);
+    let pm_serif = render_text_pm(FontFamily::Serif);
+    let serif_nz = pm_serif.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(serif_nz > 100, "expected Serif text pixels, got {serif_nz}");
+    assert_ne!(
+        pm_sans.data(),
+        pm_serif.data(),
+        "expected Serif and Sans text renders to differ"
+    );
+
+    // Render Subtitle with Condensed and verify non-empty pixels differ from Mono.
+    let cues = vec![SubtitleCue::new(0.0, 5.0, sample)];
+    let mut sub_cond = Pixmap::new(480, 320).expect("pixmap");
+    let mut sub_mono = Pixmap::new(480, 320).expect("pixmap");
+    tc_render::subtitle_pass::render_subtitles_pass(
+        &mut sub_cond,
+        &cues,
+        &SubtitleStyle {
+            font_family: FontFamily::Condensed,
+            bg_pill: false,
+            ..SubtitleStyle::default()
+        },
+        1.0,
+    );
+    tc_render::subtitle_pass::render_subtitles_pass(
+        &mut sub_mono,
+        &cues,
+        &SubtitleStyle {
+            font_family: FontFamily::Mono,
+            bg_pill: false,
+            ..SubtitleStyle::default()
+        },
+        1.0,
+    );
+    let cond_nz = sub_cond.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(cond_nz > 100, "expected Condensed subtitle pixels, got {cond_nz}");
+    assert_ne!(
+        sub_cond.data(),
+        sub_mono.data(),
+        "expected Condensed and Mono subtitle renders to differ"
     );
 }

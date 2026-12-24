@@ -8,9 +8,9 @@ use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind, Layer,
-    LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle, Scene,
-    TerrainSettings, TextStyle, WatermarkCorner,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind,
+    FontFamily, Layer, LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, ProjectionMode,
+    RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -1979,6 +1979,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut callout_preset_prev: Option<CalloutPreset> = None;
+                let mut font_family_prev: Option<FontFamily> = None;
                 let mut group_change: Option<Option<String>> = None;
 
                 let (route_options, group_options, cur_group_id, cur_has_anchor, cur_layer_name, cur_layer_id) = {
@@ -2088,6 +2089,15 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                     .desired_width(f32::INFINITY)
                                                     .hint_text("Label text"),
                                             );
+                                        });
+                                        prop_row(ui, "Font", |ui| {
+                                            if let Some(old) = edit_font_family_combo(
+                                                ui,
+                                                "text_font_family_combo",
+                                                &mut style.font_family,
+                                            ) {
+                                                font_family_prev = Some(old);
+                                            }
                                         });
                                         prop_row(ui, "Color", |ui| {
                                             ui.color_edit_button_srgba_unmultiplied(
@@ -2320,6 +2330,15 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                 );
                                             });
                                         });
+                                        prop_row(ui, "Font", |ui| {
+                                            if let Some(old) = edit_font_family_combo(
+                                                ui,
+                                                "callout_font_family_combo",
+                                                &mut style.font_family,
+                                            ) {
+                                                font_family_prev = Some(old);
+                                            }
+                                        });
                                         prop_row(ui, "Font Size", |ui| {
                                             ui.add(
                                                 egui::Slider::new(
@@ -2510,6 +2529,24 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     }
                     app.record_snapshot(prev);
                 }
+                if let Some(old_font) = font_family_prev {
+                    let mut prev = app.project.clone();
+                    match prev
+                        .scenes
+                        .get_mut(app.active_scene_idx)
+                        .and_then(|s| s.layers.get_mut(idx))
+                        .map(|l| &mut l.kind)
+                    {
+                        Some(LayerKind::Text { style, .. }) => {
+                            style.font_family = old_font;
+                        }
+                        Some(LayerKind::Callout { style, .. }) => {
+                            style.font_family = old_font;
+                        }
+                        _ => {}
+                    }
+                    app.record_snapshot(prev);
+                }
 
                 if let Some(new_gid) = group_change {
                     let prev = app.project.clone();
@@ -2613,6 +2650,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut wants_add = false;
                 let mut wants_delete = false;
                 let mut discrete_style_prev: Option<(bool, bool)> = None;
+                let mut subtitle_font_prev: Option<FontFamily> = None;
                 let max_t = app.project.total_duration_s().max(app.active_scene().duration_s);
 
                 ui.horizontal(|ui| {
@@ -2737,6 +2775,15 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             discrete_style_prev = Some((old_enabled, old_bg_pill));
                                         }
                                     });
+                                    prop_row(ui, "Font", |ui| {
+                                        if let Some(old) = edit_font_family_combo(
+                                            ui,
+                                            "subtitle_font_family_combo",
+                                            &mut style.font_family,
+                                        ) {
+                                            subtitle_font_prev = Some(old);
+                                        }
+                                    });
                                     prop_row(ui, "Font Size", |ui| {
                                         ui.add(
                                             egui::Slider::new(&mut style.font_size, 12.0..=72.0)
@@ -2804,6 +2851,11 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     let mut prev = app.project.clone();
                     prev.subtitle_style.enabled = old_enabled;
                     prev.subtitle_style.bg_pill = old_bg_pill;
+                    app.record_snapshot(prev);
+                }
+                if let Some(old_font) = subtitle_font_prev {
+                    let mut prev = app.project.clone();
+                    prev.subtitle_style.font_family = old_font;
                     app.record_snapshot(prev);
                 }
 
@@ -3257,6 +3309,44 @@ pub(crate) fn easing_label(ease: EasingKind) -> &'static str {
         EasingKind::SmoothFlyTo => "SmoothFlyTo",
         EasingKind::CubicBezier(_) => "Custom Bezier",
     }
+}
+
+fn font_family_label(family: FontFamily) -> &'static str {
+    match family {
+        FontFamily::Sans => "Sans",
+        FontFamily::Serif => "Serif",
+        FontFamily::Condensed => "Condensed",
+        FontFamily::Mono => "Mono",
+    }
+}
+
+fn edit_font_family_combo(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    family: &mut FontFamily,
+) -> Option<FontFamily> {
+    let mut prev = None;
+    egui::ComboBox::from_id_salt(id_salt)
+        .selected_text(font_family_label(*family))
+        .show_ui(ui, |ui| {
+            for candidate in [
+                FontFamily::Sans,
+                FontFamily::Serif,
+                FontFamily::Condensed,
+                FontFamily::Mono,
+            ] {
+                let selected = *family == candidate;
+                if ui
+                    .selectable_label(selected, font_family_label(candidate))
+                    .clicked()
+                    && !selected
+                {
+                    prev = Some(*family);
+                    *family = candidate;
+                }
+            }
+        });
+    prev
 }
 
 fn audio_role_label(role: AudioRole) -> &'static str {
