@@ -1,4 +1,5 @@
 use crate::app::TerraCraftApp;
+use crate::theme::{self, truncate_chars};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use tc_core::project::LayerKind;
 
@@ -8,11 +9,17 @@ const ROW_H: f32 = 26.0;
 const HANDLE_W: f32 = 7.0;
 
 pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
-    let default_h = 210.0;
+    let default_h = 250.0;
     egui::TopBottomPanel::bottom("timeline_panel")
         .resizable(true)
         .default_height(default_h)
-        .min_height(140.0)
+        .min_height(150.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL_FILL)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .inner_margin(egui::Margin::symmetric(8, 6)),
+        )
         .show(ctx, |ui| {
             let dur = app.active_scene().duration_s.max(0.5);
 
@@ -174,24 +181,64 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
 
                     // --- ROW 0: Camera Keyframes ---
                     let cam_y = area_rect.top() + RULER_H;
+                    let cam_selected = app.selected_layer_idx.is_none();
+                    let cam_hdr_rect = Rect::from_min_size(
+                        Pos2::new(area_rect.left(), cam_y),
+                        Vec2::new(HEADER_W, ROW_H),
+                    );
                     let cam_row_rect =
                         Rect::from_min_size(Pos2::new(track_x0, cam_y), Vec2::new(track_w, ROW_H));
+                    if cam_selected {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(area_rect.left(), cam_y),
+                                Vec2::new(total_w, ROW_H),
+                            ),
+                            0.0,
+                            theme::accent_amber_soft(),
+                        );
+                    }
+                    let cam_hdr_resp = ui
+                        .interact(
+                            cam_hdr_rect,
+                            ui.make_persistent_id("camera_row_header"),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Click to inspect Camera properties");
+                    if cam_hdr_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if cam_hdr_resp.clicked() {
+                        app.selected_layer_idx = None;
+                    }
                     painter.line_segment(
                         [Pos2::new(area_rect.left(), cam_y + ROW_H), Pos2::new(area_rect.right(), cam_y + ROW_H)],
-                        Stroke::new(1.0_f32, Color32::from_rgb(45, 49, 58)),
+                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                     );
                     painter.text(
                         Pos2::new(area_rect.left() + 8.0, cam_y + ROW_H * 0.5),
                         egui::Align2::LEFT_CENTER,
                         "Camera",
                         egui::FontId::proportional(12.5),
-                        Color32::from_rgb(255, 206, 92),
+                        if cam_selected {
+                            theme::ACCENT_AMBER
+                        } else {
+                            Color32::from_rgb(230, 194, 128)
+                        },
                     );
                     painter.rect_filled(
                         cam_row_rect.shrink2(Vec2::new(0.0, 5.0)),
                         2.0,
                         Color32::from_rgb(38, 42, 50),
                     );
+                    if cam_selected {
+                        painter.rect_stroke(
+                            cam_row_rect.shrink2(Vec2::new(0.0, 5.0)),
+                            2.0,
+                            Stroke::new(1.0_f32, theme::ACCENT_AMBER),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
 
                     // Draw & drag camera keyframe diamonds
                     let kf_len = app.active_scene().camera_keyframes.len();
@@ -288,7 +335,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                         Vec2::new(total_w, ROW_H),
                                     ),
                                     0.0,
-                                    Color32::from_rgba_unmultiplied(125, 195, 255, 20),
+                                    theme::accent_amber_soft(),
                                 );
                             }
                             painter.line_segment(
@@ -418,7 +465,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             painter.text(
                                 Pos2::new(name_rect.left(), name_rect.center().y),
                                 egui::Align2::LEFT_CENTER,
-                                truncate(&name, 16),
+                                truncate_chars(&name, 16),
                                 egui::FontId::proportional(12.0),
                                 label_col,
                             );
@@ -457,7 +504,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 painter.rect_stroke(
                                     bar_rect,
                                     3.0,
-                                    Stroke::new(1.5_f32, Color32::WHITE),
+                                    Stroke::new(1.5_f32, theme::ACCENT_AMBER),
                                     egui::StrokeKind::Inside,
                                 );
                             }
@@ -611,7 +658,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         painter.text(
                             Pos2::new(area_rect.left() + 8.0, ry + ROW_H * 0.5),
                             egui::Align2::LEFT_CENTER,
-                            truncate(&format!("Audio: {name}"), 19),
+                            truncate_chars(&format!("Audio: {name}"), 19),
                             egui::FontId::proportional(11.5),
                             Color32::from_rgb(138, 212, 168),
                         );
@@ -673,15 +720,5 @@ fn format_tick(t: f64) -> String {
         format!("{t:.1}s")
     } else {
         format!("{t:.0}s")
-    }
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{head}…")
-    } else {
-        head
     }
 }

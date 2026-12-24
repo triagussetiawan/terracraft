@@ -1,0 +1,73 @@
+# TerraCraft Memory
+
+> **Last updated:** 2026-12-24  
+> **Repo root:** `d:\awan\download from brave\SM-Motion\terracraft`  
+> **Workflow rules:** See `RULES.md` (fresh-session execution, English prompts, compact single-hub memory).
+
+---
+
+## 0. Project Identity & Hardware Target
+- **Product:** TerraCraft, standalone native Rust desktop studio for history & geography map animation videos (GEOlayers alternative without After Effects).
+- **Target OS & Hardware:** Windows 10/11 x64, AMD Ryzen 5 5600G, 16 GB RAM, Radeon Vega 7 iGPU.
+- **Primary Outputs:** `9:16` (`1080x1920`) Shorts (40-70s) and `16:9` (`1920x1080`) Long videos (7-13 min) at `30 fps`, sharp MP4 (H.264).
+- **Source of Truth PRD:** `docs/PRD.md`.
+
+## 1. Architecture (8 Rust Crates)
+- `tc-core`: `.terracraft.json` schema (`CURRENT_SCHEMA_VERSION = 1`), multi-scene model, undo/redo history, atomic save + autosave.
+- `tc-geo`: Right-handed Mercator projection, `.geojson`/`.kml`/`.gpx`/`.csv` importers, Douglas-Peucker simplifier, Photon/Nominatim search & boundary fetcher, Natural Earth 10m local coastline priority.
+- `tc-tiles`: Frustum LOD, validated disk LRU cache, async tile fetcher, 4 basemaps (`esri_world_imagery`, `osm_standard`, `carto_dark`, `carto_light`).
+- `tc-anim`: Camera easing (`Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `SmoothFlyTo`, `CubicBezier`), antimeridian interpolation, 3D anchor math (`FlatOnMap`, `Billboard`, `FollowPath`).
+- `tc-render`: `wgpu` 2.5D tile, vector polygon/route, anchor, and text renderer; polar Mercator edge clamping; `REF_VIEWPORT_HEIGHT` scale normalization for WYSIWYG export.
+- `tc-audio`: Symphonia audio decode, waveform peaks, offline WAV mixdown.
+- `tc-export`: Deterministic multi-scene FFmpeg pipe MP4 exporter, Finalize pre-cache phase, hidden FFmpeg console (`CREATE_NO_WINDOW`).
+- `tc-app`: Native dark-mode desktop editor shell (`eframe` / `egui`), live audio playback, interactive multi-track timeline, viewport tools.
+
+## 2. Core Data Format & Invariants
+- Project format: `.terracraft.json` (pretty JSON, `schema_version: 1`).
+- **Invariant:** Every new struct field in `tc-core` must use `#[serde(default)]` to preserve backward compatibility and future Google Colab bundle portability.
+- **Invariant:** Preview and MP4 export must remain WYSIWYG (normalized to `REF_VIEWPORT_HEIGHT`).
+- **Invariant:** External assets (`Image.path`, `AudioTrack.path`) currently store local paths; Colab bundler (v2.0) will package them into relative `assets/` paths.
+
+## 3. UI & Design Direction
+- **Theme:** Dark cartographic workstation (`#14181f` / `#181c23` charcoal surfaces, crisp 1px borders `#2b323f`, warm amber accent `#e5a04d`, WCAG AA text contrast).
+- **Approved Layout Direction (2026-12-24):** **Option C Refined (After Effects / GEOlayers Dock)**
+  - Spec: `docs/superpowers/specs/2026-12-24-ui-option-c-design.md`.
+  - No left side panel (eliminates wasted 240px empty column).
+  - Compact top menu bar (`File` dropdown, Undo/Redo, Scene selector + `+ Scene`, Draft FX, primary `Export MP4`).
+  - Dedicated horizontal tool strip directly under top bar (`Pan`, `Move`, `Poly`, `Route` | `+Pin`, `+Text`, `+Image`, `Import Geo`, `+Audio`).
+  - Right 2-section dock with **no manual tabs**: Top = `Map & Search` (basemap, cache, search + results inside panel so viewport never shifts), Bottom = `Properties` (contextual Effect Controls: shows Layer properties when a layer is selected, or Camera properties including `Roll` when Camera row / nothing is selected).
+  - Taller bottom timeline (`250px` default) where clicking Camera row selects Camera properties and clicking a layer selects Layer properties.
+
+## 4. Build, Test & Run Commands
+- Test workspace: `cargo test --workspace`
+- Build release: `cargo build --release` -> binary at `target/release/terracraft.exe`
+- Performance/render release test (when needed): `cargo test --release --workspace`
+
+## 5. Completed Tasks (Compact Log)
+- `v1.0-base` (`503dfb6`..`b6b4b60`): Built all 8 crates for v1.0 MVP (core schema, geo importers/search, tile cache/fetcher, anim/anchor math, wgpu renderer, audio decode/mix, FFmpeg MP4 export, egui desktop shell).
+- `v1.0-polish` (`6e73e6c`..`b356411`): Interactive multi-track timeline, unified layer controls, Natural Earth 10m border priority, hover border preview, RGBA color pickers, zoom-scaled anchors, direct cursor drag, `+ Label` from search, WYSIWYG export scale normalization, Finalize pre-cache + Clear Cache UI, polar Mercator clamp, hidden FFmpeg console on Windows.
+- `UI-01` (2026-12-24): Option C After Effects / GEOlayers Dock overhaul in `tc-app` (`theme.rs`, `panels.rs`, `app.rs`, `timeline.rs`, `main.rs`) with dark cartographic visuals, compact top menu bar, horizontal tool strip, removed left panel, 2-section right dock (Map & Search top, Contextual Properties bottom with `Roll` and `Reset View`), and 250px timeline with clickable Camera row header.
+
+## 6. Known Issues & Technical Debt
+- `terracraft.exe` does not yet have a `--version` CLI flag.
+- Pending owner visual/manual verification of the new Option C layout on Windows (Ryzen 5 5600G).
+
+## 7. External Data Sources & Limits
+- Free/open sources only (no paid API keys): Esri World Imagery, OSM Standard, CARTO Dark/Light, Photon (autocomplete, `lang=en`), Nominatim (`polygon_geojson=1`, respect ~1 req/s + local disk cache), Natural Earth 10m offline coastlines.
+
+## 8. Key Decisions & Trade-offs
+- **Full Rust (`egui` + `wgpu`)** locked as primary stack for low RAM and fast 5600G performance (Tauri + MapLibre remains fallback only if v2.0 3D Globe/Terrain spikes stall).
+- **Google Colab Render Bundle** deferred to v2.0; `.terracraft.json` schema is already compatible and does not block v1.x UI/feature work.
+- **Single `memory.md` hub + fresh-session execution** adopted via `RULES.md`.
+
+## 9. Active / Next Task
+- **Next up:** Owner manual verification of `UI-01` Option C layout and remaining v1.0 end-to-end checks; then plan Phase 2 (v1.5) priorities.
+
+## 10. Roadmap
+- **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul implemented (`done`), pending owner end-to-end verification (`next`).
+- **Phase 2 (v1.5 Creative, History & Automation):** Graph Editor Bezier, Auto-Keyframe, Camera Orbit/Auto-Follow, Historical Borders Browser, Custom Map Styling, Callout templates + Auto-SFX, `.srt` Subtitles, 2D Overlays & Post-FX, Style Presets, Smart Corridor Prefetch, `.kmz`/`.shp` import.
+- **Phase 3 (v2.0 3D & Cloud Render):** 3D Globe Mode, 3D Terrain (Terrarium), `.glb/.gltf` + `standing 3D`, local PMTiles, Google Colab Render Bundle (`.zip` + `.ipynb` + Linux headless runner).
+
+## 11. Owner Check
+- `UI-01` Option C layout implemented on 2026-12-24 (`cargo test --workspace`: 38 passed; release exe rebuilt).
+- Pending owner check: UI-01 manual checklist (left panel removed, right dock search without viewport shift, contextual Layer/Camera properties + Roll, toolbar/File menu actions) and remaining v1.0 items (save/open, search/borders, anchors, audio sync, full 9:16 MP4 export).

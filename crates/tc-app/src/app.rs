@@ -1,5 +1,6 @@
 use crate::audio_play::PreviewAudio;
 use crate::panels;
+use crate::theme;
 use crate::viewport::{handle_viewport_interactions, screen_to_lonlat, DrawTool};
 use eframe::egui;
 use std::path::PathBuf;
@@ -573,13 +574,15 @@ impl eframe::App for TerraCraftApp {
         }
 
         panels::draw_top_bar(self, ctx);
-        panels::draw_left_layers(self, ctx);
-        panels::draw_right_inspector(self, ctx);
+        panels::draw_tool_bar(self, ctx);
+        panels::draw_right_dock(self, ctx);
         crate::timeline::draw_bottom_timeline(self, ctx);
         panels::draw_export_modal(self, ctx);
 
         // Central interactive map viewport (ALWAYS centered for both 9:16 and 16:9)
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::SURROUND_FILL))
+            .show(ctx, |ui| {
             let full = ui.max_rect().shrink(8.0);
             let aspect = self.project.meta.width as f32 / self.project.meta.height.max(1) as f32;
             let mut vh = full.height().max(120.0);
@@ -740,7 +743,7 @@ impl eframe::App for TerraCraftApp {
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(70, 76, 88)),
+                egui::Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                 egui::StrokeKind::Outside,
             );
 

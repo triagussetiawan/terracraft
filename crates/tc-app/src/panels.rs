@@ -1,6 +1,10 @@
 use crate::app::TerraCraftApp;
+use crate::theme::{
+    self, active_properties_mode, aspect_fps_label, camera_with_reset_view,
+    filter_and_rank_search_results, primary_cta_button, truncate_chars, PropertiesMode,
+};
 use crate::viewport::DrawTool;
-use eframe::egui;
+use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
     Anchor, AudioRole, AudioTrack, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
@@ -9,159 +13,470 @@ use tc_core::project::{
 use tc_tiles::basemap::BASEMAPS;
 use uuid::Uuid;
 
+fn bar_frame(bottom_border: bool) -> egui::Frame {
+    let stroke = if bottom_border {
+        Stroke::new(1.0_f32, theme::BORDER_SUBTLE)
+    } else {
+        Stroke::NONE
+    };
+    egui::Frame::NONE
+        .fill(theme::PANEL_FILL)
+        .stroke(stroke)
+        .inner_margin(Margin::symmetric(10, 4))
+}
+
 pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
-    egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("TerraCraft");
-            ui.separator();
-            if ui.button("New 9:16").clicked() {
-                app.project = Project::default_portrait("Untitled Short");
-                app.project_path = None;
-                app.active_scene_idx = 0;
-            }
-            if ui.button("New 16:9").clicked() {
-                app.project = Project::default_landscape("Untitled Long");
-                app.project_path = None;
-                app.active_scene_idx = 0;
-            }
-            if ui.button("Open").clicked() {
-                app.open_project();
-            }
-            if ui.button("Save").clicked() {
-                app.save_project(false);
-            }
-            ui.separator();
-            if ui
-                .add_enabled(app.history.can_undo(), egui::Button::new("Undo"))
-                .clicked()
-            {
-                if let Some(prev) = app.history.undo(app.project.clone()) {
-                    app.project = prev;
-                }
-            }
-            if ui
-                .add_enabled(app.history.can_redo(), egui::Button::new("Redo"))
-                .clicked()
-            {
-                if let Some(next) = app.history.redo(app.project.clone()) {
-                    app.project = next;
-                }
-            }
-            ui.separator();
-            ui.checkbox(&mut app.project.settings.draft_preview, "Draft FX");
-            ui.separator();
+    egui::TopBottomPanel::top("top_bar")
+        .exact_height(34.0)
+        .frame(bar_frame(true))
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.strong(egui::RichText::new("TerraCraft").color(theme::TEXT_PRIMARY));
+                ui.separator();
 
-            // Search bar
-            ui.label("Search:");
-            let resp = ui.add(egui::TextEdit::singleline(&mut app.search_query).desired_width(180.0));
-            if (resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                || ui.button("Go").clicked()
-            {
-                app.trigger_search();
-            }
-            if ui
-                .button("+ Border")
-                .on_hover_text("Fetch polygon border from OpenStreetMap for the search query")
-                .clicked()
-            {
-                let q = app.search_query.clone();
-                app.trigger_highlight_boundary(q);
-            }
-
-            ui.separator();
-            if ui.button("Export MP4").clicked() {
-                app.export.open_dialog = true;
-            }
-            ui.label(egui::RichText::new(&app.status_msg).small().weak());
-        });
-
-        // Search results: clean vertical list with category tag & distinct region names
-        let mut results = app.search_results.lock().unwrap().clone();
-        if !results.is_empty() {
-            results.sort_by_key(|r| match r.category.as_str() {
-                "country" => 0,
-                "sea" | "ocean" | "strait" | "bay" => 1,
-                "island" | "archipelago" | "state" | "region" | "province" => 2,
-                "administrative" | "city" => 3,
-                "town" | "village" | "county" => 4,
-                _ => 5,
-            });
-            results.dedup_by(|a, b| a.display_name == b.display_name && a.category == b.category);
-
-            // If there is an exact country match for the query, show it first and hide noisy small towns
-            let q_low = app.search_query.trim().to_ascii_lowercase();
-            let has_exact_country = results
-                .iter()
-                .any(|r| r.category == "country" && r.display_name.to_ascii_lowercase().starts_with(&q_low));
-            if has_exact_country {
-                results.retain(|r| {
-                    matches!(
-                        r.category.as_str(),
-                        "country" | "sea" | "ocean" | "strait" | "island" | "state" | "province"
-                    )
-                });
-            }
-
-            ui.separator();
-            egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(30, 33, 40))
-                .inner_margin(egui::Margin::same(6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("Search Results ({})", results.len().min(5)))
-                                .small()
-                                .strong(),
+                ui.menu_button("File", |ui| {
+                    if ui.button("New 9:16 (Short)").clicked() {
+                        reset_to_new_project(
+                            app,
+                            Project::default_portrait("Untitled Short"),
+                            "New 9:16 Short project",
                         );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Close").clicked() {
-                                app.search_results.lock().unwrap().clear();
-                            }
-                        });
-                    });
+                        ui.close_menu();
+                    }
+                    if ui.button("New 16:9 (Long)").clicked() {
+                        reset_to_new_project(
+                            app,
+                            Project::default_landscape("Untitled Long"),
+                            "New 16:9 Long project",
+                        );
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Open...").clicked() {
+                        app.open_project();
+                        ui.close_menu();
+                    }
+                    if ui.button("Save").clicked() {
+                        app.save_project(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Save As...").clicked() {
+                        app.save_project(true);
+                        ui.close_menu();
+                    }
+                });
 
-                    let mut hovered_query: Option<String> = None;
-                    for r in results.iter().take(5) {
-                        ui.horizontal(|ui| {
-                            let tag = friendly_category(&r.category);
-                            ui.label(
-                                egui::RichText::new(format!("[{tag}]"))
-                                    .small()
-                                    .monospace()
-                                    .color(egui::Color32::from_rgb(125, 200, 245)),
-                            );
-                            let name_resp = ui
-                                .button(&r.display_name)
-                                .on_hover_text("Hover to preview border | Click to fly camera here");
-                            if name_resp.hovered() {
-                                hovered_query = Some(r.display_name.clone());
+                if ui
+                    .add_enabled(app.history.can_undo(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    if let Some(prev) = app.history.undo(app.project.clone()) {
+                        app.project = prev;
+                        app.status_msg = "Undo".into();
+                    }
+                }
+                if ui
+                    .add_enabled(app.history.can_redo(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    if let Some(next) = app.history.redo(app.project.clone()) {
+                        app.project = next;
+                        app.status_msg = "Redo".into();
+                    }
+                }
+
+                ui.separator();
+
+                let active_name = app
+                    .project
+                    .scenes
+                    .get(app.active_scene_idx)
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| "Scene 1".into());
+                egui::ComboBox::from_id_salt("scene_selector_combo")
+                    .selected_text(truncate_chars(&active_name, 18))
+                    .width(126.0)
+                    .show_ui(ui, |ui| {
+                        for i in 0..app.project.scenes.len() {
+                            let name = app.project.scenes[i].name.clone();
+                            if ui
+                                .selectable_label(app.active_scene_idx == i, name)
+                                .clicked()
+                            {
+                                app.active_scene_idx = i;
+                                app.selected_layer_idx = None;
+                                app.selected_kf_idx = None;
+                                app.playhead_s = 0.0;
+                                app.camera_override = None;
                             }
-                            if name_resp.clicked() {
-                                let mut cam = app.current_camera();
-                                cam.lon = r.lon;
-                                cam.lat = r.lat;
-                                if let Some([w, s, e, n]) = r.bbox {
-                                    let span = (e - w).abs().max((n - s).abs()).max(0.05);
-                                    cam.zoom = (360.0 / span).log2().clamp(2.0, 14.0);
-                                }
-                                app.camera_override = Some(cam);
-                                app.status_msg = format!("Moved to {}", r.display_name);
-                                app.search_results.lock().unwrap().clear();
-                                app.set_hover_preview(None);
-                            }
-                            let border_resp = ui
-                                .small_button("+ Border")
-                                .on_hover_text("Add highlight polygon border for this place");
-                            if border_resp.hovered() {
-                                hovered_query = Some(r.display_name.clone());
-                            }
-                            if border_resp.clicked() {
-                                app.trigger_highlight_boundary(r.display_name.clone());
-                                app.set_hover_preview(None);
-                            }
+                        }
+                    });
+                if ui
+                    .button("+ Scene")
+                    .on_hover_text("Add a new scene to this project")
+                    .clicked()
+                {
+                    let n = app.project.scenes.len() + 1;
+                    app.project
+                        .scenes
+                        .push(Scene::default_indonesia(format!("Scene {n}")));
+                    app.active_scene_idx = app.project.scenes.len() - 1;
+                    app.selected_layer_idx = None;
+                    app.selected_kf_idx = None;
+                    app.playhead_s = 0.0;
+                    app.camera_override = None;
+                    app.status_msg = format!("Added Scene {n}");
+                }
+
+                let meta_text = aspect_fps_label(
+                    app.project.meta.width,
+                    app.project.meta.height,
+                    app.project.meta.fps,
+                );
+                ui.label(egui::RichText::new(meta_text).small().color(theme::TEXT_MUTED));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if ui.add(primary_cta_button("Export MP4")).clicked() {
+                        app.export.open_dialog = true;
+                    }
+                    ui.checkbox(&mut app.project.settings.draft_preview, "Draft FX");
+
+                    let max_chars = ((ui.available_width() - 12.0).max(0.0) / 6.4) as usize;
+                    if max_chars >= 6 {
+                        let shown = truncate_chars(&app.status_msg, max_chars);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(shown).small().color(theme::TEXT_MUTED),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&app.status_msg);
+                    }
+                });
+            });
+        });
+}
+
+fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
+    app.project = project;
+    app.project_path = None;
+    app.active_scene_idx = 0;
+    app.selected_layer_idx = None;
+    app.selected_kf_idx = None;
+    app.playhead_s = 0.0;
+    app.playing = false;
+    app.audio.stop();
+    app.camera_override = None;
+    app.draft_points.clear();
+    app.status_msg = msg.into();
+}
+
+pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
+    egui::TopBottomPanel::top("tool_bar")
+        .exact_height(32.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL_FILL)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .inner_margin(Margin::symmetric(10, 3)),
+        )
+        .show(ctx, |ui| {
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Mode tools
+                ui.selectable_value(&mut app.tool, DrawTool::Navigate, "Pan")
+                    .on_hover_text("Pan and zoom map, or drag anchored elements directly");
+                ui.selectable_value(&mut app.tool, DrawTool::MoveLayer, "Move")
+                    .on_hover_text("Drag selected Pin, Text, or Image on the map");
+                ui.selectable_value(&mut app.tool, DrawTool::DrawPolygon, "Poly")
+                    .on_hover_text("Click points on the map to draw a polygon");
+                ui.selectable_value(&mut app.tool, DrawTool::DrawRoute, "Route")
+                    .on_hover_text("Click points on the map to draw a route line");
+
+                if matches!(app.tool, DrawTool::DrawPolygon | DrawTool::DrawRoute) {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!("{} pts", app.draft_points.len()))
+                            .small()
+                            .color(theme::ACCENT_AMBER),
+                    );
+                    if ui.small_button("Finish").clicked() {
+                        app.finish_draft_shape();
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        app.draft_points.clear();
+                        app.tool = DrawTool::Navigate;
+                    }
+                } else if app.tool == DrawTool::MoveLayer {
+                    ui.label(
+                        egui::RichText::new("Drag selected element on map")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+
+                ui.separator();
+
+                // Add actions
+                let cam = app.current_camera();
+                let dur = app.active_scene().duration_s;
+                if ui.small_button("+ Pin").clicked() {
+                    let prev = app.project.clone();
+                    app.active_scene_mut().layers.push(Layer::new(
+                        "Pin",
+                        dur,
+                        LayerKind::Pin {
+                            label: "Marker".into(),
+                            anchor: Anchor {
+                                lon: cam.lon,
+                                lat: cam.lat,
+                                height: 0.0,
+                                orientation: OrientationMode::Billboard,
+                                ref_zoom: Some(cam.zoom),
+                                scale_with_zoom: false,
+                            },
+                            color: [255, 118, 128, 255],
+                            radius_px: 10.0,
+                        },
+                    ));
+                    let new_idx = app.active_scene().layers.len() - 1;
+                    app.selected_layer_idx = Some(new_idx);
+                    app.record_snapshot(prev);
+                    app.status_msg = "Added Pin layer".into();
+                }
+                if ui.small_button("+ Text").clicked() {
+                    let prev = app.project.clone();
+                    app.active_scene_mut().layers.push(Layer::new(
+                        "Label",
+                        dur,
+                        LayerKind::Text {
+                            text: "Label".into(),
+                            anchor: Anchor {
+                                lon: cam.lon,
+                                lat: cam.lat,
+                                height: 0.0,
+                                orientation: OrientationMode::FlatOnMap,
+                                ref_zoom: Some(cam.zoom),
+                                scale_with_zoom: true,
+                            },
+                            style: TextStyle::default(),
+                        },
+                    ));
+                    let new_idx = app.active_scene().layers.len() - 1;
+                    app.selected_layer_idx = Some(new_idx);
+                    app.record_snapshot(prev);
+                    app.status_msg = "Added Text layer".into();
+                }
+                if ui.small_button("+ Image").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Image / SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                        .pick_file()
+                    {
+                        let prev = app.project.clone();
+                        app.active_scene_mut().layers.push(Layer::new(
+                            "Image",
+                            dur,
+                            LayerKind::Image {
+                                path: p,
+                                anchor: Anchor {
+                                    lon: cam.lon,
+                                    lat: cam.lat,
+                                    height: 0.0,
+                                    orientation: OrientationMode::FlatOnMap,
+                                    ref_zoom: Some(cam.zoom),
+                                    scale_with_zoom: true,
+                                },
+                                width_px: 96.0,
+                                height_px: 96.0,
+                                path_layer_id: None,
+                            },
+                        ));
+                        let new_idx = app.active_scene().layers.len() - 1;
+                        app.selected_layer_idx = Some(new_idx);
+                        app.record_snapshot(prev);
+                        app.status_msg = "Added Image layer".into();
+                    }
+                }
+                if ui.small_button("Import Geo").clicked() {
+                    app.import_geo_dialog();
+                }
+                if ui.small_button("+ Audio").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Audio", &["wav", "mp3", "ogg"])
+                        .pick_file()
+                    {
+                        let name = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "Audio".into());
+                        let display = name.clone();
+                        app.project.audio_tracks.push(AudioTrack {
+                            id: Uuid::new_v4().to_string(),
+                            name,
+                            role: AudioRole::Voiceover,
+                            path: p,
+                            start_s: 0.0,
+                            volume: 1.0,
+                            fade_in_s: 0.0,
+                            fade_out_s: 0.0,
+                        });
+                        app.status_msg = format!("Added audio '{display}'");
+                    }
+                }
+            });
+        });
+}
+
+pub fn draw_right_dock(app: &mut TerraCraftApp, ctx: &egui::Context) {
+    egui::SidePanel::right("right_dock")
+        .resizable(true)
+        .default_width(280.0)
+        .min_width(250.0)
+        .max_width(420.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(theme::PANEL_FILL)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+                .inner_margin(Margin::symmetric(10, 8)),
+        )
+        .show(ctx, |ui| {
+            draw_map_and_search_section(app, ui);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+            draw_contextual_properties_section(app, ui);
+        });
+}
+
+fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    ui.label(
+        egui::RichText::new("Map & Search")
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    );
+    ui.add_space(4.0);
+
+    // Basemap + cache size + Clear
+    ui.horizontal(|ui| {
+        let bm_name = BASEMAPS
+            .iter()
+            .find(|b| b.id == app.project.settings.basemap_id)
+            .map(|b| b.name)
+            .unwrap_or("Esri Satellite");
+        let combo_w = (ui.available_width() - 108.0).clamp(110.0, 220.0);
+        egui::ComboBox::from_id_salt("basemap_combo")
+            .selected_text(bm_name)
+            .width(combo_w)
+            .show_ui(ui, |ui| {
+                for bm in BASEMAPS {
+                    ui.selectable_value(
+                        &mut app.project.settings.basemap_id,
+                        bm.id.to_string(),
+                        bm.name,
+                    );
+                }
+            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Clear")
+                .on_hover_text("Clear cached map tiles from disk")
+                .clicked()
+            {
+                match app.tiles.clear_cache() {
+                    Ok(freed) => {
+                        let freed_mb = freed as f64 / (1024.0 * 1024.0);
+                        app.cached_tile_mb = 0.0;
+                        app.status_msg = format!("Cleared {freed_mb:.1} MB tile cache");
+                    }
+                    Err(e) => app.status_msg = format!("Clear cache failed: {e}"),
+                }
+            }
+            ui.label(
+                egui::RichText::new(format!("{:.1} MB", app.cached_tile_mb))
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+        });
+    });
+
+    ui.add_space(4.0);
+
+    // Search input + Go + + Border
+    ui.horizontal(|ui| {
+        let input_w = (ui.available_width() - 104.0).max(90.0);
+        let resp = ui.add(
+            egui::TextEdit::singleline(&mut app.search_query)
+                .desired_width(input_w)
+                .hint_text("Search country, city, sea..."),
+        );
+        let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if enter_pressed || ui.small_button("Go").clicked() {
+            app.trigger_search();
+        }
+        if ui
+            .small_button("+ Border")
+            .on_hover_text("Fetch polygon border for the search query")
+            .clicked()
+        {
+            let q = app.search_query.clone();
+            app.trigger_highlight_boundary(q);
+        }
+    });
+
+    if app.search_busy.load(Ordering::Relaxed) {
+        ui.label(
+            egui::RichText::new("Searching...")
+                .small()
+                .color(theme::TEXT_MUTED),
+        );
+    }
+
+    // Search results rendered inside right dock (never shifts viewport)
+    let raw_results = app.search_results.lock().unwrap().clone();
+    if !raw_results.is_empty() {
+        let results = filter_and_rank_search_results(&raw_results, &app.search_query, 5);
+        ui.add_space(4.0);
+        egui::Frame::NONE
+            .fill(theme::SURFACE_ELEVATED)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Results ({})", results.len()))
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            app.search_results.lock().unwrap().clear();
+                            app.set_hover_preview(None);
+                        }
+                    });
+                });
+                ui.separator();
+
+                let mut hovered_query: Option<String> = None;
+                let mut clear_results = false;
+                for r in &results {
+                    ui.horizontal(|ui| {
+                        let tag = friendly_category(&r.category);
+                        ui.label(
+                            egui::RichText::new(format!("[{tag}]"))
+                                .small()
+                                .monospace()
+                                .color(theme::TAG_CATEGORY),
+                        );
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label_resp = ui
-                                .small_button("+ Label")
-                                .on_hover_text("Add a map-locked text label with this place's name");
+                                .small_button("+L")
+                                .on_hover_text("Add a map-locked text label for this place");
                             if label_resp.hovered() {
                                 hovered_query = Some(r.display_name.clone());
                             }
@@ -202,16 +517,238 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 app.selected_layer_idx = Some(new_idx);
                                 app.record_snapshot(prev);
                                 app.status_msg = format!("Added label '{short_label}'");
-                                app.set_hover_preview(None);
+                                hovered_query = None;
+                            }
+
+                            let border_resp = ui
+                                .small_button("+B")
+                                .on_hover_text("Add highlight polygon border for this place");
+                            if border_resp.hovered() {
+                                hovered_query = Some(r.display_name.clone());
+                            }
+                            if border_resp.clicked() {
+                                app.trigger_highlight_boundary(r.display_name.clone());
+                                hovered_query = None;
+                            }
+
+                            let max_name_chars = ((ui.available_width() - 6.0).max(40.0) / 6.5) as usize;
+                            let name_text = truncate_chars(&r.display_name, max_name_chars.max(8));
+                            let name_resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(name_text).small().color(theme::TEXT_PRIMARY),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\nClick to fly camera here",
+                                    r.display_name
+                                ));
+                            if name_resp.hovered() {
+                                hovered_query = Some(r.display_name.clone());
+                            }
+                            if name_resp.clicked() {
+                                let mut cam = app.current_camera();
+                                cam.lon = r.lon;
+                                cam.lat = r.lat;
+                                if let Some([w, s, e, n]) = r.bbox {
+                                    let span = (e - w).abs().max((n - s).abs()).max(0.05);
+                                    cam.zoom = (360.0 / span).log2().clamp(2.0, 14.0);
+                                }
+                                app.camera_override = Some(cam);
+                                app.status_msg = format!("Moved to {}", r.display_name);
+                                clear_results = true;
+                                hovered_query = None;
                             }
                         });
-                    }
+                    });
+                }
+
+                if clear_results {
+                    app.search_results.lock().unwrap().clear();
+                    app.set_hover_preview(None);
+                } else {
                     app.set_hover_preview(hovered_query);
+                }
+            });
+    } else {
+        app.set_hover_preview(None);
+    }
+}
+
+fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let layer_count = app.active_scene().layers.len();
+    let mode = active_properties_mode(app.selected_layer_idx, layer_count);
+    let cam = app.current_camera();
+
+    egui::ScrollArea::vertical()
+        .id_salt("properties_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| match mode {
+            PropertiesMode::Layer(idx) => {
+                let mut wants_layer_kf = false;
+                let mut wants_camera = false;
+
+                if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
+                    let has_anchor = layer.anchor().is_some();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Properties: Layer")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Camera")
+                                .on_hover_text("Switch to Camera properties")
+                                .clicked()
+                            {
+                                wants_camera = true;
+                            }
+                            if has_anchor
+                                && ui
+                                    .small_button("+ Layer KF")
+                                    .on_hover_text("Add position/height/scale keyframe")
+                                    .clicked()
+                                {
+                                    wants_layer_kf = true;
+                                }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    ui.add(
+                        egui::TextEdit::singleline(&mut layer.name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Layer name"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
+                        ui.add(egui::DragValue::new(&mut layer.out_s).speed(0.1).prefix("Out: "));
+                    });
+
+                    ui.add_space(4.0);
+                    match &mut layer.kind {
+                        LayerKind::Polygon {
+                            style, draw_on_s, ..
+                        } => {
+                            edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
+                        }
+                        LayerKind::Route {
+                            style, curved_arc, ..
+                        } => {
+                            edit_route_style(ui, style, curved_arc);
+                        }
+                        LayerKind::Text {
+                            text,
+                            anchor,
+                            style,
+                        } => {
+                            ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Label text"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                ui.color_edit_button_srgba_unmultiplied(&mut style.color);
+                            });
+                            ui.add(
+                                egui::Slider::new(&mut style.font_size, 8.0..=400.0).text("Size"),
+                            );
+                            edit_anchor(ui, anchor, cam.zoom);
+                        }
+                        LayerKind::Pin {
+                            label,
+                            anchor,
+                            color,
+                            radius_px,
+                        } => {
+                            ui.add(
+                                egui::TextEdit::singleline(label)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("Pin label"),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.label("Color:");
+                                ui.color_edit_button_srgba_unmultiplied(color);
+                            });
+                            ui.add(egui::Slider::new(radius_px, 4.0..=32.0).text("Radius"));
+                            edit_anchor(ui, anchor, cam.zoom);
+                        }
+                        LayerKind::Image {
+                            anchor,
+                            width_px,
+                            height_px,
+                            ..
+                        } => {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::DragValue::new(width_px).prefix("W: "));
+                                ui.add(egui::DragValue::new(height_px).prefix("H: "));
+                            });
+                            edit_anchor(ui, anchor, cam.zoom);
+                        }
+                    }
+                }
+
+                if wants_camera {
+                    app.selected_layer_idx = None;
+                } else if wants_layer_kf {
+                    app.add_layer_keyframe();
+                }
+            }
+            PropertiesMode::Camera => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Properties: Camera")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Reset View")
+                            .on_hover_text("Reset pitch, bearing, and roll to 0")
+                            .clicked()
+                        {
+                            app.camera_override = Some(camera_with_reset_view(cam));
+                            app.status_msg = "Camera view reset".into();
+                        }
+                    });
                 });
-        } else {
-            app.set_hover_preview(None);
-        }
-    });
+                ui.add_space(4.0);
+
+                let mut edited = cam;
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut edited.lon).speed(0.1).prefix("Lon: "))
+                        .changed();
+                    changed |= ui
+                        .add(egui::DragValue::new(&mut edited.lat).speed(0.1).prefix("Lat: "))
+                        .changed();
+                });
+                ui.add_space(2.0);
+                changed |= ui
+                    .add(egui::Slider::new(&mut edited.zoom, 1.0..=18.0).text("Zoom"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut edited.pitch, 0.0..=75.0).text("Pitch"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut edited.bearing, 0.0..=360.0).text("Bearing"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut edited.roll, -45.0..=45.0).text("Roll"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut edited.fov, 20.0..=80.0).text("FOV"))
+                    .changed();
+
+                if changed {
+                    app.camera_override = Some(edited);
+                }
+            }
+        });
 }
 
 fn friendly_category(cat: &str) -> &'static str {
@@ -230,281 +767,6 @@ fn friendly_category(cat: &str) -> &'static str {
     }
 }
 
-pub fn draw_left_layers(app: &mut TerraCraftApp, ctx: &egui::Context) {
-    egui::SidePanel::left("layers_panel")
-        .default_width(240.0)
-        .show(ctx, |ui| {
-            ui.heading("Scenes");
-            ui.horizontal_wrapped(|ui| {
-                for i in 0..app.project.scenes.len() {
-                    let name = app.project.scenes[i].name.clone();
-                    if ui
-                        .selectable_label(app.active_scene_idx == i, name)
-                        .clicked()
-                    {
-                        app.active_scene_idx = i;
-                        app.selected_layer_idx = None;
-                        app.playhead_s = 0.0;
-                        app.camera_override = None;
-                    }
-                }
-                if ui.small_button("+ Scene").clicked() {
-                    let n = app.project.scenes.len() + 1;
-                    app.project
-                        .scenes
-                        .push(Scene::default_indonesia(format!("Scene {n}")));
-                    app.active_scene_idx = app.project.scenes.len() - 1;
-                }
-            });
-
-            ui.separator();
-            ui.heading("Tools");
-            ui.horizontal_wrapped(|ui| {
-                ui.selectable_value(&mut app.tool, DrawTool::Navigate, "Pan");
-                ui.selectable_value(&mut app.tool, DrawTool::MoveLayer, "Move")
-                    .on_hover_text("Drag selected Pin/Text/Image on the map with the mouse");
-                ui.selectable_value(&mut app.tool, DrawTool::DrawPolygon, "Poly");
-                ui.selectable_value(&mut app.tool, DrawTool::DrawRoute, "Route");
-            });
-            if app.tool == DrawTool::MoveLayer {
-                ui.small("Drag the map to reposition the selected layer.");
-            }
-            if matches!(app.tool, DrawTool::DrawPolygon | DrawTool::DrawRoute) {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{} pts", app.draft_points.len()));
-                    if ui.small_button("Finish").clicked() {
-                        app.finish_draft_shape();
-                    }
-                    if ui.small_button("Cancel").clicked() {
-                        app.draft_points.clear();
-                        app.tool = DrawTool::Navigate;
-                    }
-                });
-            }
-
-            ui.separator();
-            ui.heading("Add Layer");
-            ui.horizontal_wrapped(|ui| {
-                let cam = app.current_camera();
-                let dur = app.active_scene().duration_s;
-                if ui.small_button("+ Pin").clicked() {
-                    let prev = app.project.clone();
-                    app.active_scene_mut().layers.push(Layer::new(
-                        "Pin",
-                        dur,
-                        LayerKind::Pin {
-                            label: "Marker".into(),
-                            anchor: Anchor {
-                                lon: cam.lon,
-                                lat: cam.lat,
-                                height: 0.0,
-                                orientation: OrientationMode::Billboard,
-                                ref_zoom: Some(cam.zoom),
-                                scale_with_zoom: false,
-                            },
-                            color: [255, 118, 128, 255],
-                            radius_px: 10.0,
-                        },
-                    ));
-                    app.record_snapshot(prev);
-                }
-                if ui.small_button("+ Text").clicked() {
-                    let prev = app.project.clone();
-                    app.active_scene_mut().layers.push(Layer::new(
-                        "Label",
-                        dur,
-                        LayerKind::Text {
-                            text: "Label".into(),
-                            anchor: Anchor {
-                                lon: cam.lon,
-                                lat: cam.lat,
-                                height: 0.0,
-                                orientation: OrientationMode::FlatOnMap,
-                                ref_zoom: Some(cam.zoom),
-                                scale_with_zoom: true,
-                            },
-                            style: TextStyle::default(),
-                        },
-                    ));
-                    app.record_snapshot(prev);
-                }
-                if ui.small_button("+ Image").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Image / SVG", &["png", "jpg", "jpeg", "webp", "svg"])
-                        .pick_file()
-                    {
-                        let prev = app.project.clone();
-                        app.active_scene_mut().layers.push(Layer::new(
-                            "Image",
-                            dur,
-                            LayerKind::Image {
-                                path: p,
-                                anchor: Anchor {
-                                    lon: cam.lon,
-                                    lat: cam.lat,
-                                    height: 0.0,
-                                    orientation: OrientationMode::FlatOnMap,
-                                    ref_zoom: Some(cam.zoom),
-                                    scale_with_zoom: true,
-                                },
-                                width_px: 96.0,
-                                height_px: 96.0,
-                                path_layer_id: None,
-                            },
-                        ));
-                        app.record_snapshot(prev);
-                    }
-                }
-                if ui.small_button("Import Geo").clicked() {
-                    app.import_geo_dialog();
-                }
-                if ui.small_button("+ Audio").clicked() {
-                    if let Some(p) = rfd::FileDialog::new()
-                        .add_filter("Audio", &["wav", "mp3", "ogg"])
-                        .pick_file()
-                    {
-                        let name = p
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Audio".into());
-                        app.project.audio_tracks.push(AudioTrack {
-                            id: Uuid::new_v4().to_string(),
-                            name,
-                            role: AudioRole::Voiceover,
-                            path: p,
-                            start_s: 0.0,
-                            volume: 1.0,
-                            fade_in_s: 0.0,
-                            fade_out_s: 0.0,
-                        });
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.small("Manage layers, order, visibility, duration, and keyframes directly in the Timeline below.");
-        });
-}
-
-pub fn draw_right_inspector(app: &mut TerraCraftApp, ctx: &egui::Context) {
-    egui::SidePanel::right("inspector_panel")
-        .default_width(260.0)
-        .show(ctx, |ui| {
-            ui.heading("Basemap");
-            egui::ComboBox::from_id_salt("basemap_combo")
-                .selected_text(
-                    BASEMAPS
-                        .iter()
-                        .find(|b| b.id == app.project.settings.basemap_id)
-                        .map(|b| b.name)
-                        .unwrap_or("Esri Satellite"),
-                )
-                .show_ui(ui, |ui| {
-                    for bm in BASEMAPS {
-                        ui.selectable_value(
-                            &mut app.project.settings.basemap_id,
-                            bm.id.to_string(),
-                            bm.name,
-                        );
-                    }
-                });
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(format!("Cache: {:.1} MB", app.cached_tile_mb)).small().weak());
-                if ui.small_button("Clear Cache").clicked() {
-                    match app.tiles.clear_cache() {
-                        Ok(freed) => {
-                            let freed_mb = freed as f64 / (1024.0 * 1024.0);
-                            app.cached_tile_mb = 0.0;
-                            app.status_msg = format!("Cleared {freed_mb:.1} MB tile cache");
-                        }
-                        Err(e) => app.status_msg = format!("Clear cache failed: {e}"),
-                    }
-                }
-            });
-
-            ui.separator();
-            ui.heading("Camera");
-            let mut cam = app.current_camera();
-            let mut cam_changed = false;
-            cam_changed |= ui.add(egui::DragValue::new(&mut cam.lon).speed(0.1).prefix("Lon: ")).changed();
-            cam_changed |= ui.add(egui::DragValue::new(&mut cam.lat).speed(0.1).prefix("Lat: ")).changed();
-            cam_changed |= ui.add(egui::Slider::new(&mut cam.zoom, 1.0..=18.0).text("Zoom")).changed();
-            cam_changed |= ui.add(egui::Slider::new(&mut cam.pitch, 0.0..=75.0).text("Pitch")).changed();
-            cam_changed |= ui.add(egui::Slider::new(&mut cam.bearing, 0.0..=360.0).text("Bearing")).changed();
-            cam_changed |= ui.add(egui::Slider::new(&mut cam.fov, 20.0..=80.0).text("FOV")).changed();
-            if cam_changed {
-                app.camera_override = Some(cam);
-            }
-
-            if let Some(idx) = app.selected_layer_idx {
-                let mut wants_layer_kf = false;
-                if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.heading("Selected Layer");
-                        if layer.anchor().is_some() && ui.small_button("+ Layer KF").clicked() {
-                            wants_layer_kf = true;
-                        }
-                    });
-                    ui.text_edit_singleline(&mut layer.name);
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
-                        ui.add(egui::DragValue::new(&mut layer.out_s).speed(0.1).prefix("Out: "));
-                    });
-
-                    match &mut layer.kind {
-                        LayerKind::Polygon {
-                            style, draw_on_s, ..
-                        } => {
-                            edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
-                        }
-                        LayerKind::Route {
-                            style, curved_arc, ..
-                        } => {
-                            edit_route_style(ui, style, curved_arc);
-                        }
-                        LayerKind::Text { text, anchor, style } => {
-                            ui.text_edit_singleline(text);
-                            ui.horizontal(|ui| {
-                                ui.label("Color:");
-                                ui.color_edit_button_srgba_unmultiplied(&mut style.color);
-                            });
-                            ui.add(egui::Slider::new(&mut style.font_size, 8.0..=400.0).text("Size"));
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                        LayerKind::Pin {
-                            label,
-                            anchor,
-                            color,
-                            radius_px,
-                        } => {
-                            ui.text_edit_singleline(label);
-                            ui.horizontal(|ui| {
-                                ui.label("Color:");
-                                ui.color_edit_button_srgba_unmultiplied(color);
-                            });
-                            ui.add(egui::Slider::new(radius_px, 4.0..=32.0).text("Radius"));
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                        LayerKind::Image {
-                            anchor,
-                            width_px,
-                            height_px,
-                            ..
-                        } => {
-                            ui.add(egui::DragValue::new(width_px).prefix("W: "));
-                            ui.add(egui::DragValue::new(height_px).prefix("H: "));
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                    }
-                }
-                if wants_layer_kf {
-                    app.add_layer_keyframe();
-                }
-            }
-        });
-}
-
 fn edit_polygon_style(
     ui: &mut egui::Ui,
     style: &mut PolygonStyle,
@@ -513,7 +775,7 @@ fn edit_polygon_style(
     out_s: f64,
 ) {
     ui.horizontal(|ui| {
-        ui.label("Fill Color:");
+        ui.label("Fill:");
         ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
         ui.separator();
         ui.label("Border:");
@@ -550,15 +812,25 @@ fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut 
 }
 
 fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
-    ui.add(egui::DragValue::new(&mut anchor.lon).speed(0.05).prefix("Lon: "));
-    ui.add(egui::DragValue::new(&mut anchor.lat).speed(0.05).prefix("Lat: "));
+    ui.horizontal(|ui| {
+        ui.add(egui::DragValue::new(&mut anchor.lon).speed(0.05).prefix("Lon: "));
+        ui.add(egui::DragValue::new(&mut anchor.lat).speed(0.05).prefix("Lat: "));
+    });
     ui.add(egui::DragValue::new(&mut anchor.height).speed(1.0).prefix("Height: "));
     egui::ComboBox::from_id_salt("orient_combo")
         .selected_text(format!("{:?}", anchor.orientation))
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut anchor.orientation, OrientationMode::Billboard, "Billboard");
-            ui.selectable_value(&mut anchor.orientation, OrientationMode::FlatOnMap, "Flat on Map");
-            ui.selectable_value(&mut anchor.orientation, OrientationMode::FollowPath, "Follow Path");
+            ui.selectable_value(
+                &mut anchor.orientation,
+                OrientationMode::FlatOnMap,
+                "Flat on Map",
+            );
+            ui.selectable_value(
+                &mut anchor.orientation,
+                OrientationMode::FollowPath,
+                "Follow Path",
+            );
         });
     ui.checkbox(&mut anchor.scale_with_zoom, "Scale with Zoom (stick to map)")
         .on_hover_text("Shrinks when zooming out and grows when zooming in like After Effects");
@@ -566,7 +838,12 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
         let mut rz = anchor.ref_zoom.unwrap_or(cam_zoom);
         ui.horizontal(|ui| {
             if ui
-                .add(egui::DragValue::new(&mut rz).speed(0.1).range(0.5..=20.0).prefix("Ref Zoom: "))
+                .add(
+                    egui::DragValue::new(&mut rz)
+                        .speed(0.1)
+                        .range(0.5..=20.0)
+                        .prefix("Ref Zoom: "),
+                )
                 .changed()
             {
                 anchor.ref_zoom = Some(rz);
@@ -580,6 +857,10 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
 
 pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
     if !app.export.open_dialog {
+        return;
+    }
+    if !app.export.running && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.export.open_dialog = false;
         return;
     }
     egui::Window::new("Export MP4 (H.264)")
@@ -603,7 +884,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 if let Some(ref p) = *app.export.progress.lock().unwrap() {
                     let frac = p.current_frame as f32 / p.total_frames.max(1) as f32;
                     ui.add(egui::ProgressBar::new(frac).text(format!(
-                        "{} — {}/{}",
+                        "{}: {}/{}",
                         p.scene_name, p.current_frame, p.total_frames
                     )));
                 }
@@ -616,7 +897,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     ui.label(&st);
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Start Export").clicked() {
+                    if ui.add(primary_cta_button("Start Export")).clicked() {
                         app.start_export();
                     }
                     if ui.button("Close").clicked() {

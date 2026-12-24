@@ -3,6 +3,7 @@
 mod app;
 mod audio_play;
 mod panels;
+mod theme;
 mod timeline;
 mod viewport;
 
@@ -23,7 +24,7 @@ fn main() -> eframe::Result<()> {
         "TerraCraft",
         options,
         Box::new(|cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            cc.egui_ctx.set_visuals(theme::build_visuals());
             Ok(Box::new(TerraCraftApp::new(cc)))
         }),
     )
