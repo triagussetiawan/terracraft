@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use tc_core::project::{EasingKind, LayerKind, OrientationMode};
 
 const HEADER_W: f32 = 340.0;
+const TRANSPORT_H: f32 = 30.0;
 const COL_VIS_END: f32 = 44.0;
 const COL_NAME_END: f32 = 196.0;
 const COL_3D_END: f32 = 226.0;
@@ -72,9 +73,56 @@ impl TimelineView {
         (z, new_scroll)
     }
 
+    /// Zoom anchored at `playhead_s` when visible, or track center when off-screen.
+    pub fn zoom_anchored_at_playhead(&self, new_zoom: f32, playhead_s: f64) -> (f32, f64) {
+        let anchor_x = if playhead_s >= self.scroll_s
+            && playhead_s <= self.scroll_s + self.visible_duration_s()
+        {
+            self.time_to_x(playhead_s)
+        } else {
+            self.track_x0 + self.track_w * 0.5
+        };
+        self.zoom_anchored_at(new_zoom, anchor_x)
+    }
+
+    /// Zoom from a `Ctrl + Scroll` delta, anchored at cursor time over tracks or playhead over header.
+    pub fn zoom_with_scroll(&self, scroll_y: f32, pointer_x: f32, playhead_s: f64) -> (f32, f64) {
+        let target_zoom =
+            (self.zoom * ctrl_scroll_zoom_factor(scroll_y)).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+        if pointer_x >= self.track_x0 {
+            self.zoom_anchored_at(target_zoom, pointer_x)
+        } else {
+            self.zoom_anchored_at_playhead(target_zoom, playhead_s)
+        }
+    }
+
     pub fn scroll_by(&self, delta_s: f64) -> f64 {
         (self.scroll_s + delta_s).clamp(0.0, self.max_scroll_s())
     }
+}
+
+/// Smooth exponential zoom multiplier for a `Ctrl + Scroll` wheel delta.
+pub fn ctrl_scroll_zoom_factor(scroll_y: f32) -> f32 {
+    if !scroll_y.is_finite() || scroll_y.abs() <= 0.01 {
+        return 1.0;
+    }
+    1.15_f32.powf((scroll_y / 45.0).clamp(-6.0, 6.0))
+}
+
+/// Compute horizontal span `(left, right)` for the centered playback zone without overlapping the right zone.
+pub fn compute_transport_center_span(
+    track_left: f32,
+    track_right: f32,
+    center_w: f32,
+    right_content_left: f32,
+) -> (f32, f32) {
+    let mid = (track_left + track_right) * 0.5;
+    let ideal_left = mid - center_w * 0.5;
+    let min_left = track_left + 8.0;
+    let max_left = (right_content_left - 10.0 - center_w).max(min_left);
+    let left = ideal_left.clamp(min_left, max_left);
+    let right = (left + center_w).min((right_content_left - 6.0).max(left));
+    (left, right)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,86 +175,160 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
             let max_scroll_init = (dur - dur / app.timeline_zoom as f64).max(0.0);
             app.timeline_scroll_s = app.timeline_scroll_s.clamp(0.0, max_scroll_init);
 
-            // Top transport bar
-            ui.horizontal(|ui| {
-                let play_label = if app.playing { "Pause" } else { "Play" };
-                if ui.button(play_label).clicked() {
-                    app.playing = !app.playing;
-                    if app.playing {
-                        app.camera_override = None;
-                        app.audio.play_from(&app.project.audio_tracks, app.playhead_s);
-                    } else {
-                        app.audio.stop();
-                    }
-                }
-                ui.label(
-                    egui::RichText::new(format!("{:.2}s / {:.2}s", app.playhead_s, dur))
-                        .monospace(),
-                );
-                ui.separator();
-                if ui.button("+ Cam KF (K)").clicked() {
-                    app.add_camera_keyframe();
-                }
-                if ui
-                    .add_enabled(
-                        app.selected_layer_idx.is_some(),
-                        egui::Button::new("+ Layer KF"),
-                    )
-                    .on_hover_text(
-                        "Add position/height/scale keyframe for the selected Pin, Text, or Image",
-                    )
-                    .clicked()
-                {
-                    app.add_layer_keyframe();
-                }
-                if ui
-                    .button("+ Group")
-                    .on_hover_text(
-                        "Create a collapsible layer group (assigns selected layer if any)",
-                    )
-                    .clicked()
-                {
-                    app.create_layer_group();
-                }
-                if ui
-                    .add_enabled(
-                        !app.active_scene().camera_keyframes.is_empty(),
-                        egui::Button::new("Select All KF"),
-                    )
-                    .on_hover_text("Select all camera keyframes in this scene (Ctrl+A)")
-                    .clicked()
-                {
-                    app.select_all_camera_kfs();
-                }
-                if ui
-                    .add_enabled(
-                        !app.selected_cam_kfs.is_empty(),
-                        egui::Button::new("Delete KF"),
-                    )
-                    .on_hover_text("Delete selected camera keyframe(s) (Delete)")
-                    .clicked()
-                {
-                    app.delete_selected_camera_kfs();
-                }
-                ui.separator();
-                let mut scene_dur = app.active_scene().duration_s;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut scene_dur)
-                            .speed(0.25)
-                            .range(0.5..=900.0)
-                            .prefix("Dur: ")
-                            .suffix("s"),
-                    )
-                    .changed()
-                {
-                    app.active_scene_mut().duration_s = scene_dur;
-                    app.playhead_s = app.playhead_s.clamp(0.0, scene_dur);
-                }
+            // Intercept Ctrl+Scroll (zoom) and Shift+Scroll / horizontal scroll anywhere inside
+            // timeline_panel BEFORE ScrollArea::vertical() can consume wheel input.
+            let panel_inner_rect = ui.max_rect();
+            let panel_hit_rect = panel_inner_rect.expand2(Vec2::new(8.0, 6.0));
+            let track_span_id = egui::Id::new("timeline_last_track_span");
+            let fallback_x0 = panel_inner_rect.left() + HEADER_W;
+            let fallback_w =
+                (panel_inner_rect.width().max(HEADER_W + 200.0) - HEADER_W - 8.0).max(160.0);
+            let (track_x0_hit, track_w_hit) = ctx
+                .data(|d| d.get_temp::<(f32, f32)>(track_span_id))
+                .unwrap_or((fallback_x0, fallback_w));
 
-                // Right-aligned compact zoom controls
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (panel_hover_pos, ctrl_held, shift_held, raw_scroll, smooth_scroll) =
+                ctx.input(|i| {
+                    (
+                        i.pointer.hover_pos(),
+                        i.modifiers.ctrl || i.modifiers.command,
+                        i.modifiers.shift,
+                        i.raw_scroll_delta,
+                        i.smooth_scroll_delta,
+                    )
+                });
+            let pointer_in_panel = panel_hover_pos
+                .map(|p| panel_hit_rect.contains(p))
+                .unwrap_or(false);
+
+            if pointer_in_panel && ctrl_held {
+                let scroll_y = if raw_scroll.y.abs() > 0.01 {
+                    raw_scroll.y
+                } else if smooth_scroll.y.abs() > 0.01 {
+                    smooth_scroll.y
+                } else {
+                    0.0
+                };
+                if scroll_y.abs() > 0.01 {
+                    let hover_x = panel_hover_pos.map(|p| p.x).unwrap_or(track_x0_hit - 1.0);
+                    let view = TimelineView::new(
+                        dur,
+                        app.timeline_zoom,
+                        app.timeline_scroll_s,
+                        track_x0_hit,
+                        track_w_hit,
+                    );
+                    let (new_z, new_s) = view.zoom_with_scroll(scroll_y, hover_x, app.playhead_s);
+                    app.timeline_zoom = new_z;
+                    app.timeline_scroll_s = new_s;
+                    ctx.input_mut(|i| {
+                        i.raw_scroll_delta = Vec2::ZERO;
+                        i.smooth_scroll_delta = Vec2::ZERO;
+                    });
+                }
+            } else if pointer_in_panel && app.timeline_zoom > 1.001 {
+                // egui remaps Shift+MouseWheel delta.y into delta.x; keep raw_scroll.y as fallback.
+                let scroll_x = if smooth_scroll.x.abs() > 0.01 {
+                    smooth_scroll.x
+                } else if raw_scroll.x.abs() > 0.01 {
+                    raw_scroll.x
+                } else if shift_held && raw_scroll.y.abs() > 0.01 {
+                    raw_scroll.y
+                } else {
+                    0.0
+                };
+                if scroll_x.abs() > 0.01 {
+                    let view = TimelineView::new(
+                        dur,
+                        app.timeline_zoom,
+                        app.timeline_scroll_s,
+                        track_x0_hit,
+                        track_w_hit,
+                    );
+                    let dt_s = -(scroll_x as f64 / track_w_hit as f64)
+                        * view.visible_duration_s()
+                        * 1.6;
+                    app.timeline_scroll_s = view.scroll_by(dt_s);
+                    ctx.input_mut(|i| {
+                        i.smooth_scroll_delta.x = 0.0;
+                        i.raw_scroll_delta.x = 0.0;
+                    });
+                }
+            }
+
+            // Top transport bar: 3 aligned zones (Left = Layer structure | Center = Playback | Right = Keyframes & Zoom)
+            let bar_w = ui.available_width().max(HEADER_W + 200.0);
+            let (bar_rect, _) =
+                ui.allocate_exact_size(Vec2::new(bar_w, TRANSPORT_H), Sense::hover());
+            let divider_x = bar_rect.left() + HEADER_W;
+            let bar_painter = ui.painter_at(bar_rect);
+            bar_painter.rect_filled(
+                bar_rect,
+                0.0,
+                Color32::from_rgb(24, 28, 35),
+            );
+            // Vertical divider aligned with the header / 0s track border below
+            bar_painter.line_segment(
+                [
+                    Pos2::new(divider_x, bar_rect.top()),
+                    Pos2::new(divider_x, bar_rect.bottom()),
+                ],
+                Stroke::new(1.0_f32, Color32::from_rgb(55, 60, 70)),
+            );
+            bar_painter.line_segment(
+                [
+                    Pos2::new(bar_rect.left(), bar_rect.bottom() - 0.5),
+                    Pos2::new(bar_rect.right(), bar_rect.bottom() - 0.5),
+                ],
+                Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+            );
+
+            // Zone 1 (Left, aligned to HEADER_W): Layers count + "+ Group"
+            let left_zone_rect = Rect::from_min_max(
+                Pos2::new(bar_rect.left() + 6.0, bar_rect.top() + 2.0),
+                Pos2::new(divider_x - 8.0, bar_rect.bottom() - 2.0),
+            );
+            let layer_count_hdr = app.active_scene().layers.len();
+            ui.scope_builder(
+                egui::UiBuilder::new().max_rect(left_zone_rect),
+                |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.spacing_mut().button_padding = Vec2::new(7.0, 2.0);
+                        ui.label(
+                            egui::RichText::new(format!("Layers ({layer_count_hdr})"))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button("+ Group")
+                                .on_hover_text(
+                                    "Create a collapsible layer group (assigns selected layer if any)",
+                                )
+                                .clicked()
+                            {
+                                app.create_layer_group();
+                            }
+                        });
+                    });
+                },
+            );
+
+            // Zone 3 (Right, above time tracks): Keyframes | Zoom
+            let right_zone_rect = Rect::from_min_max(
+                Pos2::new(divider_x + 8.0, bar_rect.top() + 2.0),
+                Pos2::new(bar_rect.right() - 2.0, bar_rect.bottom() - 2.0),
+            );
+            let right_zone_out = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(right_zone_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.spacing_mut().button_padding = Vec2::new(5.5, 2.0);
+                    ui.spacing_mut().slider_width = 72.0;
+
                     if ui
                         .small_button("Fit")
                         .on_hover_text("Reset timeline zoom to 100% (show full duration)")
@@ -215,16 +337,15 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.timeline_zoom = 1.0;
                         app.timeline_scroll_s = 0.0;
                     }
-                    let apply_center_zoom = |app: &mut TerraCraftApp, new_z: f32| {
-                        let tmp = TimelineView::new(dur, app.timeline_zoom, app.timeline_scroll_s, 0.0, 100.0);
-                        let anchor_x = if app.playhead_s >= tmp.scroll_s
-                            && app.playhead_s <= tmp.scroll_s + tmp.visible_duration_s()
-                        {
-                            tmp.time_to_x(app.playhead_s)
-                        } else {
-                            50.0
-                        };
-                        let (z, s) = tmp.zoom_anchored_at(new_z, anchor_x);
+                    let apply_playhead_zoom = |app: &mut TerraCraftApp, new_z: f32| {
+                        let tmp = TimelineView::new(
+                            dur,
+                            app.timeline_zoom,
+                            app.timeline_scroll_s,
+                            0.0,
+                            100.0,
+                        );
+                        let (z, s) = tmp.zoom_anchored_at_playhead(new_z, app.playhead_s);
                         app.timeline_zoom = z;
                         app.timeline_scroll_s = s;
                     };
@@ -233,40 +354,157 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         .on_hover_text("Zoom timeline in (Ctrl+Scroll)")
                         .clicked()
                     {
-                        let target = (app.timeline_zoom * 1.25).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-                        apply_center_zoom(app, target);
+                        let target = (app.timeline_zoom * 1.25)
+                            .clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+                        apply_playhead_zoom(app, target);
                     }
                     let mut z_edit = app.timeline_zoom;
                     if ui
                         .add(
                             egui::Slider::new(&mut z_edit, MIN_TIMELINE_ZOOM..=MAX_TIMELINE_ZOOM)
                                 .logarithmic(true)
-                                .show_value(true)
-                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
-                                .text(""),
+                                .show_value(false),
                         )
                         .on_hover_text("Timeline horizontal zoom (Ctrl+Scroll)")
                         .changed()
                     {
-                        apply_center_zoom(app, z_edit);
+                        apply_playhead_zoom(app, z_edit);
                     }
+                    ui.add_sized(
+                        [36.0, 18.0],
+                        egui::Label::new(
+                            egui::RichText::new(format!("{:.0}%", app.timeline_zoom * 100.0))
+                                .small()
+                                .monospace()
+                                .color(theme::TEXT_PRIMARY),
+                        ),
+                    );
                     if ui
                         .small_button("-")
                         .on_hover_text("Zoom timeline out (Ctrl+Scroll)")
                         .clicked()
                     {
-                        let target = (app.timeline_zoom / 1.25).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
-                        apply_center_zoom(app, target);
+                        let target = (app.timeline_zoom / 1.25)
+                            .clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+                        apply_playhead_zoom(app, target);
                     }
                     ui.label(
                         egui::RichText::new("Zoom")
                             .small()
                             .color(theme::TEXT_MUTED),
                     );
-                });
-            });
 
-            ui.separator();
+                    ui.separator();
+
+                    if ui
+                        .add_enabled(
+                            !app.selected_cam_kfs.is_empty(),
+                            egui::Button::new("Delete KF"),
+                        )
+                        .on_hover_text("Delete selected camera keyframe(s) (Delete)")
+                        .clicked()
+                    {
+                        app.delete_selected_camera_kfs();
+                    }
+                    if ui
+                        .add_enabled(
+                            !app.active_scene().camera_keyframes.is_empty(),
+                            egui::Button::new("Select All KF"),
+                        )
+                        .on_hover_text("Select all camera keyframes in this scene (Ctrl+A)")
+                        .clicked()
+                    {
+                        app.select_all_camera_kfs();
+                    }
+
+                    ui.separator();
+
+                    if ui
+                        .add_enabled(
+                            app.selected_layer_idx.is_some(),
+                            egui::Button::new("+ Layer KF"),
+                        )
+                        .on_hover_text(
+                            "Add position/height/scale keyframe for the selected Pin, Text, or Image",
+                        )
+                        .clicked()
+                    {
+                        app.add_layer_keyframe();
+                    }
+                    if ui.button("+ Cam KF (K)").clicked() {
+                        app.add_camera_keyframe();
+                    }
+
+                    ui.min_rect().left()
+                },
+            );
+            let right_content_left = right_zone_out
+                .inner
+                .clamp(divider_x + 120.0, bar_rect.right());
+
+            // Zone 2 (Center, horizontally centered in the track area, clamped away from Zone 3)
+            let center_w_id = egui::Id::new("timeline_transport_center_w");
+            let est_center_w = ctx
+                .data(|d| d.get_temp::<f32>(center_w_id))
+                .unwrap_or(160.0)
+                .clamp(120.0, 240.0);
+            let (center_left, _center_right) = compute_transport_center_span(
+                divider_x,
+                bar_rect.right(),
+                est_center_w,
+                right_content_left,
+            );
+            let center_max_right = (right_content_left - 6.0).max(center_left + 40.0);
+            let center_rect = Rect::from_min_max(
+                Pos2::new(center_left, bar_rect.top() + 2.0),
+                Pos2::new(center_max_right, bar_rect.bottom() - 2.0),
+            );
+            let center_out = ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(center_rect)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.spacing_mut().button_padding = Vec2::new(8.0, 2.0);
+                    let play_label = if app.playing { "Pause" } else { "Play" };
+                    if ui
+                        .add_sized([52.0, 21.0], egui::Button::new(play_label))
+                        .clicked()
+                    {
+                        app.playing = !app.playing;
+                        if app.playing {
+                            app.camera_override = None;
+                            app.audio.play_from(&app.project.audio_tracks, app.playhead_s);
+                        } else {
+                            app.audio.stop();
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(format!("{:.2}s /", app.playhead_s))
+                            .monospace()
+                            .small(),
+                    );
+                    let mut scene_dur = app.active_scene().duration_s;
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut scene_dur)
+                                .speed(0.25)
+                                .range(0.5..=900.0)
+                                .fixed_decimals(1)
+                                .suffix("s"),
+                        )
+                        .on_hover_text("Scene duration (drag or click to edit)")
+                        .changed()
+                    {
+                        app.active_scene_mut().duration_s = scene_dur;
+                        app.playhead_s = app.playhead_s.clamp(0.0, scene_dur);
+                    }
+                    ui.min_rect().width()
+                },
+            );
+            ctx.data_mut(|d| d.insert_temp(center_w_id, center_out.inner));
+
+            ui.add_space(2.0);
 
             let dur = app.active_scene().duration_s.max(0.5);
             let show_h_scroll = app.timeline_zoom > 1.001;
@@ -349,6 +587,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
             egui::ScrollArea::vertical()
                 .max_height(scroll_max_h)
                 .auto_shrink([false, false])
+                .enable_scrolling(!(pointer_in_panel && ctrl_held))
                 .show(ui, |ui| {
                     let total_w = ui.available_width().max(HEADER_W + 200.0);
                     let track_w = (total_w - HEADER_W - 8.0).max(160.0);
@@ -367,6 +606,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let track_x0 = area_rect.left() + HEADER_W;
                     sb_track_x0 = track_x0;
                     sb_track_w = track_w;
+                    ctx.data_mut(|d| d.insert_temp(track_span_id, (track_x0, track_w)));
 
                     let view = TimelineView::new(
                         dur,
@@ -377,49 +617,6 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     );
                     app.timeline_zoom = view.zoom;
                     app.timeline_scroll_s = view.scroll_s;
-
-                    // Handle Ctrl+Wheel zoom and Shift+Wheel / horizontal scroll over timeline area
-                    let pointer_in_area = ui.input(|i| {
-                        i.pointer
-                            .hover_pos()
-                            .map(|p| area_rect.contains(p))
-                            .unwrap_or(false)
-                    });
-                    if pointer_in_area {
-                        let (ctrl_held, shift_held, scroll_delta, hover_x) = ui.input(|i| {
-                            (
-                                i.modifiers.ctrl,
-                                i.modifiers.shift,
-                                i.raw_scroll_delta,
-                                i.pointer.hover_pos().map(|p| p.x).unwrap_or(track_x0),
-                            )
-                        });
-                        if ctrl_held && scroll_delta.y.abs() > 0.01 {
-                            let factor = 1.15_f32.powf(scroll_delta.y / 30.0);
-                            let (new_z, new_s) = view.zoom_anchored_at(view.zoom * factor, hover_x);
-                            app.timeline_zoom = new_z;
-                            app.timeline_scroll_s = new_s;
-                        } else if shift_held && scroll_delta.y.abs() > 0.01 {
-                            let dt_s = -(scroll_delta.y as f64 / track_w as f64)
-                                * view.visible_duration_s()
-                                * 1.6;
-                            app.timeline_scroll_s = view.scroll_by(dt_s);
-                        } else if scroll_delta.x.abs() > 0.01 {
-                            let dt_s = -(scroll_delta.x as f64 / track_w as f64)
-                                * view.visible_duration_s()
-                                * 1.6;
-                            app.timeline_scroll_s = view.scroll_by(dt_s);
-                        }
-                    }
-
-                    // Recompute view after wheel adjustments so drawing reflects latest zoom/scroll
-                    let view = TimelineView::new(
-                        dur,
-                        app.timeline_zoom,
-                        app.timeline_scroll_s,
-                        track_x0,
-                        track_w,
-                    );
                     let time_to_x = |t: f64| view.time_to_x(t);
                     let x_to_time = |x: f32| view.x_to_time(x);
                     let vis_dur = view.visible_duration_s();
@@ -2648,5 +2845,61 @@ mod tests {
         // scroll_by clamps cleanly
         assert!((v.scroll_by(1000.0) - 90.0).abs() < 1e-6);
         assert_eq!(v.scroll_by(-1000.0), 0.0);
+    }
+
+    #[test]
+    fn ctrl_scroll_zoom_step_and_cursor_or_playhead_anchoring() {
+        assert_eq!(ctrl_scroll_zoom_factor(0.0), 1.0);
+        assert_eq!(ctrl_scroll_zoom_factor(f32::NAN), 1.0);
+        let up = ctrl_scroll_zoom_factor(45.0);
+        let down = ctrl_scroll_zoom_factor(-45.0);
+        assert!((up - 1.15).abs() < 1e-4, "expected ~1.15, got {up}");
+        assert!((up * down - 1.0).abs() < 1e-4);
+        assert!(ctrl_scroll_zoom_factor(10_000.0) < 3.0);
+        assert!(ctrl_scroll_zoom_factor(-10_000.0) > 0.3);
+
+        // Track hover anchors at cursor time
+        let v = TimelineView::new(100.0, 2.0, 10.0, 340.0, 1000.0);
+        let cursor_x = 340.0 + 600.0;
+        let t_cursor_before = v.x_to_time(cursor_x);
+        let (nz, ns) = v.zoom_with_scroll(90.0, cursor_x, 12.0);
+        assert!(nz > 2.0 && nz <= MAX_TIMELINE_ZOOM);
+        let v_after = TimelineView::new(100.0, nz, ns, 340.0, 1000.0);
+        assert!((v_after.x_to_time(cursor_x) - t_cursor_before).abs() < 1e-3);
+
+        // Left-header hover anchors at visible playhead
+        let playhead = 35.0; // center of [10, 60]
+        let ph_x_before = v.time_to_x(playhead);
+        let (nz_hdr, ns_hdr) = v.zoom_with_scroll(90.0, 100.0, playhead);
+        let v_hdr_after = TimelineView::new(100.0, nz_hdr, ns_hdr, 340.0, 1000.0);
+        assert!((v_hdr_after.time_to_x(playhead) - ph_x_before).abs() < 0.5);
+
+        // Left-header hover with off-screen playhead anchors at track center
+        let center_t_before = v.x_to_time(340.0 + 500.0);
+        let (nz_off, ns_off) = v.zoom_with_scroll(90.0, 100.0, 95.0);
+        let v_off_after = TimelineView::new(100.0, nz_off, ns_off, 340.0, 1000.0);
+        assert!((v_off_after.x_to_time(340.0 + 500.0) - center_t_before).abs() < 1e-3);
+
+        // Extreme scroll up/down clamps zoom to [1.0, 20.0] and scroll to valid bounds
+        let (z_max, s_max) = v.zoom_with_scroll(5000.0, cursor_x, playhead);
+        assert!(z_max <= MAX_TIMELINE_ZOOM);
+        assert!(s_max >= 0.0 && s_max <= 100.0 - 100.0 / z_max as f64 + 1e-6);
+        let (z_min, s_min) = v.zoom_with_scroll(-5000.0, cursor_x, playhead);
+        assert_eq!(z_min, MIN_TIMELINE_ZOOM);
+        assert_eq!(s_min, 0.0);
+    }
+
+    #[test]
+    fn transport_center_span_centers_on_1080p_and_avoids_overlap_when_narrow() {
+        // 1080p: track area [348, 1912], center width 160, right zone starts at 1390
+        let (l, r) = compute_transport_center_span(348.0, 1912.0, 160.0, 1390.0);
+        let mid = (348.0 + 1912.0) * 0.5;
+        assert!(((l + r) * 0.5 - mid).abs() < 1e-3);
+        assert!(r <= 1390.0);
+
+        // Narrow window: right zone encroaches on true center -> shifts left cleanly
+        let (l_narrow, r_narrow) = compute_transport_center_span(348.0, 1020.0, 160.0, 620.0);
+        assert!(l_narrow >= 356.0);
+        assert!(r_narrow <= 614.0);
     }
 }
