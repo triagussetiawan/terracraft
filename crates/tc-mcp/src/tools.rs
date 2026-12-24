@@ -245,6 +245,11 @@ pub fn tool_definitions() -> Value {
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
                     "mainland_only": { "type": "boolean", "description": "Keep only the single largest polygon ring when rendering (non-destructive)." },
                     "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." },
+                    "hatch_enabled": { "type": "boolean", "description": "Enable clipped diagonal hatch fill inside the polygon." },
+                    "hatch_angle_deg": { "type": "number", "minimum": 0, "maximum": 180, "description": "Diagonal hatch line angle in degrees (default: 45.0)." },
+                    "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Spacing between diagonal hatch lines in px (default: 12.0)." },
+                    "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Width of diagonal hatch lines in px (default: 2.0)." },
+                    "hatch_color": rgba_schema,
                     "draw_on_s": {
                         "type": ["array", "null"],
                         "items": { "type": "number" },
@@ -313,6 +318,10 @@ pub fn tool_definitions() -> Value {
                     "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
                     "radius_px": { "type": "number", "exclusiveMinimum": 0 },
+                    "pulse_enabled": { "type": "boolean", "description": "Enable animated radar pulse rings behind this pin." },
+                    "pulse_period_s": { "type": "number", "minimum": 0.3, "maximum": 6.0, "description": "Pulse cycle period in seconds (default: 1.6)." },
+                    "pulse_max_radius_px": { "type": "number", "minimum": 8, "maximum": 160, "description": "Maximum expanded pulse ring radius in px (default: 34.0)." },
+                    "pulse_rings": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Number of staggered pulse rings (default: 2)." },
                     "in_s": { "type": "number", "minimum": 0 },
                     "out_s": { "type": "number", "minimum": 0 }
                 },
@@ -410,7 +419,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "update_or_remove_layer",
-            "description": "Update common metadata (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur), anchor flags (show_shadow, show_stem), and polygon island filters (mainland_only, min_island_ratio) on a layer by layer_id, or remove it when remove=true.",
+            "description": "Update common metadata (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur), anchor flags (show_shadow, show_stem), polygon island/hatch filters, or pin radar pulse options on a layer by layer_id, or remove it when remove=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -430,7 +439,16 @@ pub fn tool_definitions() -> Value {
                     "show_stem": { "type": "boolean" },
                     "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Text/Callout only: bundled font family." },
                     "mainland_only": { "type": "boolean", "description": "Polygon only: render only the single largest ring (non-destructive)." },
-                    "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." }
+                    "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." },
+                    "hatch_enabled": { "type": "boolean", "description": "Polygon only: enable clipped diagonal hatch fill." },
+                    "hatch_angle_deg": { "type": "number", "minimum": 0, "maximum": 180, "description": "Polygon only: diagonal hatch line angle in degrees." },
+                    "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Polygon only: spacing between diagonal hatch lines in px." },
+                    "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Polygon only: width of diagonal hatch lines in px." },
+                    "hatch_color": rgba_schema,
+                    "pulse_enabled": { "type": "boolean", "description": "Pin only: enable animated radar pulse rings." },
+                    "pulse_period_s": { "type": "number", "minimum": 0.3, "maximum": 6.0, "description": "Pin only: pulse cycle period in seconds." },
+                    "pulse_max_radius_px": { "type": "number", "minimum": 8, "maximum": 160, "description": "Pin only: maximum expanded pulse ring radius in px." },
+                    "pulse_rings": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Pin only: number of staggered pulse rings." }
                 },
                 "required": ["path", "layer_id"],
                 "additionalProperties": false
@@ -801,6 +819,23 @@ fn layer_summary(layer: &Layer) -> Value {
         LayerKind::Polygon { style, .. } => {
             obj["mainland_only"] = json!(style.mainland_only);
             obj["min_island_ratio"] = json!(style.min_island_ratio);
+            obj["hatch_enabled"] = json!(style.hatch_enabled);
+            obj["hatch_angle_deg"] = json!(style.hatch_angle_deg);
+            obj["hatch_spacing_px"] = json!(style.hatch_spacing_px);
+            obj["hatch_width_px"] = json!(style.hatch_width_px);
+            obj["hatch_color"] = json!(style.hatch_color);
+        }
+        LayerKind::Pin {
+            pulse_enabled,
+            pulse_period_s,
+            pulse_max_radius_px,
+            pulse_rings,
+            ..
+        } => {
+            obj["pulse_enabled"] = json!(pulse_enabled);
+            obj["pulse_period_s"] = json!(pulse_period_s);
+            obj["pulse_max_radius_px"] = json!(pulse_max_radius_px);
+            obj["pulse_rings"] = json!(pulse_rings);
         }
         LayerKind::Text { style, .. } => {
             obj["font_family"] = json!(font_family_to_str(style.font_family));
@@ -1223,8 +1258,28 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
     if let Some(r) = opt_f64(args, "min_island_ratio")? {
         style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
     }
+    if let Some(he) = opt_bool(args, "hatch_enabled")? {
+        style.hatch_enabled = he;
+    }
+    if let Some(ha) = opt_f64(args, "hatch_angle_deg")? {
+        style.hatch_angle_deg = (ha as f32).clamp(0.0, 180.0);
+    }
+    if let Some(hs) = opt_f64(args, "hatch_spacing_px")? {
+        style.hatch_spacing_px = (hs as f32).clamp(4.0, 64.0);
+    }
+    if let Some(hw) = opt_f64(args, "hatch_width_px")? {
+        style.hatch_width_px = (hw as f32).clamp(0.5, 12.0);
+    }
+    if let Some(v) = args.get("hatch_color") {
+        style.hatch_color = parse_rgba_value(v, "hatch_color")?;
+    }
     let mainland_only = style.mainland_only;
     let min_island_ratio = style.min_island_ratio;
+    let hatch_enabled = style.hatch_enabled;
+    let hatch_angle_deg = style.hatch_angle_deg;
+    let hatch_spacing_px = style.hatch_spacing_px;
+    let hatch_width_px = style.hatch_width_px;
+    let hatch_color = style.hatch_color;
     let draw_on_s = opt_draw_on(args)?;
 
     let layer_name = opt_str(args, "name")
@@ -1258,7 +1313,12 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         "point_count": point_count,
         "bbox": bbox,
         "mainland_only": mainland_only,
-        "min_island_ratio": min_island_ratio
+        "min_island_ratio": min_island_ratio,
+        "hatch_enabled": hatch_enabled,
+        "hatch_angle_deg": hatch_angle_deg,
+        "hatch_spacing_px": hatch_spacing_px,
+        "hatch_width_px": hatch_width_px,
+        "hatch_color": hatch_color
     }))
 }
 
@@ -1359,6 +1419,16 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
         Some(_) => return Err("Parameter 'radius_px' must be > 0".into()),
         None => 10.0,
     };
+    let pulse_enabled = opt_bool(args, "pulse_enabled")?.unwrap_or(false);
+    let pulse_period_s = opt_f64(args, "pulse_period_s")?
+        .map(|v| (v as f32).clamp(0.3, 6.0))
+        .unwrap_or_else(tc_core::project::default_pulse_period_s);
+    let pulse_max_radius_px = opt_f64(args, "pulse_max_radius_px")?
+        .map(|v| (v as f32).clamp(8.0, 160.0))
+        .unwrap_or_else(tc_core::project::default_pulse_max_radius);
+    let pulse_rings = opt_f64(args, "pulse_rings")?
+        .map(|v| (v.round() as i64).clamp(1, 4) as u8)
+        .unwrap_or_else(tc_core::project::default_pulse_rings);
 
     let mut project = load_existing(&path)?;
     let scene = ensure_first_scene_mut(&mut project);
@@ -1381,6 +1451,10 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
             },
             color,
             radius_px,
+            pulse_enabled,
+            pulse_period_s,
+            pulse_max_radius_px,
+            pulse_rings,
         },
     );
     layer.in_s = in_s;
@@ -1395,7 +1469,11 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
 
     Ok(json!({
         "layer_id": layer_id,
-        "name": label
+        "name": label,
+        "pulse_enabled": pulse_enabled,
+        "pulse_period_s": pulse_period_s,
+        "pulse_max_radius_px": pulse_max_radius_px,
+        "pulse_rings": pulse_rings
     }))
 }
 
@@ -1635,6 +1713,20 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
 
     let mainland_arg = opt_bool(args, "mainland_only")?;
     let min_ratio_arg = opt_f64(args, "min_island_ratio")?.map(|r| (r as f32).clamp(0.0, 1.0));
+    let hatch_enabled_arg = opt_bool(args, "hatch_enabled")?;
+    let hatch_angle_arg = opt_f64(args, "hatch_angle_deg")?.map(|v| (v as f32).clamp(0.0, 180.0));
+    let hatch_spacing_arg = opt_f64(args, "hatch_spacing_px")?.map(|v| (v as f32).clamp(4.0, 64.0));
+    let hatch_width_arg = opt_f64(args, "hatch_width_px")?.map(|v| (v as f32).clamp(0.5, 12.0));
+    let hatch_color_arg = match args.get("hatch_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "hatch_color")?),
+    };
+    let pulse_enabled_arg = opt_bool(args, "pulse_enabled")?;
+    let pulse_period_arg = opt_f64(args, "pulse_period_s")?.map(|v| (v as f32).clamp(0.3, 6.0));
+    let pulse_max_radius_arg =
+        opt_f64(args, "pulse_max_radius_px")?.map(|v| (v as f32).clamp(8.0, 160.0));
+    let pulse_rings_arg =
+        opt_f64(args, "pulse_rings")?.map(|v| (v.round() as i64).clamp(1, 4) as u8);
     let font_family_arg = match args.get("font_family") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -1659,6 +1751,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         pop_in_s,
         motion_blur,
         poly_filter,
+        pin_pulse,
         updated_font_family,
     ) = {
         let layer = &mut project.scenes[si].layers[li];
@@ -1690,6 +1783,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             }
         }
         let mut updated_font_family = None;
+        let mut pin_pulse = None;
         let poly_filter = match &mut layer.kind {
             LayerKind::Polygon { style, .. } => {
                 if let Some(m) = mainland_arg {
@@ -1698,7 +1792,57 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(r) = min_ratio_arg {
                     style.min_island_ratio = r;
                 }
-                Some((style.mainland_only, style.min_island_ratio))
+                if let Some(he) = hatch_enabled_arg {
+                    style.hatch_enabled = he;
+                }
+                if let Some(ha) = hatch_angle_arg {
+                    style.hatch_angle_deg = ha;
+                }
+                if let Some(hs) = hatch_spacing_arg {
+                    style.hatch_spacing_px = hs;
+                }
+                if let Some(hw) = hatch_width_arg {
+                    style.hatch_width_px = hw;
+                }
+                if let Some(hc) = hatch_color_arg {
+                    style.hatch_color = hc;
+                }
+                Some((
+                    style.mainland_only,
+                    style.min_island_ratio,
+                    style.hatch_enabled,
+                    style.hatch_angle_deg,
+                    style.hatch_spacing_px,
+                    style.hatch_width_px,
+                    style.hatch_color,
+                ))
+            }
+            LayerKind::Pin {
+                pulse_enabled,
+                pulse_period_s,
+                pulse_max_radius_px,
+                pulse_rings,
+                ..
+            } => {
+                if let Some(pe) = pulse_enabled_arg {
+                    *pulse_enabled = pe;
+                }
+                if let Some(pp) = pulse_period_arg {
+                    *pulse_period_s = pp;
+                }
+                if let Some(pm) = pulse_max_radius_arg {
+                    *pulse_max_radius_px = pm;
+                }
+                if let Some(pr) = pulse_rings_arg {
+                    *pulse_rings = pr;
+                }
+                pin_pulse = Some((
+                    *pulse_enabled,
+                    *pulse_period_s,
+                    *pulse_max_radius_px,
+                    *pulse_rings,
+                ));
+                None
             }
             LayerKind::Text { style, .. } => {
                 if let Some(ff) = font_family_arg {
@@ -1727,6 +1871,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             layer.pop_in_s,
             layer.motion_blur,
             poly_filter,
+            pin_pulse,
             updated_font_family,
         )
     };
@@ -1746,9 +1891,29 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         "pop_in_s": pop_in_s,
         "motion_blur": motion_blur
     });
-    if let Some((mainland_only, min_island_ratio)) = poly_filter {
+    if let Some((
+        mainland_only,
+        min_island_ratio,
+        hatch_enabled,
+        hatch_angle_deg,
+        hatch_spacing_px,
+        hatch_width_px,
+        hatch_color,
+    )) = poly_filter
+    {
         out["mainland_only"] = json!(mainland_only);
         out["min_island_ratio"] = json!(min_island_ratio);
+        out["hatch_enabled"] = json!(hatch_enabled);
+        out["hatch_angle_deg"] = json!(hatch_angle_deg);
+        out["hatch_spacing_px"] = json!(hatch_spacing_px);
+        out["hatch_width_px"] = json!(hatch_width_px);
+        out["hatch_color"] = json!(hatch_color);
+    }
+    if let Some((pulse_enabled, pulse_period_s, pulse_max_radius_px, pulse_rings)) = pin_pulse {
+        out["pulse_enabled"] = json!(pulse_enabled);
+        out["pulse_period_s"] = json!(pulse_period_s);
+        out["pulse_max_radius_px"] = json!(pulse_max_radius_px);
+        out["pulse_rings"] = json!(pulse_rings);
     }
     if let Some(ff) = updated_font_family {
         out["font_family"] = json!(ff);

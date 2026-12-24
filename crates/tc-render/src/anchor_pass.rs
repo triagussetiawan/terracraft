@@ -189,6 +189,10 @@ pub fn render_anchor_layers(
                 anchor,
                 color,
                 radius_px,
+                pulse_enabled,
+                pulse_period_s,
+                pulse_max_radius_px,
+                pulse_rings,
             } => {
                 let eff = apply_delta(override_anchor(anchor));
                 let ground_h_px =
@@ -224,6 +228,35 @@ pub fn render_anchor_layers(
                     } else {
                         (tx.screen_pos.x, tx.screen_pos.y)
                     };
+                    if *pulse_enabled {
+                        let pulse_y_squash = if eff.orientation == OrientationMode::FlatOnMap {
+                            if let Some(gc) = gc_ref {
+                                let p = gc.lonlat_to_world(eff.lon, eff.lat, eff.height);
+                                (gc.surface_ndotv(p) as f32).clamp(0.25, 1.0)
+                            } else {
+                                (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
+                            }
+                        } else {
+                            1.0
+                        };
+                        let elapsed_s = (time_s - layer.in_s).max(0.0);
+                        let max_r = (*pulse_max_radius_px * s).clamp(0.0, 512.0 * rs);
+                        draw_pin_pulse_rings(
+                            pixmap,
+                            pin_cx,
+                            pin_cy,
+                            r,
+                            max_r,
+                            *pulse_period_s,
+                            *pulse_rings,
+                            elapsed_s,
+                            *color,
+                            eff_opacity,
+                            pulse_y_squash,
+                            s,
+                            rs,
+                        );
+                    }
                     let mut col = *color;
                     col[3] = (col[3] as f32 * eff_opacity) as u8;
                     draw_pin(pixmap, pin_cx, pin_cy, r, col, eff_opacity);
@@ -558,7 +591,7 @@ fn draw_shadow_and_stem(
     }
 }
 
-fn draw_ellipse(pixmap: &mut Pixmap, cx: f32, cy: f32, rx: f32, ry: f32, color: [u8; 4]) {
+fn ellipse_path(cx: f32, cy: f32, rx: f32, ry: f32) -> Option<tiny_skia::Path> {
     let k = 0.5522848_f32;
     let ox = rx * k;
     let oy = ry * k;
@@ -569,11 +602,87 @@ fn draw_ellipse(pixmap: &mut Pixmap, cx: f32, cy: f32, rx: f32, ry: f32, color: 
     pb.cubic_to(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
     pb.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
     pb.close();
-    if let Some(path) = pb.finish() {
+    pb.finish()
+}
+
+fn draw_ellipse(pixmap: &mut Pixmap, cx: f32, cy: f32, rx: f32, ry: f32, color: [u8; 4]) {
+    if let Some(path) = ellipse_path(cx, cy, rx, ry) {
         let mut p = Paint::default();
         p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
         p.anti_alias = true;
         pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+fn stroke_ellipse(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    rx: f32,
+    ry: f32,
+    width: f32,
+    color: [u8; 4],
+) {
+    if let Some(path) = ellipse_path(cx, cy, rx, ry) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+}
+
+/// Renders staggered expanding radar pulse rings behind a pin marker.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pin_pulse_rings(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    base_r: f32,
+    max_r: f32,
+    period_s: f32,
+    rings: u8,
+    elapsed_s: f64,
+    color: [u8; 4],
+    opacity: f32,
+    y_squash: f32,
+    s: f32,
+    rs: f32,
+) {
+    if opacity <= 0.001 || color[3] == 0 {
+        return;
+    }
+    let ring_count = rings.clamp(1, 4);
+    let period = period_s.clamp(0.3, 6.0) as f64;
+    let t_nonneg = elapsed_s.max(0.0);
+    let squash = y_squash.clamp(0.15, 1.0);
+    let span = (max_r - base_r).max(2.0 * rs);
+
+    for k in 0..ring_count {
+        let phase = ((t_nonneg / period) + k as f64 / ring_count as f64).fract() as f32;
+        let eased = 1.0 - (1.0 - phase).powi(2);
+        let ring_r = base_r + span * eased;
+        let alpha =
+            ((1.0 - phase).powf(1.6) * 0.85 * opacity * (color[3] as f32 / 255.0)).clamp(0.0, 1.0);
+        let alpha_u8 = (alpha * 255.0).round() as u8;
+        if alpha_u8 == 0 || ring_r <= 0.5 {
+            continue;
+        }
+        let stroke_w = (2.2 * s).clamp(1.0 * rs, 5.0 * rs) * (1.0 - phase * 0.4);
+        stroke_ellipse(
+            pixmap,
+            cx,
+            cy,
+            ring_r,
+            ring_r * squash,
+            stroke_w.max(0.5),
+            [color[0], color[1], color[2], alpha_u8],
+        );
     }
 }
 

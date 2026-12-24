@@ -436,6 +436,10 @@ fn would_create_parent_cycle_catches_self_and_indirect_cycles() {
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                pulse_enabled: false,
+                pulse_period_s: tc_core::project::default_pulse_period_s(),
+                pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                pulse_rings: tc_core::project::default_pulse_rings(),
             },
         )
     };

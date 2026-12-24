@@ -1424,3 +1424,171 @@ fn font_family_parity_across_label_callout_update_subtitles_and_render_png() {
     let png_bytes = std::fs::read(&png_path).expect("vis01 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn vis02_hatch_and_pulse_mcp_roundtrip_and_render_png() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("vis02.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    // Seed offline boundary cache so add_border_layer never touches the network.
+    let cache_dir = tmp.path().join("cache").join("geo").join("boundary_ne");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let feature = json!({
+        "name": "Disputed Zone",
+        "geometry": {
+            "Polygon": [[[110.0, -3.0], [118.0, -3.0], [118.0, 3.0], [110.0, 3.0], [110.0, -3.0]]]
+        }
+    });
+    std::fs::write(
+        cache_dir.join("disputed_zone.json"),
+        serde_json::to_vec(&feature).unwrap(),
+    )
+    .unwrap();
+
+    // Verify tool count remains 18 and schemas expose hatch & pulse fields.
+    let list = call_rpc(
+        &ctx,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 18);
+    for tool_name in ["add_border_layer", "update_or_remove_layer"] {
+        let props = &tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap()["inputSchema"]["properties"];
+        for k in [
+            "hatch_enabled",
+            "hatch_angle_deg",
+            "hatch_spacing_px",
+            "hatch_width_px",
+            "hatch_color",
+        ] {
+            assert!(props.get(k).is_some(), "{tool_name} missing {k}");
+        }
+    }
+    for tool_name in ["add_pin_layer", "update_or_remove_layer"] {
+        let props = &tools
+            .iter()
+            .find(|t| t["name"] == tool_name)
+            .unwrap()["inputSchema"]["properties"];
+        for k in [
+            "pulse_enabled",
+            "pulse_period_s",
+            "pulse_max_radius_px",
+            "pulse_rings",
+        ] {
+            assert!(props.get(k).is_some(), "{tool_name} missing {k}");
+        }
+    }
+
+    let (is_err, created) = call_tool(
+        &ctx,
+        2,
+        "create_project",
+        json!({ "path": proj_str, "title": "VIS-02 Test", "aspect": "16:9", "fps": 30 }),
+    );
+    assert!(!is_err, "create_project failed: {created}");
+
+    let (is_err, border) = call_tool(
+        &ctx,
+        3,
+        "add_border_layer",
+        json!({
+            "path": proj_str,
+            "query": "disputed_zone",
+            "hatch_enabled": true,
+            "hatch_angle_deg": 60.0,
+            "hatch_spacing_px": 10.0,
+            "hatch_width_px": 2.5,
+            "hatch_color": [229, 160, 77, 200]
+        }),
+    );
+    assert!(!is_err, "add_border_layer failed: {border}");
+    assert_eq!(border["hatch_enabled"], true);
+    assert_eq!(border["hatch_angle_deg"], 60.0);
+    assert_eq!(border["hatch_color"], json!([229, 160, 77, 200]));
+    let poly_id = border["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, pin) = call_tool(
+        &ctx,
+        4,
+        "add_pin_layer",
+        json!({
+            "path": proj_str,
+            "label": "Capital",
+            "lon": 114.0,
+            "lat": 0.0,
+            "color": [255, 100, 100, 255],
+            "pulse_enabled": true,
+            "pulse_period_s": 1.2,
+            "pulse_max_radius_px": 48.0,
+            "pulse_rings": 3
+        }),
+    );
+    assert!(!is_err, "add_pin_layer failed: {pin}");
+    assert_eq!(pin["pulse_enabled"], true);
+    assert_eq!(pin["pulse_rings"], 3);
+    let pin_id = pin["layer_id"].as_str().unwrap().to_string();
+
+    // Update both layers and verify clamping & persistence.
+    let (is_err, upd_poly) = call_tool(
+        &ctx,
+        5,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": poly_id,
+            "hatch_angle_deg": 135.0,
+            "hatch_spacing_px": 14.0
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer poly failed: {upd_poly}");
+    assert_eq!(upd_poly["hatch_enabled"], true);
+    assert_eq!(upd_poly["hatch_angle_deg"], 135.0);
+    assert_eq!(upd_poly["hatch_spacing_px"], 14.0);
+
+    let (is_err, upd_pin) = call_tool(
+        &ctx,
+        6,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": pin_id,
+            "pulse_period_s": 2.0,
+            "pulse_rings": 4
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer pin failed: {upd_pin}");
+    assert_eq!(upd_pin["pulse_enabled"], true);
+    assert_eq!(upd_pin["pulse_period_s"], 2.0);
+    assert_eq!(upd_pin["pulse_rings"], 4);
+
+    let (is_err, summary) = call_tool(&ctx, 7, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    let poly_sum = layers.iter().find(|l| l["id"] == poly_id).unwrap();
+    let pin_sum = layers.iter().find(|l| l["id"] == pin_id).unwrap();
+    assert_eq!(poly_sum["hatch_angle_deg"], 135.0);
+    assert_eq!(pin_sum["pulse_rings"], 4);
+
+    let png_path = tmp.path().join("vis02_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        8,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 0.4,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("vis02 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

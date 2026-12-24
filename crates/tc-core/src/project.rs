@@ -786,6 +786,14 @@ pub enum LayerKind {
         anchor: Anchor,
         color: [u8; 4],
         radius_px: f32,
+        #[serde(default)]
+        pulse_enabled: bool,
+        #[serde(default = "default_pulse_period_s")]
+        pulse_period_s: f32,
+        #[serde(default = "default_pulse_max_radius")]
+        pulse_max_radius_px: f32,
+        #[serde(default = "default_pulse_rings")]
+        pulse_rings: u8,
     },
     Image {
         path: PathBuf,
@@ -900,6 +908,34 @@ impl Default for CalloutStyle {
     }
 }
 
+pub fn default_pulse_period_s() -> f32 {
+    1.6
+}
+
+pub fn default_pulse_max_radius() -> f32 {
+    34.0
+}
+
+pub fn default_pulse_rings() -> u8 {
+    2
+}
+
+pub fn default_hatch_angle() -> f32 {
+    45.0
+}
+
+pub fn default_hatch_spacing() -> f32 {
+    12.0
+}
+
+pub fn default_hatch_width() -> f32 {
+    2.0
+}
+
+pub fn default_hatch_color() -> [u8; 4] {
+    [255, 255, 255, 160]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolygonStyle {
     pub fill: [u8; 4],
@@ -913,6 +949,16 @@ pub struct PolygonStyle {
     pub mainland_only: bool,
     #[serde(default)]
     pub min_island_ratio: f32,
+    #[serde(default)]
+    pub hatch_enabled: bool,
+    #[serde(default = "default_hatch_angle")]
+    pub hatch_angle_deg: f32,
+    #[serde(default = "default_hatch_spacing")]
+    pub hatch_spacing_px: f32,
+    #[serde(default = "default_hatch_width")]
+    pub hatch_width_px: f32,
+    #[serde(default = "default_hatch_color")]
+    pub hatch_color: [u8; 4],
 }
 
 impl Default for PolygonStyle {
@@ -925,6 +971,11 @@ impl Default for PolygonStyle {
             dim_outside: 0.0,
             mainland_only: false,
             min_island_ratio: 0.0,
+            hatch_enabled: false,
+            hatch_angle_deg: default_hatch_angle(),
+            hatch_spacing_px: default_hatch_spacing(),
+            hatch_width_px: default_hatch_width(),
+            hatch_color: default_hatch_color(),
         }
     }
 }
@@ -1120,6 +1171,10 @@ mod tests {
                 },
                 color: [255, 100, 100, 255],
                 radius_px: 8.0,
+                pulse_enabled: false,
+                pulse_period_s: default_pulse_period_s(),
+                pulse_max_radius_px: default_pulse_max_radius(),
+                pulse_rings: default_pulse_rings(),
             },
         ));
         let mut val = serde_json::to_value(&project).unwrap();
@@ -1274,5 +1329,79 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&ss).unwrap()).unwrap();
             assert_eq!(rt_ss.font_family, fam);
         }
+    }
+
+    #[test]
+    fn legacy_polygon_and_pin_without_hatch_or_pulse_default_disabled_and_roundtrip() {
+        let legacy_poly: PolygonStyle = serde_json::from_value(serde_json::json!({
+            "fill": [255, 118, 128, 72],
+            "stroke": [255, 118, 128, 255],
+            "stroke_width": 4.0
+        }))
+        .unwrap();
+        assert!(!legacy_poly.hatch_enabled);
+        assert!((legacy_poly.hatch_angle_deg - 45.0).abs() < 1e-6);
+        assert!((legacy_poly.hatch_spacing_px - 12.0).abs() < 1e-6);
+        assert!((legacy_poly.hatch_width_px - 2.0).abs() < 1e-6);
+        assert_eq!(legacy_poly.hatch_color, [255, 255, 255, 160]);
+
+        let legacy_pin: LayerKind = serde_json::from_value(serde_json::json!({
+            "type": "pin",
+            "label": "Capital",
+            "anchor": { "lon": 106.8, "lat": -6.2 },
+            "color": [255, 80, 80, 255],
+            "radius_px": 10.0
+        }))
+        .unwrap();
+        match legacy_pin {
+            LayerKind::Pin {
+                pulse_enabled,
+                pulse_period_s,
+                pulse_max_radius_px,
+                pulse_rings,
+                ..
+            } => {
+                assert!(!pulse_enabled);
+                assert!((pulse_period_s - 1.6).abs() < 1e-6);
+                assert!((pulse_max_radius_px - 34.0).abs() < 1e-6);
+                assert_eq!(pulse_rings, 2);
+            }
+            _ => panic!("expected Pin"),
+        }
+
+        let enabled_poly = PolygonStyle {
+            hatch_enabled: true,
+            hatch_angle_deg: 135.0,
+            hatch_spacing_px: 10.0,
+            hatch_width_px: 3.5,
+            hatch_color: [229, 160, 77, 200],
+            ..PolygonStyle::default()
+        };
+        let rt_poly: PolygonStyle =
+            serde_json::from_str(&serde_json::to_string(&enabled_poly).unwrap()).unwrap();
+        assert_eq!(rt_poly, enabled_poly);
+
+        let enabled_pin = LayerKind::Pin {
+            label: "Capital".into(),
+            anchor: Anchor {
+                lon: 106.8,
+                lat: -6.2,
+                height: 0.0,
+                orientation: OrientationMode::FlatOnMap,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            color: [255, 80, 80, 255],
+            radius_px: 10.0,
+            pulse_enabled: true,
+            pulse_period_s: 2.2,
+            pulse_max_radius_px: 48.0,
+            pulse_rings: 3,
+        };
+        let rt_pin: LayerKind =
+            serde_json::from_str(&serde_json::to_string(&enabled_pin).unwrap()).unwrap();
+        assert_eq!(rt_pin, enabled_pin);
     }
 }

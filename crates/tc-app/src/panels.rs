@@ -178,6 +178,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.post_fx_drag_undo_snapshot = None;
     app.globe_atmo_drag_undo_snapshot = None;
     app.terrain_drag_undo_snapshot = None;
+    app.effect_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
@@ -285,6 +286,10 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             },
                             color: [255, 118, 128, 255],
                             radius_px: 10.0,
+                            pulse_enabled: false,
+                            pulse_period_s: tc_core::project::default_pulse_period_s(),
+                            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                            pulse_rings: tc_core::project::default_pulse_rings(),
                         },
                     ));
                     let new_idx = app.active_scene().layers.len() - 1;
@@ -1977,6 +1982,8 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut wants_duplicate = false;
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
+                let mut hatch_undo: Option<(PolygonHatchState, EffectUndoFlags)> = None;
+                let mut pulse_undo: Option<(PinPulseState, EffectUndoFlags)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut callout_preset_prev: Option<CalloutPreset> = None;
                 let mut font_family_prev: Option<FontFamily> = None;
@@ -2059,13 +2066,15 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                     LayerKind::Polygon {
                                         style, draw_on_s, ..
                                     } => {
-                                        polygon_preset_prev = edit_polygon_style(
+                                        let (preset_prev, h_undo) = edit_polygon_style(
                                             ui,
                                             style,
                                             draw_on_s,
                                             layer.in_s,
                                             layer.out_s,
                                         );
+                                        polygon_preset_prev = preset_prev;
+                                        hatch_undo = Some(h_undo);
                                     }
                                     LayerKind::Route {
                                         style,
@@ -2132,8 +2141,19 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                         label,
                                         color,
                                         radius_px,
+                                        pulse_enabled,
+                                        pulse_period_s,
+                                        pulse_max_radius_px,
+                                        pulse_rings,
                                         ..
                                     } => {
+                                        let old_pulse = PinPulseState {
+                                            pulse_enabled: *pulse_enabled,
+                                            pulse_period_s: *pulse_period_s,
+                                            pulse_max_radius_px: *pulse_max_radius_px,
+                                            pulse_rings: *pulse_rings,
+                                        };
+                                        let mut p_flags = EffectUndoFlags::default();
                                         prop_row(ui, "Label", |ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(label)
@@ -2150,6 +2170,63 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                     .show_value(true),
                                             );
                                         });
+                                        prop_row(ui, "Radar Pulse", |ui| {
+                                            if ui
+                                                .checkbox(pulse_enabled, "Enable")
+                                                .on_hover_text(
+                                                    "Emit animated expanding radar rings behind this pin",
+                                                )
+                                                .changed()
+                                            {
+                                                p_flags.discrete_changed = true;
+                                            }
+                                        });
+                                        if *pulse_enabled {
+                                            prop_row(ui, "Period (s)", |ui| {
+                                                let r = ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            pulse_period_s,
+                                                            0.3..=6.0,
+                                                        )
+                                                        .fixed_decimals(2)
+                                                        .suffix("s")
+                                                        .show_value(true),
+                                                    )
+                                                    .on_hover_text("Duration of one pulse cycle");
+                                                p_flags.record_slider(&r);
+                                            });
+                                            prop_row(ui, "Max Radius", |ui| {
+                                                let r = ui
+                                                    .add(
+                                                        egui::Slider::new(
+                                                            pulse_max_radius_px,
+                                                            8.0..=160.0,
+                                                        )
+                                                        .fixed_decimals(0)
+                                                        .suffix("px")
+                                                        .show_value(true),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Maximum expanded ring radius (scaled to viewport)",
+                                                    );
+                                                p_flags.record_slider(&r);
+                                            });
+                                            prop_row(ui, "Rings", |ui| {
+                                                let mut rings_u32 = (*pulse_rings).clamp(1, 4) as u32;
+                                                let r = ui
+                                                    .add(
+                                                        egui::Slider::new(&mut rings_u32, 1..=4)
+                                                            .show_value(true),
+                                                    )
+                                                    .on_hover_text("Number of staggered pulse rings");
+                                                if r.changed() {
+                                                    *pulse_rings = rings_u32.clamp(1, 4) as u8;
+                                                }
+                                                p_flags.record_slider(&r);
+                                            });
+                                        }
+                                        pulse_undo = Some((old_pulse, p_flags));
                                     }
                                     LayerKind::Image {
                                         anchor,
@@ -2499,6 +2576,118 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         style.min_island_ratio = old_ratio;
                     }
                     app.record_snapshot(prev);
+                }
+                if let Some((old_hatch, flags)) = hatch_undo {
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        if let Some(LayerKind::Polygon { style, .. }) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            old_hatch.restore_into(style);
+                        }
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            if let Some(LayerKind::Polygon { style, .. }) = prev
+                                .scenes
+                                .get_mut(app.active_scene_idx)
+                                .and_then(|s| s.layers.get_mut(idx))
+                                .map(|l| &mut l.kind)
+                            {
+                                old_hatch.restore_into(style);
+                            }
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                let changed = prev
+                                    .scenes
+                                    .get(app.active_scene_idx)
+                                    .and_then(|s| s.layers.get(idx))
+                                    .zip(
+                                        app.project
+                                            .scenes
+                                            .get(app.active_scene_idx)
+                                            .and_then(|s| s.layers.get(idx)),
+                                    )
+                                    .map(|(a, b)| a.kind != b.kind)
+                                    .unwrap_or(false);
+                                if changed {
+                                    app.record_snapshot(prev);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((old_pulse, flags)) = pulse_undo {
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        if let Some(LayerKind::Pin {
+                            pulse_enabled,
+                            pulse_period_s,
+                            pulse_max_radius_px,
+                            pulse_rings,
+                            ..
+                        }) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            *pulse_enabled = old_pulse.pulse_enabled;
+                            *pulse_period_s = old_pulse.pulse_period_s;
+                            *pulse_max_radius_px = old_pulse.pulse_max_radius_px;
+                            *pulse_rings = old_pulse.pulse_rings;
+                        }
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            if let Some(LayerKind::Pin {
+                                pulse_enabled,
+                                pulse_period_s,
+                                pulse_max_radius_px,
+                                pulse_rings,
+                                ..
+                            }) = prev
+                                .scenes
+                                .get_mut(app.active_scene_idx)
+                                .and_then(|s| s.layers.get_mut(idx))
+                                .map(|l| &mut l.kind)
+                            {
+                                *pulse_enabled = old_pulse.pulse_enabled;
+                                *pulse_period_s = old_pulse.pulse_period_s;
+                                *pulse_max_radius_px = old_pulse.pulse_max_radius_px;
+                                *pulse_rings = old_pulse.pulse_rings;
+                            }
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                let changed = prev
+                                    .scenes
+                                    .get(app.active_scene_idx)
+                                    .and_then(|s| s.layers.get(idx))
+                                    .zip(
+                                        app.project
+                                            .scenes
+                                            .get(app.active_scene_idx)
+                                            .and_then(|s| s.layers.get(idx)),
+                                    )
+                                    .map(|(a, b)| a.kind != b.kind)
+                                    .unwrap_or(false);
+                                if changed {
+                                    app.record_snapshot(prev);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some((old_path_id, old_orient)) = image_route_prev {
                     let mut prev = app.project.clone();
@@ -3611,14 +3800,67 @@ fn effect_card(
         });
 }
 
+#[derive(Default, Clone, Copy)]
+struct EffectUndoFlags {
+    discrete_changed: bool,
+    drag_started: bool,
+    drag_stopped: bool,
+}
+
+impl EffectUndoFlags {
+    fn record_slider(&mut self, resp: &egui::Response) {
+        self.drag_started |= resp.drag_started();
+        self.drag_stopped |= resp.drag_stopped();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PolygonHatchState {
+    hatch_enabled: bool,
+    hatch_angle_deg: f32,
+    hatch_spacing_px: f32,
+    hatch_width_px: f32,
+    hatch_color: [u8; 4],
+}
+
+impl PolygonHatchState {
+    fn from_style(style: &PolygonStyle) -> Self {
+        Self {
+            hatch_enabled: style.hatch_enabled,
+            hatch_angle_deg: style.hatch_angle_deg,
+            hatch_spacing_px: style.hatch_spacing_px,
+            hatch_width_px: style.hatch_width_px,
+            hatch_color: style.hatch_color,
+        }
+    }
+
+    fn restore_into(&self, style: &mut PolygonStyle) {
+        style.hatch_enabled = self.hatch_enabled;
+        style.hatch_angle_deg = self.hatch_angle_deg;
+        style.hatch_spacing_px = self.hatch_spacing_px;
+        style.hatch_width_px = self.hatch_width_px;
+        style.hatch_color = self.hatch_color;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PinPulseState {
+    pulse_enabled: bool,
+    pulse_period_s: f32,
+    pulse_max_radius_px: f32,
+    pulse_rings: u8,
+}
+
 fn edit_polygon_style(
     ui: &mut egui::Ui,
     style: &mut PolygonStyle,
     draw_on_s: &mut Option<(f64, f64)>,
     in_s: f64,
     out_s: f64,
-) -> Option<(bool, f32)> {
+) -> (Option<(bool, f32)>, (PolygonHatchState, EffectUndoFlags)) {
     let mut preset_prev: Option<(bool, f32)> = None;
+    let old_hatch = PolygonHatchState::from_style(style);
+    let mut hatch_flags = EffectUndoFlags::default();
     prop_row(ui, "Fill / Border", |ui| {
         ui.horizontal(|ui| {
             ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
@@ -3634,6 +3876,59 @@ fn edit_polygon_style(
     prop_row(ui, "Dim Outside", |ui| {
         ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).show_value(true));
     });
+    prop_row(ui, "Diagonal Hatch", |ui| {
+        if ui
+            .checkbox(&mut style.hatch_enabled, "Enable")
+            .on_hover_text("Fill polygon with clipped diagonal stripes (e.g. disputed zones)")
+            .changed()
+        {
+            hatch_flags.discrete_changed = true;
+        }
+    });
+    if style.hatch_enabled {
+        prop_row(ui, "Hatch Color", |ui| {
+            if ui
+                .color_edit_button_srgba_unmultiplied(&mut style.hatch_color)
+                .on_hover_text("Diagonal hatch stripe RGBA color")
+                .changed()
+            {
+                hatch_flags.discrete_changed = true;
+            }
+        });
+        prop_row(ui, "Angle", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.hatch_angle_deg, 0.0..=180.0)
+                        .fixed_decimals(0)
+                        .suffix("°")
+                        .show_value(true),
+                )
+                .on_hover_text("Stripe angle in degrees");
+            hatch_flags.record_slider(&r);
+        });
+        prop_row(ui, "Spacing", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.hatch_spacing_px, 4.0..=64.0)
+                        .fixed_decimals(1)
+                        .suffix("px")
+                        .show_value(true),
+                )
+                .on_hover_text("Distance between stripe centers");
+            hatch_flags.record_slider(&r);
+        });
+        prop_row(ui, "Width", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.hatch_width_px, 0.5..=12.0)
+                        .fixed_decimals(1)
+                        .suffix("px")
+                        .show_value(true),
+                )
+                .on_hover_text("Diagonal stripe thickness");
+            hatch_flags.record_slider(&r);
+        });
+    }
     prop_row(ui, "Islands", |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -3706,7 +4001,7 @@ fn edit_polygon_style(
             }
         });
     });
-    preset_prev
+    (preset_prev, (old_hatch, hatch_flags))
 }
 
 fn edit_route_style(

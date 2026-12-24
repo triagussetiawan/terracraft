@@ -9,7 +9,8 @@ use tc_anim::camera::CameraState;
 use tc_core::project::{LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene};
 use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+    Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
+    Transform,
 };
 
 pub fn render_vector_layers(
@@ -261,6 +262,86 @@ pub fn filter_polygon_rings<'a>(
         .collect()
 }
 
+/// Strokes parallel diagonal hatch lines clipped inside `fill_path` using an antialiased EvenOdd mask.
+pub fn draw_polygon_hatch(
+    pixmap: &mut Pixmap,
+    fill_path: &Path,
+    style: &PolygonStyle,
+    opacity_mul: f32,
+    rs: f32,
+) {
+    if !style.hatch_enabled || opacity_mul <= 0.001 || style.hatch_color[3] == 0 {
+        return;
+    }
+    let hatch_alpha = (style.hatch_color[3] as f32 * opacity_mul).clamp(0.0, 255.0) as u8;
+    if hatch_alpha == 0 {
+        return;
+    }
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let Some(mut mask) = Mask::new(w, h) else {
+        return;
+    };
+    mask.fill_path(fill_path, FillRule::EvenOdd, true, Transform::identity());
+
+    let bounds = fill_path.bounds();
+    let min_x = bounds.left().floor().clamp(0.0, w as f32);
+    let max_x = bounds.right().ceil().clamp(0.0, w as f32);
+    let min_y = bounds.top().floor().clamp(0.0, h as f32);
+    let max_y = bounds.bottom().ceil().clamp(0.0, h as f32);
+    if max_x <= min_x || max_y <= min_y {
+        return;
+    }
+
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let width_px = (style.hatch_width_px.clamp(0.5, 12.0) * rs).max(0.5);
+    let diag = ((max_x - min_x).powi(2) + (max_y - min_y).powi(2)).sqrt();
+    let half_extent = diag * 0.5 + width_px * 2.0;
+
+    let angle_rad = style.hatch_angle_deg.clamp(0.0, 180.0).to_radians();
+    let dx = angle_rad.cos();
+    let dy = angle_rad.sin();
+    let nx = -dy;
+    let ny = dx;
+
+    let spacing = (style.hatch_spacing_px.clamp(4.0, 64.0) * rs).max(2.0);
+    let count = ((half_extent / spacing).ceil() as i32).min(4096);
+
+    let mut pb = PathBuilder::new();
+    for i in -count..=count {
+        let offset = i as f32 * spacing;
+        let ox = cx + nx * offset;
+        let oy = cy + ny * offset;
+        pb.move_to(ox - dx * half_extent, oy - dy * half_extent);
+        pb.line_to(ox + dx * half_extent, oy + dy * half_extent);
+    }
+    let Some(hatch_path) = pb.finish() else {
+        return;
+    };
+
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        style.hatch_color[0],
+        style.hatch_color[1],
+        style.hatch_color[2],
+        hatch_alpha,
+    ));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: width_px,
+        line_cap: LineCap::Butt,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(
+        &hatch_path,
+        &paint,
+        &stroke,
+        Transform::identity(),
+        Some(&mask),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_polygon_layer(
     pixmap: &mut Pixmap,
@@ -319,8 +400,8 @@ fn draw_polygon_layer(
         }
     }
 
-    // Polygon fill
-    if style.fill[3] > 0 {
+    // Polygon fill + optional clipped diagonal hatch
+    if style.fill[3] > 0 || style.hatch_enabled {
         let mut pb = PathBuilder::new();
         for ring in &projected {
             pb.move_to(ring[0].0, ring[0].1);
@@ -330,11 +411,16 @@ fn draw_polygon_layer(
             pb.close();
         }
         if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
-            paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
-            paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+            if style.fill[3] > 0 {
+                let mut paint = Paint::default();
+                let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
+                paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+            }
+            if style.hatch_enabled {
+                draw_polygon_hatch(pixmap, &path, style, opacity_mul * progress, rs);
+            }
         }
     }
 
@@ -890,7 +976,7 @@ fn draw_polygon_layer_globe(
         }
     }
 
-    if style.fill[3] > 0 {
+    if style.fill[3] > 0 || style.hatch_enabled {
         let mut pb = PathBuilder::new();
         for rd in &ring_data {
             if rd.fill_ring.len() >= 3 {
@@ -902,11 +988,16 @@ fn draw_polygon_layer_globe(
             }
         }
         if let Some(path) = pb.finish() {
-            let mut paint = Paint::default();
-            let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
-            paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
-            paint.anti_alias = true;
-            pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+            if style.fill[3] > 0 {
+                let mut paint = Paint::default();
+                let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
+                paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+                paint.anti_alias = true;
+                pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+            }
+            if style.hatch_enabled {
+                draw_polygon_hatch(pixmap, &path, style, opacity_mul * progress, rs);
+            }
         }
     }
 

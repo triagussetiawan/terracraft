@@ -364,6 +364,10 @@ fn resolve_layer_world_anchor_handles_keyframes_parent_chain_and_cycles() {
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                pulse_enabled: false,
+                pulse_period_s: tc_core::project::default_pulse_period_s(),
+                pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                pulse_rings: tc_core::project::default_pulse_rings(),
             },
         )
     };
@@ -445,6 +449,10 @@ fn evaluate_scene_camera_blends_across_antimeridian() {
             },
             color: [255, 255, 255, 255],
             radius_px: 8.0,
+            pulse_enabled: false,
+            pulse_period_s: tc_core::project::default_pulse_period_s(),
+            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+            pulse_rings: tc_core::project::default_pulse_rings(),
         },
     );
     scene.camera_follow_layer_id = Some(pin.id.clone());

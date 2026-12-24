@@ -346,6 +346,10 @@ mod tests {
                 },
                 color: [255, 118, 128, 255],
                 radius_px: 10.0,
+                pulse_enabled: false,
+                pulse_period_s: crate::project::default_pulse_period_s(),
+                pulse_max_radius_px: crate::project::default_pulse_max_radius(),
+                pulse_rings: crate::project::default_pulse_rings(),
             },
         ));
         project.scenes[0].camera_keyframes.push(CameraKeyframe {

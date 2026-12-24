@@ -82,6 +82,7 @@ pub struct TerraCraftApp {
     pub post_fx_drag_undo_snapshot: Option<Project>,
     pub globe_atmo_drag_undo_snapshot: Option<Project>,
     pub terrain_drag_undo_snapshot: Option<Project>,
+    pub effect_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
     pub orbit_angle_deg: f64,
@@ -205,6 +206,7 @@ impl TerraCraftApp {
             post_fx_drag_undo_snapshot: None,
             globe_atmo_drag_undo_snapshot: None,
             terrain_drag_undo_snapshot: None,
+            effect_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
             orbit_angle_deg: 180.0,
@@ -726,6 +728,7 @@ impl TerraCraftApp {
                 self.subtitle_drag_undo_snapshot = None;
                 self.globe_atmo_drag_undo_snapshot = None;
                 self.terrain_drag_undo_snapshot = None;
+                self.effect_drag_undo_snapshot = None;
                 self.timeline_zoom = 1.0;
                 self.timeline_scroll_s = 0.0;
                 self.timeline_drag_layer_idx = None;
@@ -1120,6 +1123,10 @@ impl TerraCraftApp {
                                     },
                                     color: [125, 225, 255, 255],
                                     radius_px: 10.0,
+                                    pulse_enabled: false,
+                                    pulse_period_s: tc_core::project::default_pulse_period_s(),
+                                    pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                                    pulse_rings: tc_core::project::default_pulse_rings(),
                                 },
                             ),
                         };
@@ -2100,6 +2107,7 @@ impl eframe::App for TerraCraftApp {
                                 dim_outside: 0.0,
                                 mainland_only: false,
                                 min_island_ratio: 0.0,
+                                ..PolygonStyle::default()
                             },
                             draw_on_s: None,
                             bezier_nodes: Vec::new(),
@@ -3043,6 +3051,10 @@ mod tests {
                 },
                 color: [255, 0, 0, 255],
                 radius_px: 10.0,
+                pulse_enabled: false,
+                pulse_period_s: tc_core::project::default_pulse_period_s(),
+                pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                pulse_rings: tc_core::project::default_pulse_rings(),
             },
         );
         // First toggle from Billboard enters Standing3D; subsequent toggles flip Standing3D <-> FlatOnMap.
@@ -3102,6 +3114,10 @@ mod tests {
                 anchor,
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                pulse_enabled: false,
+                pulse_period_s: tc_core::project::default_pulse_period_s(),
+                pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+                pulse_rings: tc_core::project::default_pulse_rings(),
             },
         ));
         scene.layers.push(Layer::new(

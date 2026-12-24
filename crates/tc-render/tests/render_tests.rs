@@ -46,6 +46,7 @@ fn make_scene_with_box(dim_outside: f32) -> (Scene, CameraState) {
                 dim_outside,
                 mainland_only: false,
                 min_island_ratio: 0.0,
+                ..PolygonStyle::default()
             },
             draw_on_s: None,
             bezier_nodes: Vec::new(),
@@ -731,6 +732,7 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
                     dim_outside: 0.0,
                     mainland_only,
                     min_island_ratio: 0.0,
+                    ..PolygonStyle::default()
                 },
                 draw_on_s: None,
                 bezier_nodes: Vec::new(),
@@ -790,6 +792,7 @@ fn render_vector_layers_hides_polygon_when_group_hidden() {
                 dim_outside: 0.0,
                 mainland_only: false,
                 min_island_ratio: 0.0,
+                ..PolygonStyle::default()
             },
             draw_on_s: None,
             bezier_nodes: Vec::new(),
@@ -980,6 +983,10 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
             },
             color: [255, 80, 80, 255],
             radius_px: 8.0,
+            pulse_enabled: false,
+            pulse_period_s: tc_core::project::default_pulse_period_s(),
+            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+            pulse_rings: tc_core::project::default_pulse_rings(),
         },
     ));
     scene.layers[0].fade_in_s = 2.0;
@@ -1412,6 +1419,10 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
             },
             color: [255, 30, 30, 255],
             radius_px: 20.0,
+            pulse_enabled: false,
+            pulse_period_s: tc_core::project::default_pulse_period_s(),
+            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+            pulse_rings: tc_core::project::default_pulse_rings(),
         },
     ));
     let mut pm_anti = Pixmap::new(w, h).expect("pixmap");
@@ -1439,6 +1450,10 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
             },
             color: [255, 30, 30, 255],
             radius_px: 20.0,
+            pulse_enabled: false,
+            pulse_period_s: tc_core::project::default_pulse_period_s(),
+            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+            pulse_rings: tc_core::project::default_pulse_rings(),
         },
     ));
     let mut pm_front = Pixmap::new(w, h).expect("pixmap");
@@ -1820,6 +1835,10 @@ fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
             },
             color: [255, 40, 40, 255],
             radius_px: 5.0,
+            pulse_enabled: false,
+            pulse_period_s: tc_core::project::default_pulse_period_s(),
+            pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
+            pulse_rings: tc_core::project::default_pulse_rings(),
         },
     ));
 
@@ -2309,5 +2328,169 @@ fn bundled_fonts_load_with_distinct_widths_and_render_text_and_subtitles() {
         sub_cond.data(),
         sub_mono.data(),
         "expected Condensed and Mono subtitle renders to differ"
+    );
+}
+
+#[test]
+fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
+    // 1. Polygon diagonal hatch modifies pixels strictly inside the polygon mask.
+    let w = 320u32;
+    let h = 240u32;
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let rect = vec![
+        [111.0, -3.0],
+        [118.0, -3.0],
+        [118.0, 3.0],
+        [111.0, 3.0],
+        [111.0, -3.0],
+    ];
+    let make_poly_scene = |hatch_enabled: bool| {
+        let mut s = Scene::default_indonesia("Hatch Test");
+        s.layers.push(Layer::new(
+            "Zone",
+            10.0,
+            LayerKind::Polygon {
+                rings: vec![rect.clone()],
+                style: PolygonStyle {
+                    fill: [200, 40, 40, 120],
+                    stroke: [255, 255, 255, 255],
+                    stroke_width: 0.0,
+                    glow: 0.0,
+                    dim_outside: 0.0,
+                    mainland_only: false,
+                    min_island_ratio: 0.0,
+                    hatch_enabled,
+                    hatch_angle_deg: 45.0,
+                    hatch_spacing_px: 10.0,
+                    hatch_width_px: 3.0,
+                    hatch_color: [255, 255, 255, 220],
+                },
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        s
+    };
+
+    let mut pm_plain = Pixmap::new(w, h).expect("pixmap");
+    let mut pm_hatch = Pixmap::new(w, h).expect("pixmap");
+    render_vector_layers(&mut pm_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Mercator, None);
+
+    let mut changed_inside = 0usize;
+    let mut changed_outside = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let same = pm_plain.data()[idx..idx + 4] == pm_hatch.data()[idx..idx + 4];
+            if !same {
+                if pm_plain.data()[idx + 3] > 0 {
+                    changed_inside += 1;
+                } else {
+                    changed_outside += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        changed_inside > 100,
+        "expected hatch pixels inside polygon fill, got {changed_inside}"
+    );
+    assert_eq!(
+        changed_outside, 0,
+        "hatch must never paint outside polygon mask, got {changed_outside} stray pixels"
+    );
+
+    // Also confirm Globe mode executes hatch path and modifies interior pixels cleanly.
+    let mut pm_globe_plain = Pixmap::new(w, h).expect("pixmap");
+    let mut pm_globe_hatch = Pixmap::new(w, h).expect("pixmap");
+    render_vector_layers(&mut pm_globe_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Globe, None);
+    render_vector_layers(&mut pm_globe_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Globe, None);
+    assert_ne!(
+        pm_globe_plain.data(),
+        pm_globe_hatch.data(),
+        "Globe mode polygon hatch must alter rendered pixels"
+    );
+
+    // 2. Pin radar pulse rings draw visible pixels beyond radius_px at elapsed_s = 0.4.
+    let mut assets = AnchorAssets::new();
+    let make_pin_scene = |pulse_enabled: bool| {
+        let mut s = Scene::default_indonesia("Pulse Test");
+        s.layers.push(Layer::new(
+            "Capital",
+            10.0,
+            LayerKind::Pin {
+                label: "".into(),
+                anchor: Anchor {
+                    lon: cam.lon,
+                    lat: cam.lat,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 80, 80, 255],
+                radius_px: 8.0,
+                pulse_enabled,
+                pulse_period_s: 1.6,
+                pulse_max_radius_px: 64.0,
+                pulse_rings: 2,
+            },
+        ));
+        s
+    };
+
+    let mut pm_no_pulse = Pixmap::new(w, h).expect("pixmap");
+    let mut pm_pulse = Pixmap::new(w, h).expect("pixmap");
+    let t = 0.4;
+    render_anchor_layers(
+        &mut pm_no_pulse,
+        &cam,
+        &make_pin_scene(false),
+        t,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+    render_anchor_layers(
+        &mut pm_pulse,
+        &cam,
+        &make_pin_scene(true),
+        t,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+
+    let cx = (w as f32) * 0.5;
+    let cy = (h as f32) * 0.5;
+    let mut outer_diff = 0usize;
+    for y in 0..h {
+        for x in 0..w {
+            let d = ((x as f32 - cx).powi(2) + (y as f32 - cy).powi(2)).sqrt();
+            // Well outside pin radius (even scaled halo at low res)
+            if d >= 10.0 {
+                let idx = ((y * w + x) * 4) as usize;
+                if pm_no_pulse.data()[idx..idx + 4] != pm_pulse.data()[idx..idx + 4] {
+                    outer_diff += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        outer_diff > 20,
+        "expected expanding radar pulse ring pixels beyond pin body at t=0.4s, got {outer_diff}"
     );
 }
