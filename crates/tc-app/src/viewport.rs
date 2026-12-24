@@ -58,19 +58,32 @@ impl VertexDragTarget {
     }
 }
 
+/// Result of checking viewport scroll zoom and right/middle-button orbit input.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CameraOrbitZoomResult {
+    pub zoomed: bool,
+    pub orbited: bool,
+}
+
+impl CameraOrbitZoomResult {
+    pub fn any(self) -> bool {
+        self.zoomed || self.orbited
+    }
+}
+
 /// Apply scroll zoom and right/middle-button tilt/bearing orbit on the viewport.
 pub fn handle_camera_orbit_and_zoom(
     ui: &egui::Ui,
     response: &egui::Response,
     cam: &mut CameraState,
-) -> bool {
-    let mut changed = false;
+) -> CameraOrbitZoomResult {
+    let mut result = CameraOrbitZoomResult::default();
 
     if response.hovered() {
         let scroll = ui.input(|i| i.smooth_scroll_delta.y);
         if scroll.abs() > 0.1 {
             cam.zoom = (cam.zoom + (scroll as f64) * 0.008).clamp(0.8, 19.0);
-            changed = true;
+            result.zoomed = true;
         }
     }
 
@@ -80,10 +93,10 @@ pub fn handle_camera_orbit_and_zoom(
         let d = response.drag_delta();
         cam.bearing = (cam.bearing + d.x as f64 * 0.35).rem_euclid(360.0);
         cam.pitch = (cam.pitch - d.y as f64 * 0.3).clamp(0.0, 75.0);
-        changed = true;
+        result.orbited = true;
     }
 
-    changed
+    result
 }
 
 /// Pan the map camera by a screen-space drag delta.

@@ -2,6 +2,7 @@
 
 mod app;
 mod audio_play;
+mod graph_editor;
 mod panels;
 mod theme;
 mod timeline;

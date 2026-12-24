@@ -1,4 +1,5 @@
 use crate::app::TerraCraftApp;
+use crate::graph_editor::{draw_graph_editor, easing_to_bezier_points};
 use crate::theme::{
     self, active_properties_mode, aspect_fps_label, camera_with_reset_view,
     filter_and_rank_search_results, primary_cta_button, truncate_chars, PropertiesMode,
@@ -1309,6 +1310,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 }
             }
             PropertiesMode::Camera => {
+                let mut reset_clicked = false;
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new("Properties: Camera")
@@ -1323,6 +1325,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         {
                             app.camera_override = Some(camera_with_reset_view(cam));
                             app.status_msg = "Camera view reset".into();
+                            reset_clicked = true;
                         }
                     });
                 });
@@ -1330,33 +1333,39 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
 
                 let mut edited = cam;
                 let mut changed = false;
+                let mut drag_stopped = false;
                 ui.horizontal(|ui| {
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut edited.lon).speed(0.1).prefix("Lon: "))
-                        .changed();
-                    changed |= ui
-                        .add(egui::DragValue::new(&mut edited.lat).speed(0.1).prefix("Lat: "))
-                        .changed();
+                    let r_lon = ui
+                        .add(egui::DragValue::new(&mut edited.lon).speed(0.1).prefix("Lon: "));
+                    changed |= r_lon.changed();
+                    drag_stopped |= r_lon.drag_stopped();
+                    let r_lat = ui
+                        .add(egui::DragValue::new(&mut edited.lat).speed(0.1).prefix("Lat: "));
+                    changed |= r_lat.changed();
+                    drag_stopped |= r_lat.drag_stopped();
                 });
                 ui.add_space(2.0);
-                changed |= ui
-                    .add(egui::Slider::new(&mut edited.zoom, 1.0..=18.0).text("Zoom"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut edited.pitch, 0.0..=75.0).text("Pitch"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut edited.bearing, 0.0..=360.0).text("Bearing"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut edited.roll, -45.0..=45.0).text("Roll"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut edited.fov, 20.0..=80.0).text("FOV"))
-                    .changed();
+                let r_zoom = ui.add(egui::Slider::new(&mut edited.zoom, 1.0..=18.0).text("Zoom"));
+                changed |= r_zoom.changed();
+                drag_stopped |= r_zoom.drag_stopped();
+                let r_pitch = ui.add(egui::Slider::new(&mut edited.pitch, 0.0..=75.0).text("Pitch"));
+                changed |= r_pitch.changed();
+                drag_stopped |= r_pitch.drag_stopped();
+                let r_bearing = ui.add(egui::Slider::new(&mut edited.bearing, 0.0..=360.0).text("Bearing"));
+                changed |= r_bearing.changed();
+                drag_stopped |= r_bearing.drag_stopped();
+                let r_roll = ui.add(egui::Slider::new(&mut edited.roll, -45.0..=45.0).text("Roll"));
+                changed |= r_roll.changed();
+                drag_stopped |= r_roll.drag_stopped();
+                let r_fov = ui.add(egui::Slider::new(&mut edited.fov, 20.0..=80.0).text("FOV"));
+                changed |= r_fov.changed();
+                drag_stopped |= r_fov.drag_stopped();
 
                 if changed {
                     app.camera_override = Some(edited);
+                }
+                if (drag_stopped || reset_clicked) && app.auto_keyframe && !app.playing {
+                    app.add_camera_keyframe();
                 }
 
                 let valid_sel: Vec<usize> = app
@@ -1419,6 +1428,65 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                             };
                         }
                     }
+
+                    ui.add_space(6.0);
+                    let current_pts = common_ease
+                        .map(easing_to_bezier_points)
+                        .unwrap_or_else(|| {
+                            easing_to_bezier_points(
+                                app.active_scene().camera_keyframes[valid_sel[0]].ease,
+                            )
+                        });
+                    let mut ge_out = crate::graph_editor::GraphEditorOutput::default();
+                    effect_card(
+                        ui,
+                        "cam_graph_editor_card",
+                        "Graph Editor",
+                        true,
+                        |ui| {
+                            ge_out = draw_graph_editor(ui, current_pts);
+                        },
+                    );
+                    if ge_out.drag_started {
+                        app.graph_drag_undo_snapshot = Some(app.project.clone());
+                    }
+                    if let Some(new_pts) = ge_out.new_points {
+                        let new_bezier = EasingKind::CubicBezier(new_pts);
+                        let sel_set = app.selected_cam_kfs.clone();
+                        if ge_out.preset_clicked {
+                            let prev = app.project.clone();
+                            if batch_apply_camera_kf_easing(
+                                app.active_scene_mut(),
+                                &sel_set,
+                                new_bezier,
+                            ) {
+                                app.record_snapshot(prev);
+                                app.status_msg = if valid_sel.len() == 1 {
+                                    format!(
+                                        "Applied Bezier [{:.2}, {:.2}, {:.2}, {:.2}]",
+                                        new_pts[0], new_pts[1], new_pts[2], new_pts[3]
+                                    )
+                                } else {
+                                    format!(
+                                        "Applied Bezier to {} keyframes",
+                                        valid_sel.len()
+                                    )
+                                };
+                            }
+                        } else {
+                            if let Some(prev) = app.graph_drag_undo_snapshot.take() {
+                                app.record_snapshot(prev);
+                            }
+                            batch_apply_camera_kf_easing(
+                                app.active_scene_mut(),
+                                &sel_set,
+                                new_bezier,
+                            );
+                        }
+                    }
+                    if ge_out.drag_stopped {
+                        app.graph_drag_undo_snapshot = None;
+                    }
                 }
             }
         });
@@ -1439,7 +1507,7 @@ pub(crate) fn easing_label(ease: EasingKind) -> &'static str {
         EasingKind::EaseOut => "EaseOut",
         EasingKind::EaseInOut => "EaseInOut",
         EasingKind::SmoothFlyTo => "SmoothFlyTo",
-        EasingKind::CubicBezier(_) => "CubicBezier",
+        EasingKind::CubicBezier(_) => "Custom Bezier",
     }
 }
 
@@ -1957,7 +2025,7 @@ mod tests {
         assert_eq!(easing_label(EasingKind::SmoothFlyTo), "SmoothFlyTo");
         assert_eq!(
             easing_label(EasingKind::CubicBezier([0.4, 0.0, 0.2, 1.0])),
-            "CubicBezier"
+            "Custom Bezier"
         );
     }
 

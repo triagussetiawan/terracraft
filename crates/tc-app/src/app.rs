@@ -58,6 +58,9 @@ pub struct TerraCraftApp {
     pub kf_marquee_start: Option<egui::Pos2>,
     pub kf_marquee_additive: bool,
     pub kf_marquee_base_sel: BTreeSet<usize>,
+    pub graph_drag_undo_snapshot: Option<Project>,
+    pub auto_keyframe: bool,
+    pub auto_kf_camera_dirty: bool,
     pub selected_audio_idx: Option<usize>,
     pub pending_autosave_recovery: Option<(PathBuf, PathBuf)>,
     pub playhead_s: f64,
@@ -90,6 +93,7 @@ pub struct TerraCraftApp {
     pub hover_preview_query: Option<String>,
     pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
     pub dragging_layer_idx: Option<usize>,
+    pub dragging_layer_moved: bool,
     pub timeline_zoom: f32,
     pub timeline_scroll_s: f64,
     pub timeline_drag_layer_idx: Option<usize>,
@@ -141,6 +145,9 @@ impl TerraCraftApp {
             kf_marquee_start: None,
             kf_marquee_additive: false,
             kf_marquee_base_sel: BTreeSet::new(),
+            graph_drag_undo_snapshot: None,
+            auto_keyframe: false,
+            auto_kf_camera_dirty: false,
             selected_audio_idx: None,
             pending_autosave_recovery: None,
             playhead_s: 0.0,
@@ -181,6 +188,7 @@ impl TerraCraftApp {
             hover_preview_query: None,
             hover_preview_rings: Arc::new(Mutex::new(None)),
             dragging_layer_idx: None,
+            dragging_layer_moved: false,
             timeline_zoom: 1.0,
             timeline_scroll_s: 0.0,
             timeline_drag_layer_idx: None,
@@ -540,26 +548,35 @@ impl TerraCraftApp {
         let cam = self.current_camera();
         let t = self.playhead_s;
         let scene = self.active_scene_mut();
-        scene.camera_keyframes.retain(|k| (k.t - t).abs() > 0.03);
-        scene.camera_keyframes.push(CameraKeyframe {
-            t,
-            lon: cam.lon,
-            lat: cam.lat,
-            zoom: cam.zoom,
-            pitch: cam.pitch,
-            bearing: cam.bearing,
-            roll: cam.roll,
-            fov: cam.fov,
-            ease: EasingKind::SmoothFlyTo,
-        });
-        scene
-            .camera_keyframes
-            .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        let preserved = upsert_camera_keyframe(&mut scene.camera_keyframes, t, cam);
         let kf_len = scene.camera_keyframes.len();
         self.selected_cam_kfs.retain(|&idx| idx < kf_len);
         self.camera_override = None;
+        self.auto_kf_camera_dirty = false;
         self.record_snapshot(prev);
-        self.status_msg = format!("Added keyframe at {:.2}s", t);
+        self.status_msg = if preserved {
+            format!("Updated keyframe at {:.2}s", t)
+        } else {
+            format!("Added keyframe at {:.2}s", t)
+        };
+    }
+
+    /// Record a `LayerKeyframe` at the current playhead for `idx` without adding a new undo snapshot
+    /// (called on release of an anchored layer drag, which already pushed 1 undo snapshot).
+    pub fn auto_record_layer_keyframe(&mut self, idx: usize) {
+        let t = self.playhead_s;
+        let updated = {
+            let scene = self.active_scene_mut();
+            let Some(layer) = scene.layers.get_mut(idx) else {
+                return;
+            };
+            let Some(anchor) = layer.anchor().copied() else {
+                return;
+            };
+            upsert_layer_keyframe_at(layer, t, anchor.lon, anchor.lat, anchor.height);
+            layer.name.clone()
+        };
+        self.status_msg = format!("Auto-keyframed '{updated}' at {t:.2}s");
     }
 
     pub fn trigger_search(&mut self) {
@@ -938,6 +955,7 @@ impl eframe::App for TerraCraftApp {
                 && self.pen_drag_target.is_none()
                 && self.kf_drag_anchor_t.is_none()
                 && self.kf_marquee_start.is_none()
+                && self.graph_drag_undo_snapshot.is_none()
                 && !self.export.running
             {
                 if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
@@ -1117,24 +1135,49 @@ impl eframe::App for TerraCraftApp {
             );
 
             let mut cam = self.current_camera();
-            let (primary_down, primary_pressed, alt_held, ctrl_held, pointer_pos, pointer_delta) =
-                ui.input(|i| {
-                    (
-                        i.pointer.primary_down(),
-                        i.pointer.primary_pressed(),
-                        i.modifiers.alt,
-                        i.modifiers.ctrl,
-                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-                        i.pointer.delta(),
-                    )
-                });
+            if self.playing || !self.auto_keyframe {
+                self.auto_kf_camera_dirty = false;
+            }
+            let (
+                primary_down,
+                primary_pressed,
+                secondary_down,
+                middle_down,
+                alt_held,
+                ctrl_held,
+                pointer_pos,
+                pointer_delta,
+            ) = ui.input(|i| {
+                (
+                    i.pointer.primary_down(),
+                    i.pointer.primary_pressed(),
+                    i.pointer.secondary_down(),
+                    i.pointer.middle_down(),
+                    i.modifiers.alt,
+                    i.modifiers.ctrl,
+                    i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                    i.pointer.delta(),
+                )
+            });
             if !primary_down {
-                self.dragging_layer_idx = None;
+                if let Some(released_idx) = self.dragging_layer_idx.take() {
+                    if self.dragging_layer_moved && self.auto_keyframe && !self.playing {
+                        self.auto_record_layer_keyframe(released_idx);
+                    }
+                    self.dragging_layer_moved = false;
+                }
                 self.dragging_vertex = None;
                 self.pen_dragging_node = None;
                 self.pen_drag_target = None;
                 self.pen_press_pos = None;
                 self.pending_undo_snapshot = None;
+            }
+            if !primary_down && !secondary_down && !middle_down && self.auto_kf_camera_dirty {
+                if self.auto_keyframe && !self.playing {
+                    self.add_camera_keyframe();
+                } else {
+                    self.auto_kf_camera_dirty = false;
+                }
             }
 
             // Snapshot editable vertex geometry for the currently selected Route/Polygon layer.
@@ -1220,8 +1263,16 @@ impl eframe::App for TerraCraftApp {
             };
 
             // Scroll zoom + right/middle drag tilt/bearing always remain available.
-            if handle_camera_orbit_and_zoom(ui, &response, &mut cam) {
+            let orbit_zoom = handle_camera_orbit_and_zoom(ui, &response, &mut cam);
+            if orbit_zoom.any() {
                 self.camera_override = Some(cam);
+                if self.auto_keyframe && !self.playing {
+                    if orbit_zoom.zoomed {
+                        self.add_camera_keyframe();
+                    } else if orbit_zoom.orbited {
+                        self.auto_kf_camera_dirty = true;
+                    }
+                }
             }
 
             match self.tool {
@@ -1313,6 +1364,7 @@ impl eframe::App for TerraCraftApp {
                                 if let Some(i) = hit_test_anchors(pos, self, &cam) {
                                     self.select_layer(i);
                                     self.dragging_layer_idx = Some(i);
+                                    self.dragging_layer_moved = false;
                                     self.pending_undo_snapshot = Some(self.project.clone());
                                 }
                             }
@@ -1369,6 +1421,7 @@ impl eframe::App for TerraCraftApp {
                                 if let Some(prev) = self.pending_undo_snapshot.take() {
                                     self.record_snapshot(prev);
                                 }
+                                self.dragging_layer_moved = true;
                                 let t = self.playhead_s;
                                 let delta = {
                                     let scene = self.active_scene();
@@ -1402,6 +1455,9 @@ impl eframe::App for TerraCraftApp {
                     if !consumed_drag && response.dragged_by(egui::PointerButton::Primary) {
                         pan_camera(&mut cam, rect, response.drag_delta());
                         self.camera_override = Some(cam);
+                        if self.auto_keyframe && !self.playing {
+                            self.auto_kf_camera_dirty = true;
+                        }
                     }
                 }
                 DrawTool::Pen => {
@@ -1444,6 +1500,9 @@ impl eframe::App for TerraCraftApp {
                         if response.dragged_by(egui::PointerButton::Primary) {
                             pan_camera(&mut cam, rect, response.drag_delta());
                             self.camera_override = Some(cam);
+                            if self.auto_keyframe && !self.playing {
+                                self.auto_kf_camera_dirty = true;
+                            }
                         }
                     } else {
                         if let Some(pos) = pointer_pos {
@@ -1867,6 +1926,67 @@ pub fn resolve_k_shortcut_target(
         Some(layer) if layer.anchor().is_some() => KeyframeShortcutTarget::Layer,
         _ => KeyframeShortcutTarget::Camera,
     }
+}
+
+/// Insert or update a camera keyframe at `t`.
+/// If an existing keyframe lies within `0.03s` of `t`, its `ease` is preserved instead of
+/// resetting back to `SmoothFlyTo`. Returns `true` when an existing keyframe was updated.
+pub fn upsert_camera_keyframe(
+    keyframes: &mut Vec<CameraKeyframe>,
+    t: f64,
+    cam: CameraState,
+) -> bool {
+    let existing_ease = keyframes
+        .iter()
+        .find(|k| (k.t - t).abs() <= 0.03)
+        .map(|k| k.ease);
+    keyframes.retain(|k| (k.t - t).abs() > 0.03);
+    keyframes.push(CameraKeyframe {
+        t,
+        lon: cam.lon,
+        lat: cam.lat,
+        zoom: cam.zoom,
+        pitch: cam.pitch,
+        bearing: cam.bearing,
+        roll: cam.roll,
+        fov: cam.fov,
+        ease: existing_ease.unwrap_or(EasingKind::SmoothFlyTo),
+    });
+    keyframes.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    existing_ease.is_some()
+}
+
+/// Insert or update a `LayerKeyframe` at `t` with `(lon, lat, height)`, preserving existing
+/// `scale` and `opacity` if replacing a keyframe within `0.03s`.
+pub fn upsert_layer_keyframe_at(
+    layer: &mut Layer,
+    t: f64,
+    lon: f64,
+    lat: f64,
+    height: f64,
+) {
+    let base = evaluate_layer_keyframe(&layer.keyframes, t);
+    let existing = layer.keyframes.iter().find(|k| (k.t - t).abs() <= 0.03);
+    let scale = existing
+        .map(|k| k.scale)
+        .or_else(|| base.as_ref().map(|k| k.scale))
+        .unwrap_or(1.0);
+    let opacity = existing
+        .map(|k| k.opacity)
+        .or_else(|| base.as_ref().map(|k| k.opacity))
+        .unwrap_or(1.0);
+    layer.keyframes.retain(|k| (k.t - t).abs() > 0.03);
+    layer.keyframes.push(LayerKeyframe {
+        t,
+        lon,
+        lat,
+        height,
+        scale,
+        opacity,
+    });
+    layer
+        .keyframes
+        .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
 }
 
 pub fn toggle_layer_expanded_set(expanded: &mut HashSet<String>, layer_id: &str) -> bool {
@@ -2308,5 +2428,37 @@ mod tests {
         // Non-anchored vector layers dispatch to Camera
         assert_eq!(resolve_k_shortcut_target(&scene, Some(3)), KeyframeShortcutTarget::Camera);
         assert_eq!(resolve_k_shortcut_target(&scene, Some(4)), KeyframeShortcutTarget::Camera);
+    }
+
+    #[test]
+    fn upsert_camera_keyframe_preserves_existing_bezier_within_tolerance() {
+        let custom = EasingKind::CubicBezier([0.16, 1.0, 0.30, 1.0]);
+        let mut kfs = vec![
+            mk_kf(0.0, 100.0, EasingKind::Linear),
+            mk_kf(2.0, 106.8, custom),
+            mk_kf(5.0, 120.0, EasingKind::EaseOut),
+        ];
+        let cam_updated = CameraState {
+            lon: 110.0,
+            lat: -7.5,
+            zoom: 7.2,
+            pitch: 25.0,
+            bearing: 15.0,
+            roll: -2.0,
+            fov: 48.0,
+        };
+
+        // Within 0.03s of t = 2.0: replaces position and preserves CubicBezier easing
+        upsert_camera_keyframe(&mut kfs, 2.02, cam_updated);
+        assert_eq!(kfs.len(), 3);
+        assert!((kfs[1].t - 2.02).abs() < 1e-6);
+        assert_eq!(kfs[1].lon, 110.0);
+        assert_eq!(kfs[1].ease, custom);
+
+        // Farther than 0.03s from any existing keyframe: inserts with SmoothFlyTo
+        upsert_camera_keyframe(&mut kfs, 3.5, cam_updated);
+        assert_eq!(kfs.len(), 4);
+        assert_eq!(kfs[2].t, 3.5);
+        assert_eq!(kfs[2].ease, EasingKind::SmoothFlyTo);
     }
 }

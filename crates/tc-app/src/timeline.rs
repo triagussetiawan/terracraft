@@ -405,8 +405,8 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
             let center_w_id = egui::Id::new("timeline_transport_center_w");
             let est_center_w = ctx
                 .data(|d| d.get_temp::<f32>(center_w_id))
-                .unwrap_or(160.0)
-                .clamp(120.0, 240.0);
+                .unwrap_or(236.0)
+                .clamp(120.0, 340.0);
             let (center_left, _center_right) = compute_transport_center_span(
                 divider_x,
                 bar_rect.right(),
@@ -438,6 +438,72 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             app.audio.stop();
                         }
                     }
+
+                    // Compact Auto-KF toggle with solid red recording dot when active (no glow/pulse)
+                    let auto_active = app.auto_keyframe;
+                    let (auto_rect, auto_resp) =
+                        ui.allocate_exact_size(Vec2::new(66.0, 21.0), Sense::click());
+                    let auto_resp = auto_resp.on_hover_text(
+                        "Auto-Keyframe: automatically record camera and layer keyframes at playhead",
+                    );
+                    if auto_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if auto_resp.clicked() {
+                        app.auto_keyframe = !app.auto_keyframe;
+                        if !app.auto_keyframe {
+                            app.auto_kf_camera_dirty = false;
+                        }
+                        app.status_msg = if app.auto_keyframe {
+                            "Auto-Keyframe enabled".into()
+                        } else {
+                            "Auto-Keyframe disabled".into()
+                        };
+                    }
+                    let auto_bg = if auto_active {
+                        Color32::from_rgb(56, 26, 28)
+                    } else if auto_resp.hovered() {
+                        Color32::from_rgb(36, 43, 55)
+                    } else {
+                        theme::SURFACE_INPUT
+                    };
+                    let auto_border = if auto_active {
+                        Color32::from_rgb(208, 72, 72)
+                    } else if auto_resp.hovered() {
+                        theme::BORDER_HOVER
+                    } else {
+                        theme::BORDER_SUBTLE
+                    };
+                    let auto_painter = ui.painter_at(auto_rect);
+                    auto_painter.rect_filled(auto_rect, 4.0, auto_bg);
+                    auto_painter.rect_stroke(
+                        auto_rect,
+                        4.0,
+                        Stroke::new(1.0_f32, auto_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let dot_col = if auto_active {
+                        Color32::from_rgb(228, 72, 72)
+                    } else {
+                        Color32::from_rgb(106, 116, 132)
+                    };
+                    auto_painter.circle_filled(
+                        Pos2::new(auto_rect.left() + 10.0, auto_rect.center().y),
+                        3.5,
+                        dot_col,
+                    );
+                    auto_painter.text(
+                        Pos2::new(auto_rect.left() + 18.0, auto_rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        "Auto-KF",
+                        egui::FontId::proportional(11.0),
+                        if auto_active {
+                            Color32::from_rgb(245, 224, 224)
+                        } else {
+                            theme::TEXT_MUTED
+                        },
+                    );
+
                     ui.label(
                         egui::RichText::new(format!("{:.2}s /", app.playhead_s))
                             .monospace()
