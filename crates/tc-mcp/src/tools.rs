@@ -19,9 +19,10 @@ use tc_geo::historical::{HistoricalClient, HistoricalEra, HISTORICAL_ERAS};
 use tc_geo::search::SearchClient;
 use tc_render::anchor_pass::{render_anchor_layers, AnchorAssets};
 use tc_render::scene::blend_pixmaps_rgba;
+use tc_render::terrain::{dem_tiles_for_visual_coords, is_3d_relief_active, ElevationField};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
 use tc_render::vector_pass::render_vector_layers;
-use tc_tiles::basemap::basemap_by_id;
+use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
@@ -118,6 +119,18 @@ pub fn tool_definitions() -> Value {
                                 ]
                             },
                             "intensity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "terrain": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "relief_3d": { "type": "boolean" },
+                            "exaggeration": { "type": "number", "minimum": 0.0, "maximum": 5.0 },
+                            "hillshade_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "sun_azimuth_deg": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                            "sun_altitude_deg": { "type": "number", "minimum": 5.0, "maximum": 85.0 }
                         },
                         "additionalProperties": false
                     },
@@ -655,6 +668,38 @@ fn tool_create_project(args: &Value) -> Result<Value, String> {
                 parse_finite_f64_value(v, "globe_atmosphere.intensity")?.clamp(0.0, 1.0) as f32;
         }
     }
+    if let Some(t_val) = args.get("terrain") {
+        let t_obj = t_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'terrain' must be an object".to_string())?;
+        let terrain = &mut project.settings.terrain;
+        if let Some(v) = t_obj.get("enabled") {
+            terrain.enabled = v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'terrain.enabled' must be a boolean".to_string())?;
+        }
+        if let Some(v) = t_obj.get("relief_3d") {
+            terrain.relief_3d = v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'terrain.relief_3d' must be a boolean".to_string())?;
+        }
+        if let Some(v) = t_obj.get("exaggeration") {
+            terrain.exaggeration =
+                parse_finite_f64_value(v, "terrain.exaggeration")?.clamp(0.0, 5.0) as f32;
+        }
+        if let Some(v) = t_obj.get("hillshade_strength") {
+            terrain.hillshade_strength =
+                parse_finite_f64_value(v, "terrain.hillshade_strength")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = t_obj.get("sun_azimuth_deg") {
+            terrain.sun_azimuth_deg =
+                (parse_finite_f64_value(v, "terrain.sun_azimuth_deg")? as f32).rem_euclid(360.0);
+        }
+        if let Some(v) = t_obj.get("sun_altitude_deg") {
+            terrain.sun_altitude_deg =
+                parse_finite_f64_value(v, "terrain.sun_altitude_deg")?.clamp(5.0, 85.0) as f32;
+        }
+    }
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
@@ -700,6 +745,7 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
         "settings": project.settings,
         "projection": project.settings.projection,
         "globe_atmosphere": project.settings.globe_atmosphere,
+        "terrain": project.settings.terrain,
         "map_style": project.settings.map_style,
         "post_fx": project.settings.post_fx,
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
@@ -801,6 +847,38 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
         if let Some(v) = atmo_obj.get("intensity") {
             atmo.intensity =
                 parse_finite_f64_value(v, "globe_atmosphere.intensity")?.clamp(0.0, 1.0) as f32;
+        }
+    }
+    if let Some(t_val) = args.get("terrain") {
+        let t_obj = t_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'terrain' must be an object".to_string())?;
+        let terrain = &mut project.settings.terrain;
+        if let Some(v) = t_obj.get("enabled") {
+            terrain.enabled = v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'terrain.enabled' must be a boolean".to_string())?;
+        }
+        if let Some(v) = t_obj.get("relief_3d") {
+            terrain.relief_3d = v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'terrain.relief_3d' must be a boolean".to_string())?;
+        }
+        if let Some(v) = t_obj.get("exaggeration") {
+            terrain.exaggeration =
+                parse_finite_f64_value(v, "terrain.exaggeration")?.clamp(0.0, 5.0) as f32;
+        }
+        if let Some(v) = t_obj.get("hillshade_strength") {
+            terrain.hillshade_strength =
+                parse_finite_f64_value(v, "terrain.hillshade_strength")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = t_obj.get("sun_azimuth_deg") {
+            terrain.sun_azimuth_deg =
+                (parse_finite_f64_value(v, "terrain.sun_azimuth_deg")? as f32).rem_euclid(360.0);
+        }
+        if let Some(v) = t_obj.get("sun_altitude_deg") {
+            terrain.sun_altitude_deg =
+                parse_finite_f64_value(v, "terrain.sun_altitude_deg")?.clamp(5.0, 85.0) as f32;
         }
     }
     if let Some(dur) = opt_f64(args, "duration_s")? {
@@ -960,6 +1038,7 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
         "basemap_id": project.settings.basemap_id,
         "projection": project.settings.projection,
         "globe_atmosphere": project.settings.globe_atmosphere,
+        "terrain": project.settings.terrain,
         "duration_s": project.scenes.first().map(|s| s.duration_s).unwrap_or(0.0),
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
         "default_background": project.settings.default_background,
@@ -2017,6 +2096,25 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             None,
             |_, _| {},
         ));
+        if project.settings.terrain.enabled {
+            let mut dem_set: HashSet<TileCoord> = HashSet::new();
+            for coord in dem_tiles_for_visual_coords(&unique) {
+                dem_set.insert(coord);
+                for parent in parent_tiles(coord, 2) {
+                    dem_set.insert(parent);
+                }
+            }
+            let mut dem_unique: Vec<TileCoord> = dem_set.into_iter().collect();
+            dem_unique.sort_by_key(|c| (c.z, c.y, c.x));
+            let _ = ctx.rt.block_on(ctx.tiles.ensure_tiles_concurrent(
+                &TERRARIUM_ELEVATION,
+                &dem_unique,
+                Duration::from_secs(6),
+                DEFAULT_FETCH_PARALLELISM,
+                None,
+                |_, _| {},
+            ));
+        }
     }
 
     // Mirrors CpuFrameRenderer::compose_pixmap directly using tc-render's public CPU passes
@@ -2027,10 +2125,28 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     let background = scene.effective_background(&project.settings);
     let map_style = &project.settings.map_style;
     let atmosphere = &project.settings.globe_atmosphere;
+    let terrain = &project.settings.terrain;
     let a = pb.blend.clamp(0.0, 1.0);
+    let blending = pb.from != pb.to && a > 1e-4 && a < 1.0 - 1e-4;
+    let elev_opt = terrain.enabled.then(|| {
+        let frustums = if blending {
+            vec![
+                frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.from),
+                frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.to),
+            ]
+        } else {
+            let mode = if a >= 1.0 - 1e-4 { pb.to } else { pb.from };
+            vec![frustum_for_camera(&cam, w, h, basemap.max_zoom, mode)]
+        };
+        ElevationField::load_for_frustums(&frustums, &ctx.tiles, None, terrain.exaggeration)
+    });
+    let elev_ref = elev_opt.as_ref();
+    let relief_active =
+        is_3d_relief_active(terrain, &cam, false) && elev_ref.is_some_and(|e| !e.is_empty());
+    let drape_elev = relief_active.then_some(elev_ref).flatten();
 
-    if pb.from == pb.to || a <= 1e-4 {
-        let mode = pb.from;
+    if !blending {
+        let mode = if a >= 1.0 - 1e-4 { pb.to } else { pb.from };
         render_tiles_pass(
             &mut pixmap,
             &cam,
@@ -2042,27 +2158,21 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             map_style,
             mode,
             atmosphere,
+            terrain,
+            elev_ref,
+            relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode);
-        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, mode);
-    } else if a >= 1.0 - 1e-4 {
-        let mode = pb.to;
-        render_tiles_pass(
+        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode, drape_elev);
+        render_anchor_layers(
             &mut pixmap,
             &cam,
-            basemap,
-            &ctx.tiles,
-            None,
-            false,
-            background,
-            map_style,
+            scene,
+            local_t,
+            &mut assets,
             mode,
-            atmosphere,
-            &mut bg_cache,
+            drape_elev,
         );
-        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode);
-        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, mode);
     } else {
         render_tiles_pass(
             &mut pixmap,
@@ -2075,10 +2185,21 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             map_style,
             pb.from,
             atmosphere,
+            terrain,
+            elev_ref,
+            relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap, &cam, scene, local_t, pb.from);
-        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, pb.from);
+        render_vector_layers(&mut pixmap, &cam, scene, local_t, pb.from, drape_elev);
+        render_anchor_layers(
+            &mut pixmap,
+            &cam,
+            scene,
+            local_t,
+            &mut assets,
+            pb.from,
+            drape_elev,
+        );
 
         let mut pixmap_to =
             Pixmap::new(w, h).ok_or_else(|| "Failed to allocate render pixmap".to_string())?;
@@ -2093,10 +2214,21 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             map_style,
             pb.to,
             atmosphere,
+            terrain,
+            elev_ref,
+            relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap_to, &cam, scene, local_t, pb.to);
-        render_anchor_layers(&mut pixmap_to, &cam, scene, local_t, &mut assets, pb.to);
+        render_vector_layers(&mut pixmap_to, &cam, scene, local_t, pb.to, drape_elev);
+        render_anchor_layers(
+            &mut pixmap_to,
+            &cam,
+            scene,
+            local_t,
+            &mut assets,
+            pb.to,
+            drape_elev,
+        );
 
         blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
     }

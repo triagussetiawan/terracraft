@@ -1,4 +1,8 @@
-use glam::Vec4;
+use crate::terrain::{
+    meters_to_logical_px, meters_to_sphere_delta_r, DemTileCache, ElevationField,
+    MAX_TERRAIN_ELEVATION_M,
+};
+use glam::{Vec3, Vec4};
 use image::RgbaImage;
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -7,7 +11,9 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels, GlobeCamera};
 use tc_anim::camera::CameraState;
-use tc_core::project::{BackgroundMode, GlobeAtmosphere, MapBackground, MapStyle, ProjectionMode};
+use tc_core::project::{
+    BackgroundMode, GlobeAtmosphere, MapBackground, MapStyle, ProjectionMode, TerrainSettings,
+};
 use tc_geo::projection::{lonlat_to_mercator, sphere_to_lonlat};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
@@ -278,6 +284,9 @@ pub fn render_tiles_pass(
     map_style: &MapStyle,
     projection: ProjectionMode,
     atmosphere: &GlobeAtmosphere,
+    terrain: &TerrainSettings,
+    elevation: Option<&ElevationField>,
+    relief_3d_active: bool,
     bg_cache: &mut BackgroundCache,
 ) {
     let w = pixmap.width();
@@ -333,6 +342,9 @@ pub fn render_tiles_pass(
             draft,
             map_style,
             atmosphere,
+            terrain,
+            elevation,
+            relief_3d_active,
         );
         return;
     }
@@ -349,6 +361,17 @@ pub fn render_tiles_pass(
 
     let stride = if draft { 2u32 } else { 1u32 };
     let apply_style = !map_style.is_identity();
+    let terrain_elev = (terrain.enabled)
+        .then_some(elevation)
+        .flatten()
+        .filter(|e| !e.is_empty());
+    let do_relief = relief_3d_active && terrain_elev.is_some();
+    let exag = terrain.exaggeration.clamp(0.0, 5.0) as f64;
+    let z_max_px = if do_relief {
+        (meters_to_logical_px(MAX_TERRAIN_ELEVATION_M * exag, cam.zoom, cam.lat) * res_scale) as f32
+    } else {
+        0.0
+    };
     if w == 0 || h == 0 {
         return;
     }
@@ -379,10 +402,31 @@ pub fn render_tiles_pass(
             let mut last_n: f64 = 1.0;
             let mut last_tx: u32 = 0;
             let mut last_ty: u32 = 0;
+            let mut dem_cache = DemTileCache::new();
 
             for px in (0..w).step_by(stride as usize) {
                 let ndc_x = 2.0 * ((px as f32 + 0.5) / w_f32) - 1.0;
-                let Some((wx, wy)) = intersect_plane_z0_row(col0, near_row, far_row, ndc_x) else {
+                let hit_xy = if let (true, Some(elev)) = (do_relief && z_max_px > 0.25, terrain_elev) {
+                    intersect_terrain_flat_row(
+                        col0,
+                        near_row,
+                        far_row,
+                        ndc_x,
+                        cam_mx,
+                        cam_my,
+                        world_px,
+                        cam.zoom,
+                        cam.lat,
+                        res_scale,
+                        exag,
+                        z_max_px,
+                        elev,
+                        &mut dem_cache,
+                    )
+                } else {
+                    intersect_plane_z0_row(col0, near_row, far_row, ndc_x)
+                };
+                let Some((wx, wy)) = hit_xy else {
                     continue;
                 };
 
@@ -420,10 +464,19 @@ pub fn render_tiles_pass(
                     continue;
                 };
                 let rgba = sample_tile_bilinear(img, last_n, last_tx, last_ty, mx, my);
+                let mut rgb = [rgba[0], rgba[1], rgba[2]];
+                if let Some(elev) = terrain_elev {
+                    let shade = elev.hillshade_multiplier_cached(mx, my, terrain, &mut dem_cache);
+                    if (shade - 1.0).abs() > 1e-4 {
+                        rgb[0] = (rgb[0] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                        rgb[1] = (rgb[1] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                        rgb[2] = (rgb[2] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
                 let rgb = if apply_style {
-                    apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
+                    apply_map_style_rgb(rgb, map_style, px, py)
                 } else {
-                    [rgba[0], rgba[1], rgba[2]]
+                    rgb
                 };
 
                 let inv_alpha = 1.0 - alpha;
@@ -452,6 +505,91 @@ pub fn render_tiles_pass(
                 }
             }
         });
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn intersect_terrain_flat_row<'a>(
+    col0: Vec4,
+    near_row: Vec4,
+    far_row: Vec4,
+    ndc_x: f32,
+    cam_mx: f64,
+    cam_my: f64,
+    world_px: f64,
+    cam_zoom: f64,
+    cam_lat: f64,
+    res_scale: f64,
+    exag: f64,
+    z_max_px: f32,
+    elev: &'a ElevationField,
+    dem_cache: &mut DemTileCache<'a>,
+) -> Option<(f32, f32)> {
+    let dx = col0 * ndc_x;
+    let p_near = dx + near_row;
+    let p_far = dx + far_row;
+    if p_near.w.abs() < 1e-6 || p_far.w.abs() < 1e-6 {
+        return None;
+    }
+    let a = p_near.truncate() / p_near.w;
+    let b = p_far.truncate() / p_far.w;
+    let dir = b - a;
+    if dir.z >= -1e-6 {
+        return None;
+    }
+    let t_bot = -a.z / dir.z;
+    if t_bot <= 0.0 || !t_bot.is_finite() {
+        return None;
+    }
+    let t_top = (z_max_px - a.z) / dir.z;
+    let dir_len = dir.length();
+    let max_march_span = (z_max_px * 10.0).max(500.0 * res_scale as f32) / dir_len.max(1e-5);
+    let t_start = t_top.max(0.0);
+    let t_end = t_bot.min(t_start + max_march_span);
+
+    let sample_h_at = |p: Vec3, cache: &mut DemTileCache<'a>| -> f32 {
+        let mx = (cam_mx + p.x as f64 / world_px).rem_euclid(1.0);
+        let my = (cam_my - p.y as f64 / world_px).clamp(0.0005, 0.9995);
+        let m = elev.sample_meters_cached(mx, my, cache) as f64 * exag;
+        if m <= 0.0 {
+            0.0
+        } else {
+            (meters_to_logical_px(m, cam_zoom, cam_lat) * res_scale) as f32
+        }
+    };
+
+    if t_end > t_start {
+        const COARSE_STEPS: usize = 16;
+        let p0 = a + dir * t_start;
+        if p0.z <= sample_h_at(p0, dem_cache) {
+            return (p0.x.is_finite() && p0.y.is_finite()).then_some((p0.x, p0.y));
+        }
+        let mut t_prev = t_start;
+        let span = t_end - t_start;
+        for i in 1..=COARSE_STEPS {
+            let t_cur = t_start + span * (i as f32 / COARSE_STEPS as f32);
+            let p_cur = a + dir * t_cur;
+            if p_cur.z <= sample_h_at(p_cur, dem_cache) {
+                let mut lo = t_prev;
+                let mut hi = t_cur;
+                for _ in 0..4 {
+                    let mid = (lo + hi) * 0.5;
+                    let pm = a + dir * mid;
+                    if pm.z <= sample_h_at(pm, dem_cache) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                let hit = a + dir * hi;
+                return (hit.x.is_finite() && hit.y.is_finite()).then_some((hit.x, hit.y));
+            }
+            t_prev = t_cur;
+        }
+    }
+
+    let hit = a + dir * t_bot;
+    (hit.x.is_finite() && hit.y.is_finite()).then_some((hit.x, hit.y))
 }
 
 #[inline]
@@ -516,6 +654,87 @@ fn sample_tile_bilinear(img: &RgbaImage, n: f64, tx: u32, ty: u32, mx: f64, my: 
     out
 }
 
+#[inline]
+fn intersect_sphere_range(eye: glam::DVec3, dir: glam::DVec3, radius: f64) -> Option<(f64, f64)> {
+    let b = eye.dot(dir);
+    let c = eye.length_squared() - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let sq = disc.sqrt();
+    let t0 = -b - sq;
+    let t1 = -b + sq;
+    if t1 <= 0.0 || !t1.is_finite() {
+        return None;
+    }
+    Some((t0, t1))
+}
+
+#[inline]
+fn intersect_terrain_globe<'a>(
+    globe_cam: &GlobeCamera,
+    dir: glam::DVec3,
+    r_max: f64,
+    exag: f64,
+    elev: &'a ElevationField,
+    dem_cache: &mut DemTileCache<'a>,
+) -> Option<glam::DVec3> {
+    let (t_outer_near, t_outer_far) = intersect_sphere_range(globe_cam.eye, dir, r_max)?;
+    let t_inner_near = intersect_sphere_range(globe_cam.eye, dir, 1.0)
+        .and_then(|(t0, _)| if t0 > 0.0 { Some(t0) } else { None });
+    let t_start = t_outer_near.max(0.0);
+    let t_end = t_inner_near.unwrap_or(t_outer_far);
+
+    let sample_r_at = |p: glam::DVec3, cache: &mut DemTileCache<'a>| -> (f64, f64) {
+        let r = p.length();
+        if r <= 1e-9 {
+            return (0.0, 1.0);
+        }
+        let pn = p / r;
+        let (lon, lat) = sphere_to_lonlat([pn.x, pn.y, pn.z]);
+        let (mx, raw_my) = lonlat_to_mercator(lon, lat);
+        let my = raw_my.clamp(0.0005, 0.9995);
+        let m = elev.sample_meters_cached(mx, my, cache) as f64 * exag;
+        (r, 1.0 + meters_to_sphere_delta_r(m))
+    };
+
+    if t_end > t_start {
+        const COARSE_STEPS: usize = 16;
+        let p0 = globe_cam.eye + dir * t_start;
+        let (r0, hr0) = sample_r_at(p0, dem_cache);
+        if r0 <= hr0 {
+            return Some(p0);
+        }
+        let mut t_prev = t_start;
+        let span = t_end - t_start;
+        for i in 1..=COARSE_STEPS {
+            let t_cur = t_start + span * (i as f64 / COARSE_STEPS as f64);
+            let p_cur = globe_cam.eye + dir * t_cur;
+            let (rc, hrc) = sample_r_at(p_cur, dem_cache);
+            if rc <= hrc {
+                let mut lo = t_prev;
+                let mut hi = t_cur;
+                for _ in 0..4 {
+                    let mid = (lo + hi) * 0.5;
+                    let pm = globe_cam.eye + dir * mid;
+                    let (rm, hrm) = sample_r_at(pm, dem_cache);
+                    if rm <= hrm {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                return Some(globe_cam.eye + dir * hi);
+            }
+            t_prev = t_cur;
+        }
+    }
+
+    t_inner_near.map(|t| globe_cam.eye + dir * t)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_globe_tiles_pass(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -524,6 +743,9 @@ fn render_globe_tiles_pass(
     draft: bool,
     map_style: &MapStyle,
     atmosphere: &GlobeAtmosphere,
+    terrain: &TerrainSettings,
+    elevation: Option<&ElevationField>,
+    relief_3d_active: bool,
 ) {
     let w = pixmap.width();
     let h = pixmap.height();
@@ -542,6 +764,13 @@ fn render_globe_tiles_pass(
     ];
     let stride = if draft { 2u32 } else { 1u32 };
     let apply_style = !map_style.is_identity();
+    let terrain_elev = (terrain.enabled)
+        .then_some(elevation)
+        .flatten()
+        .filter(|e| !e.is_empty());
+    let do_relief = relief_3d_active && terrain_elev.is_some();
+    let exag = terrain.exaggeration.clamp(0.0, 5.0) as f64;
+    let r_max = 1.0 + meters_to_sphere_delta_r(MAX_TERRAIN_ELEVATION_M * exag);
     let globe_cam = GlobeCamera::from_camera(cam, w as f64, h as f64);
     let n_target = (1u32 << z_target) as f64;
     let w_f64 = w as f64;
@@ -564,14 +793,22 @@ fn render_globe_tiles_pass(
             let mut last_n: f64 = 1.0;
             let mut last_tx: u32 = 0;
             let mut last_ty: u32 = 0;
+            let mut dem_cache = DemTileCache::new();
 
             for px in (0..w).step_by(stride as usize) {
                 let ndc_x = 2.0 * ((px as f64 + 0.5) / w_f64) - 1.0;
                 let dir = globe_cam.ray_dir(ndc_x, ndc_y);
                 let max_dx = (w - px).min(stride);
 
-                if let Some(hit_p) = globe_cam.intersect_dir(dir) {
-                    let (lon, lat) = sphere_to_lonlat([hit_p.x, hit_p.y, hit_p.z]);
+                let hit_opt = if let (true, Some(elev)) = (do_relief && exag > 1e-4, terrain_elev) {
+                    intersect_terrain_globe(&globe_cam, dir, r_max, exag, elev, &mut dem_cache)
+                } else {
+                    globe_cam.intersect_dir(dir)
+                };
+
+                if let Some(hit_p) = hit_opt {
+                    let normal = hit_p.normalize_or_zero();
+                    let (lon, lat) = sphere_to_lonlat([normal.x, normal.y, normal.z]);
                     let (mx, raw_my) = lonlat_to_mercator(lon, lat);
                     let my = raw_my.clamp(0.0005, 0.9995);
 
@@ -597,10 +834,20 @@ fn render_globe_tiles_pass(
 
                     let mut rgb = if let Some(img) = last_img {
                         let rgba = sample_tile_bilinear(img, last_n, last_tx, last_ty, mx, my);
+                        let mut base = [rgba[0], rgba[1], rgba[2]];
+                        if let Some(elev) = terrain_elev {
+                            let shade =
+                                elev.hillshade_multiplier_cached(mx, my, terrain, &mut dem_cache);
+                            if (shade - 1.0).abs() > 1e-4 {
+                                base[0] = (base[0] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                                base[1] = (base[1] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                                base[2] = (base[2] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+                            }
+                        }
                         if apply_style {
-                            apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
+                            apply_map_style_rgb(base, map_style, px, py)
                         } else {
-                            [rgba[0], rgba[1], rgba[2]]
+                            base
                         }
                     } else if atmo_enabled {
                         [strip[(px * 4) as usize], strip[(px * 4 + 1) as usize], strip[(px * 4 + 2) as usize]]
@@ -609,7 +856,7 @@ fn render_globe_tiles_pass(
                     };
 
                     if atmo_enabled {
-                        let ndotv = (-dir.dot(hit_p)).clamp(0.0, 1.0);
+                        let ndotv = (-dir.dot(normal)).clamp(0.0, 1.0);
                         let fresnel = (1.0 - ndotv).powi(3);
                         let rim = (fresnel * atmo_intensity * 0.55).clamp(0.0, 0.85);
                         if rim > 0.001 {

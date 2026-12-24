@@ -1,3 +1,4 @@
+use crate::terrain::ElevationField;
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -134,6 +135,7 @@ pub fn render_anchor_layers(
     time_s: f64,
     assets: &mut AnchorAssets,
     projection: ProjectionMode,
+    elevation: Option<&ElevationField>,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
@@ -142,6 +144,7 @@ pub fn render_anchor_layers(
     let globe_cam = (projection == ProjectionMode::Globe)
         .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
     let gc_ref = globe_cam.as_ref();
+    let elev_opt = elevation.filter(|e| !e.is_empty());
     let layers = &scene.layers;
 
     for layer in layers {
@@ -209,8 +212,14 @@ pub fn render_anchor_layers(
                 radius_px,
             } => {
                 let eff = apply_delta(override_anchor(anchor));
+                let ground_h_px =
+                    elev_opt.map_or(0.0, |e| e.ground_height_px(eff.lon, eff.lat, cam, gc_ref));
+                let draped = Anchor {
+                    height: eff.height + ground_h_px,
+                    ..eff
+                };
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &draped, None, w, h) {
                     let s = tx.scale * eff_scale_mul * zs * rs;
                     let r = (*radius_px * s).clamp(2.0, 256.0 * rs);
                     draw_shadow_and_stem(
@@ -219,6 +228,7 @@ pub fn render_anchor_layers(
                         cam,
                         vp,
                         &eff,
+                        ground_h_px,
                         (r * 1.15).max(5.0 * rs),
                         eff_opacity,
                         w,
@@ -281,8 +291,14 @@ pub fn render_anchor_layers(
                 style,
             } => {
                 let eff = apply_delta(override_anchor(anchor));
+                let ground_h_px =
+                    elev_opt.map_or(0.0, |e| e.ground_height_px(eff.lon, eff.lat, cam, gc_ref));
+                let draped = Anchor {
+                    height: eff.height + ground_h_px,
+                    ..eff
+                };
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &draped, None, w, h) {
                     let fs = style.font_size * tx.scale * eff_scale_mul * zs * rs;
                     // Real 3D fly-through feel: hide smoothly when zoomed too far out
                     // or when camera flies right through/past the floating label
@@ -303,6 +319,7 @@ pub fn render_anchor_layers(
                             cam,
                             vp,
                             &eff,
+                            ground_h_px,
                             shadow_rx,
                             alpha_mul,
                             w,
@@ -355,8 +372,15 @@ pub fn render_anchor_layers(
                 let (effective_anchor, heading) =
                     resolve_path_anchor(&eff_base, path_layer_id.as_deref(), layers, time_s);
                 let effective_anchor = apply_delta(effective_anchor);
+                let ground_h_px = elev_opt.map_or(0.0, |e| {
+                    e.ground_height_px(effective_anchor.lon, effective_anchor.lat, cam, gc_ref)
+                });
+                let draped = Anchor {
+                    height: effective_anchor.height + ground_h_px,
+                    ..effective_anchor
+                };
                 if let (Some(tx), Some(img)) = (
-                    project_anchor_dispatch(gc_ref, cam, &effective_anchor, heading, w, h),
+                    project_anchor_dispatch(gc_ref, cam, &draped, heading, w, h),
                     assets.load_image(path),
                 ) {
                     let dw = (*width_px * tx.scale * eff_scale_mul * zs * rs).max(1.0);
@@ -367,6 +391,7 @@ pub fn render_anchor_layers(
                         cam,
                         vp,
                         &effective_anchor,
+                        ground_h_px,
                         (dw * 0.45).clamp(8.0 * rs, 200.0 * rs),
                         eff_opacity,
                         w,
@@ -401,8 +426,14 @@ pub fn render_anchor_layers(
                 style,
             } => {
                 let eff = apply_delta(override_anchor(anchor));
+                let ground_h_px =
+                    elev_opt.map_or(0.0, |e| e.ground_height_px(eff.lon, eff.lat, cam, gc_ref));
+                let draped = Anchor {
+                    height: eff.height + ground_h_px,
+                    ..eff
+                };
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &eff, None, w, h) {
+                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &draped, None, w, h) {
                     let s = tx.scale * eff_scale_mul * zs * rs;
                     if s > 0.01 && s <= 12.0 * rs.max(1.0) {
                         draw_shadow_and_stem(
@@ -411,6 +442,7 @@ pub fn render_anchor_layers(
                             cam,
                             vp,
                             &eff,
+                            ground_h_px,
                             10.0 * s,
                             eff_opacity,
                             w,
@@ -456,6 +488,7 @@ fn draw_shadow_and_stem(
     cam: &CameraState,
     vp: glam::Mat4,
     anchor: &Anchor,
+    ground_h_px: f64,
     base_shadow_rx: f32,
     opacity: f32,
     w: f32,
@@ -466,10 +499,10 @@ fn draw_shadow_and_stem(
         return;
     }
     let ground_opt = if let Some(gc) = globe_cam {
-        gc.project_lonlat(anchor.lon, anchor.lat, 0.0)
+        gc.project_lonlat(anchor.lon, anchor.lat, ground_h_px)
     } else {
         let ground_world =
-            lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, 0.0, rs as f64);
+            lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, ground_h_px, rs as f64);
         project_world_point(vp, ground_world, w, h)
     };
     let Some((ground_pos, _)) = ground_opt else {
@@ -480,7 +513,7 @@ fn draw_shadow_and_stem(
         let height_factor = (1.0 - (anchor.height.max(0.0) as f32 / 600.0).min(0.45)).clamp(0.55, 1.0);
         let rx = (base_shadow_rx * height_factor).max(3.0 * rs);
         let ry_cos = if let Some(gc) = globe_cam {
-            gc.surface_ndotv(gc.lonlat_to_world(anchor.lon, anchor.lat, 0.0)) as f32
+            gc.surface_ndotv(gc.lonlat_to_world(anchor.lon, anchor.lat, ground_h_px)) as f32
         } else {
             (cam.pitch as f32).to_radians().cos()
         };
@@ -492,11 +525,12 @@ fn draw_shadow_and_stem(
     }
 
     if anchor.show_stem && anchor.height > 0.5 {
+        let top_h = ground_h_px + anchor.height;
         let top_opt = if let Some(gc) = globe_cam {
-            gc.project_lonlat(anchor.lon, anchor.lat, anchor.height)
+            gc.project_lonlat(anchor.lon, anchor.lat, top_h)
         } else {
             let top_world =
-                lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, anchor.height, rs as f64);
+                lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, top_h, rs as f64);
             project_world_point(vp, top_world, w, h)
         };
         if let Some((top_pos, _)) = top_opt {

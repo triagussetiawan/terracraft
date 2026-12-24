@@ -276,6 +276,51 @@ impl Default for GlobeAtmosphere {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TerrainSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub relief_3d: bool,
+    #[serde(default = "default_terrain_exaggeration")]
+    pub exaggeration: f32,
+    #[serde(default = "default_hillshade_strength")]
+    pub hillshade_strength: f32,
+    #[serde(default = "default_sun_azimuth")]
+    pub sun_azimuth_deg: f32,
+    #[serde(default = "default_sun_altitude")]
+    pub sun_altitude_deg: f32,
+}
+
+fn default_terrain_exaggeration() -> f32 {
+    1.8
+}
+
+fn default_hillshade_strength() -> f32 {
+    0.55
+}
+
+fn default_sun_azimuth() -> f32 {
+    315.0
+}
+
+fn default_sun_altitude() -> f32 {
+    35.0
+}
+
+impl Default for TerrainSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relief_3d: true,
+            exaggeration: default_terrain_exaggeration(),
+            hillshade_strength: default_hillshade_strength(),
+            sun_azimuth_deg: default_sun_azimuth(),
+            sun_altitude_deg: default_sun_altitude(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
     pub cache_limit_mb: u64,
@@ -290,6 +335,8 @@ pub struct ProjectSettings {
     pub projection: ProjectionMode,
     #[serde(default)]
     pub globe_atmosphere: GlobeAtmosphere,
+    #[serde(default)]
+    pub terrain: TerrainSettings,
 }
 
 impl Default for ProjectSettings {
@@ -303,6 +350,7 @@ impl Default for ProjectSettings {
             post_fx: PostFxSettings::default(),
             projection: ProjectionMode::default(),
             globe_atmosphere: GlobeAtmosphere::default(),
+            terrain: TerrainSettings::default(),
         }
     }
 }
@@ -1130,5 +1178,32 @@ mod tests {
         let rt_kf = roundtrip.scenes[0].camera_keyframes[0];
         assert_eq!(rt_kf.projection, Some(ProjectionMode::Globe));
         assert!((rt_kf.projection_blend_s - 0.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn legacy_project_json_without_terrain_defaults_disabled_and_roundtrips() {
+        let mut project = Project::default_portrait("Legacy Terrain Test");
+        let mut val = serde_json::to_value(&project).unwrap();
+        val["settings"].as_object_mut().unwrap().remove("terrain");
+
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        assert!(!parsed.settings.terrain.enabled);
+        assert!(parsed.settings.terrain.relief_3d);
+        assert!((parsed.settings.terrain.exaggeration - 1.8).abs() < 1e-6);
+        assert!((parsed.settings.terrain.hillshade_strength - 0.55).abs() < 1e-6);
+        assert!((parsed.settings.terrain.sun_azimuth_deg - 315.0).abs() < 1e-6);
+        assert!((parsed.settings.terrain.sun_altitude_deg - 35.0).abs() < 1e-6);
+
+        project.settings.terrain = TerrainSettings {
+            enabled: true,
+            relief_3d: false,
+            exaggeration: 3.25,
+            hillshade_strength: 0.8,
+            sun_azimuth_deg: 120.0,
+            sun_altitude_deg: 50.0,
+        };
+        let json = serde_json::to_string(&project).unwrap();
+        let rt: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt.settings.terrain, project.settings.terrain);
     }
 }

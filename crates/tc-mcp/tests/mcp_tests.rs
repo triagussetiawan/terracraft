@@ -1157,3 +1157,65 @@ fn add_camera_keyframe_per_keyframe_projection_roundtrips_and_renders_crossfade(
     let png_bytes = std::fs::read(&png_path).expect("crossfade PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn set_project_settings_supports_terrain_summary_and_renders_png() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("trn01_proj.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "title": "TRN-01 MCP", "aspect": "16:9" }),
+    );
+    assert!(!is_err);
+
+    let (is_err, res) = call_tool(
+        &ctx,
+        2,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "terrain": {
+                "enabled": true,
+                "relief_3d": true,
+                "exaggeration": 2.5,
+                "hillshade_strength": 0.7,
+                "sun_azimuth_deg": 300.0,
+                "sun_altitude_deg": 40.0
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings terrain failed: {res}");
+
+    let (is_err, summary) = call_tool(&ctx, 3, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    assert_eq!(summary["terrain"]["enabled"], true);
+    assert_eq!(summary["terrain"]["relief_3d"], true);
+    assert!((summary["terrain"]["exaggeration"].as_f64().unwrap() - 2.5).abs() < 1e-5);
+    assert!((summary["terrain"]["hillshade_strength"].as_f64().unwrap() - 0.7).abs() < 1e-5);
+    assert!((summary["terrain"]["sun_azimuth_deg"].as_f64().unwrap() - 300.0).abs() < 1e-5);
+    assert!((summary["terrain"]["sun_altitude_deg"].as_f64().unwrap() - 40.0).abs() < 1e-5);
+    assert_eq!(summary["settings"]["terrain"]["enabled"], true);
+
+    let png_path = tmp.path().join("terrain_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        4,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 0.0,
+            "output_png": png_path.to_string_lossy(),
+            "width": 160,
+            "height": 90,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "terrain render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("terrain PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

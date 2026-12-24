@@ -5,7 +5,7 @@ use tc_anim::camera::CameraState;
 use tc_core::project::{
     Anchor, BackgroundMode, CalloutPreset, CalloutStyle, GlobeAtmosphere, Layer, LayerGroup,
     LayerKeyframe, LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle,
-    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleStyle, TextStyle,
+    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleStyle, TerrainSettings, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -13,9 +13,10 @@ use tc_render::anchor_pass::{
 };
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
+use tc_render::terrain::{encode_terrarium_rgb, is_3d_relief_active, ElevationField};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
 use tc_render::vector_pass::{filter_polygon_rings, render_vector_layers};
-use tc_tiles::basemap::basemap_by_id;
+use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::TileManager;
 use tc_tiles::frustum::{frustum_ray_mercator, parent_tile, visible_tiles_for_frustum};
@@ -91,6 +92,7 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             0.0,
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
+            &TerrainSettings::default(),
             cfg,
         )
         .expect("render rgba");
@@ -134,6 +136,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             0.0,
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
+            &TerrainSettings::default(),
             cfg,
         )
         .expect("base render");
@@ -156,6 +159,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             0.0,
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
+            &TerrainSettings::default(),
             cfg,
         )
         .expect("dim render");
@@ -270,6 +274,9 @@ fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
         &MapStyle::default(),
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
 
@@ -346,6 +353,9 @@ fn polar_outside_mercator_preserves_solid_background_and_fades_edge() {
         &MapStyle::default(),
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
 
@@ -402,6 +412,9 @@ fn polar_outside_mercator_preserves_vertical_gradient_background() {
         &MapStyle::default(),
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
 
@@ -465,6 +478,9 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         &MapStyle::default(),
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
     let left = px_rgb(&pixmap, 4, 40);
@@ -488,6 +504,9 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         &MapStyle::default(),
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
     assert_eq!(px_rgb(&pixmap, 20, 40), [77, 88, 99]);
@@ -588,6 +607,9 @@ fn render_tiles_pass_styles_tiles_without_tinting_background() {
         &style,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
 
@@ -711,7 +733,7 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
         );
         let mut scene = Scene::default_indonesia("Archipelago Test");
         scene.layers.push(layer);
-        render_vector_layers(&mut pixmap, &cam, &scene, 0.0, ProjectionMode::Mercator);
+        render_vector_layers(&mut pixmap, &cam, &scene, 0.0, ProjectionMode::Mercator, None);
         pixmap
     };
 
@@ -783,12 +805,12 @@ fn render_vector_layers_hides_polygon_when_group_hidden() {
     };
 
     let mut hidden_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
+    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
     assert!(hidden_pm.data().iter().all(|&b| b == 0));
 
     scene.groups[0].visible = true;
     let mut visible_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
+    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
     assert!(visible_pm.data().iter().any(|&b| b > 200));
 }
 
@@ -920,13 +942,13 @@ fn vector_fade_in_skips_at_start_and_scales_alpha_midway() {
     scene.layers[0].fade_in_s = 2.0;
 
     let mut start_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut start_pm, &cam, &scene, 1.0, ProjectionMode::Mercator);
+    render_vector_layers(&mut start_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
     assert!(start_pm.data().iter().all(|&b| b == 0));
 
     let mut mid_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0, ProjectionMode::Mercator);
+    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0, ProjectionMode::Mercator, None);
     let mut full_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut full_pm, &cam, &scene, 5.0, ProjectionMode::Mercator);
+    render_vector_layers(&mut full_pm, &cam, &scene, 5.0, ProjectionMode::Mercator, None);
 
     let mid_sum: u64 = mid_pm.data().iter().map(|&b| b as u64).sum();
     let full_sum: u64 = full_pm.data().iter().map(|&b| b as u64).sum();
@@ -968,11 +990,11 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
     let mut assets = AnchorAssets::new();
 
     let mut zero_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator);
+    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None);
     assert!(zero_pm.data().iter().all(|&b| b == 0));
 
     let mut full_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator);
+    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
     assert!(full_pm.data().iter().any(|&b| b > 200));
 
     // Compare against no-shadow/no-stem to confirm shadow & stem draw extra pixels.
@@ -982,7 +1004,7 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
         a.show_stem = false;
     }
     let mut plain_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator);
+    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
     let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
@@ -1056,14 +1078,14 @@ fn callout_presets_render_pixels_and_respect_fade() {
         scene.layers.push(layer);
 
         let mut faded = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator);
+        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None);
         assert!(
             faded.data().iter().all(|&b| b == 0),
             "expected no pixels at fade-in start for {preset:?}"
         );
 
         let mut visible = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator);
+        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
         let nz = visible.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(
             nz > 100,
@@ -1146,6 +1168,9 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
             &style,
             ProjectionMode::Mercator,
             &GlobeAtmosphere::default(),
+            &TerrainSettings::default(),
+            None,
+            false,
             &mut bg_cache,
         );
         render_tiles_pass(
@@ -1159,6 +1184,9 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
             &style,
             ProjectionMode::Mercator,
             &GlobeAtmosphere::default(),
+            &TerrainSettings::default(),
+            None,
+            false,
             &mut bg_cache,
         );
         assert_eq!(pm1.data(), pm2.data(), "render_tiles_pass must be deterministic (draft={draft})");
@@ -1337,6 +1365,9 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         &MapStyle::default(),
         ProjectionMode::Globe,
         &atmo,
+        &TerrainSettings::default(),
+        None,
+        false,
         &mut bg_cache,
     );
 
@@ -1379,7 +1410,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_anti = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe);
+    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe, None);
     assert!(
         pm_anti.data().iter().all(|&b| b == 0),
         "antipode pin must be completely culled"
@@ -1406,7 +1437,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_front = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe);
+    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe, None);
     let fc = px_rgb(&pm_front, w / 2, h / 2);
     assert!(fc[0] > 200 && fc[1] < 80, "front pin must render red at center, got {fc:?}");
 }
@@ -1477,6 +1508,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         0.0,
         ProjectionBlend::single(ProjectionMode::Mercator),
         &atmo,
+        &TerrainSettings::default(),
         cfg,
     );
     let pm_globe = renderer.compose_pixmap(
@@ -1495,6 +1527,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         0.0,
         ProjectionBlend::single(ProjectionMode::Globe),
         &atmo,
+        &TerrainSettings::default(),
         cfg,
     );
     let pm_mid = renderer.compose_pixmap(
@@ -1517,6 +1550,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
             blend: 0.5,
         },
         &atmo,
+        &TerrainSettings::default(),
         cfg,
     );
 
@@ -1537,4 +1571,280 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         }
     }
     assert!(found_diff, "expected at least one pixel differing between Mercator and Globe");
+}
+
+fn make_dem_png(elev_fn: impl Fn(u32, u32) -> f32) -> Vec<u8> {
+    let mut img = RgbaImage::new(256, 256);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            img.put_pixel(x, y, Rgba(encode_terrarium_rgb(elev_fn(x, y))));
+        }
+    }
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .expect("encode dem png");
+    buf
+}
+
+fn make_dem_image(elev_fn: impl Fn(u32, u32) -> f32) -> std::sync::Arc<RgbaImage> {
+    let mut img = RgbaImage::new(256, 256);
+    for y in 0..256u32 {
+        for x in 0..256u32 {
+            img.put_pixel(x, y, Rgba(encode_terrarium_rgb(elev_fn(x, y))));
+        }
+    }
+    std::sync::Arc::new(img)
+}
+
+#[test]
+fn terrain_hillshade_neutral_on_flat_and_directional_on_cone() {
+    use std::collections::HashMap;
+    use tc_tiles::frustum::TileCoord;
+
+    let settings = TerrainSettings {
+        enabled: true,
+        relief_3d: true,
+        exaggeration: 2.0,
+        hillshade_strength: 0.7,
+        sun_azimuth_deg: 315.0, // NW light
+        sun_altitude_deg: 35.0,
+    };
+
+    // Flat plane at 500 m -> exact 1.0 multiplier across all pixels
+    let mut flat_tiles = HashMap::new();
+    flat_tiles.insert(TileCoord { z: 8, x: 128, y: 128 }, make_dem_image(|_, _| 500.0));
+    let flat_field = ElevationField::from_tiles(flat_tiles, 8, settings.exaggeration);
+    let n = (1u32 << 8) as f64;
+    let mx_c = (128.0 + 0.5) / n;
+    let my_c = (128.0 + 0.5) / n;
+    let s_flat = flat_field.hillshade_multiplier(mx_c, my_c, &settings);
+    assert!((s_flat - 1.0).abs() < 1e-4, "flat ground must be neutral 1.0, got {s_flat}");
+
+    // Sloped cone centered in tile (128, 128): NW flank faces sun (> 1.0), SE flank shadowed (< 1.0)
+    let mut cone_tiles = HashMap::new();
+    cone_tiles.insert(
+        TileCoord { z: 8, x: 128, y: 128 },
+        make_dem_image(|x, y| {
+            let dx = x as f32 - 128.0;
+            let dy = y as f32 - 128.0;
+            (6000.0 - dx.hypot(dy) * 70.0).max(0.0)
+        }),
+    );
+    let cone_field = ElevationField::from_tiles(cone_tiles, 8, settings.exaggeration);
+    let mx_nw = (128.0 + 96.0 / 255.0) / n;
+    let my_nw = (128.0 + 96.0 / 255.0) / n;
+    let mx_se = (128.0 + 160.0 / 255.0) / n;
+    let my_se = (128.0 + 160.0 / 255.0) / n;
+    let s_nw = cone_field.hillshade_multiplier(mx_nw, my_nw, &settings);
+    let s_se = cone_field.hillshade_multiplier(mx_se, my_se, &settings);
+    assert!(s_nw > 1.0, "NW sun-facing flank should be > 1.0, got {s_nw}");
+    assert!(s_se < 1.0, "SE shadowed flank should be < 1.0, got {s_se}");
+}
+
+#[test]
+fn terrain_ray_march_flat_and_globe_displace_peak_and_disabled_is_identical() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 16 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+
+    let cam = CameraState {
+        lon: 86.92,
+        lat: 27.98,
+        zoom: 9.0,
+        pitch: 45.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let w = 128u32;
+    let h = 128u32;
+    let gray_png = make_solid_png([140, 140, 140, 255]);
+    // Put a bright green patch at the peak center tile (z=9) and seed z=0..9 visual tiles
+    let frustum_flat = frustum_for_camera(&cam, w, h, bm.max_zoom, ProjectionMode::Mercator);
+    for c in visible_tiles_for_frustum(&frustum_flat) {
+        cache.put(bm.id, c, &gray_png).expect("seed visual");
+    }
+    let frustum_globe = frustum_for_camera(&cam, w, h, bm.max_zoom, ProjectionMode::Globe);
+    for c in visible_tiles_for_frustum(&frustum_globe) {
+        cache.put(bm.id, c, &gray_png).expect("seed visual globe");
+    }
+    // Seed a steep synthetic mountain DEM covering the viewport
+    let dem_png = make_dem_png(|x, y| {
+        let dx = x as f32 - 128.0;
+        let dy = y as f32 - 128.0;
+        (8500.0 - dx.hypot(dy) * 140.0).max(0.0)
+    });
+    for c in tc_render::terrain::dem_tiles_for_frustum(&frustum_flat) {
+        cache.put(TERRARIUM_ELEVATION.id, c, &dem_png).expect("seed dem flat");
+    }
+    for c in tc_render::terrain::dem_tiles_for_frustum(&frustum_globe) {
+        cache.put(TERRARIUM_ELEVATION.id, c, &dem_png).expect("seed dem globe");
+    }
+
+    let tiles = TileManager::new(cache, 1);
+    let bg = MapBackground::default();
+    let disabled = TerrainSettings::default();
+    assert!(!disabled.enabled);
+    assert!(is_3d_relief_active(
+        &TerrainSettings { enabled: true, ..disabled.clone() },
+        &cam,
+        false
+    ));
+    assert!(!is_3d_relief_active(
+        &TerrainSettings { enabled: true, ..disabled.clone() },
+        &cam,
+        true
+    ));
+
+    let enabled = TerrainSettings {
+        enabled: true,
+        relief_3d: true,
+        exaggeration: 4.0,
+        hillshade_strength: 0.7,
+        sun_azimuth_deg: 315.0,
+        sun_altitude_deg: 35.0,
+    };
+
+    for proj in [ProjectionMode::Mercator, ProjectionMode::Globe] {
+        let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom, proj);
+        let elev = ElevationField::load_for_frustum(&frustum, &tiles, None, enabled.exaggeration);
+        assert!(!elev.is_empty(), "expected loaded DEM for {proj:?}");
+
+        let mut bg_cache = BackgroundCache::default();
+        let mut pm_off_a = Pixmap::new(w, h).unwrap();
+        let mut pm_off_b = Pixmap::new(w, h).unwrap();
+        render_tiles_pass(
+            &mut pm_off_a,
+            &cam,
+            bm,
+            &tiles,
+            None,
+            false,
+            &bg,
+            &MapStyle::default(),
+            proj,
+            &GlobeAtmosphere::default(),
+            &disabled,
+            None,
+            false,
+            &mut bg_cache,
+        );
+        render_tiles_pass(
+            &mut pm_off_b,
+            &cam,
+            bm,
+            &tiles,
+            None,
+            false,
+            &bg,
+            &MapStyle::default(),
+            proj,
+            &GlobeAtmosphere::default(),
+            &disabled,
+            Some(&elev),
+            false,
+            &mut bg_cache,
+        );
+        assert_eq!(pm_off_a.data(), pm_off_b.data(), "disabled terrain must not change output");
+
+        let mut pm_on = Pixmap::new(w, h).unwrap();
+        render_tiles_pass(
+            &mut pm_on,
+            &cam,
+            bm,
+            &tiles,
+            None,
+            false,
+            &bg,
+            &MapStyle::default(),
+            proj,
+            &GlobeAtmosphere::default(),
+            &enabled,
+            Some(&elev),
+            true,
+            &mut bg_cache,
+        );
+        assert_ne!(
+            pm_on.data(),
+            pm_off_a.data(),
+            "enabled 3D relief terrain must visibly shade and displace pixels for {proj:?}"
+        );
+    }
+}
+
+#[test]
+fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
+    use std::collections::HashMap;
+    use tc_tiles::frustum::TileCoord;
+
+    let cam = CameraState {
+        lon: 86.92,
+        lat: 27.98,
+        zoom: 10.0,
+        pitch: 45.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let (mx, my) = lonlat_to_mercator(cam.lon, cam.lat);
+    let n = (1u32 << 9) as f64;
+    let tx = (mx * n).floor() as u32;
+    let ty = (my * n).floor() as u32;
+    let mut tiles_map = HashMap::new();
+    tiles_map.insert(TileCoord { z: 9, x: tx, y: ty }, make_dem_image(|_, _| 5000.0));
+    let elev = ElevationField::from_tiles(tiles_map, 9, 1.8);
+
+    let mut scene = Scene::default_indonesia("Anchor Drape");
+    scene.layers.push(Layer::new(
+        "Summit Pin",
+        10.0,
+        LayerKind::Pin {
+            label: "".into(),
+            anchor: Anchor {
+                lon: cam.lon,
+                lat: cam.lat,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            color: [255, 40, 40, 255],
+            radius_px: 5.0,
+        },
+    ));
+
+    let centroid_y = |pm: &Pixmap| -> f32 {
+        let w = pm.width();
+        let h = pm.height();
+        let mut sum_y = 0.0_f64;
+        let mut count = 0.0_f64;
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                let d = pm.data();
+                if d[idx] > 200 && d[idx + 1] < 80 {
+                    sum_y += y as f64;
+                    count += 1.0;
+                }
+            }
+        }
+        assert!(count > 0.0, "expected red pin pixels");
+        (sum_y / count) as f32
+    };
+
+    let mut assets = AnchorAssets::new();
+    for proj in [ProjectionMode::Mercator, ProjectionMode::Globe] {
+        let mut pm_flat = Pixmap::new(256, 256).unwrap();
+        let mut pm_draped = Pixmap::new(256, 256).unwrap();
+        render_anchor_layers(&mut pm_flat, &cam, &scene, 0.0, &mut assets, proj, None);
+        render_anchor_layers(&mut pm_draped, &cam, &scene, 0.0, &mut assets, proj, Some(&elev));
+        let y_flat = centroid_y(&pm_flat);
+        let y_draped = centroid_y(&pm_draped);
+        assert!(
+            y_draped < y_flat - 5.0,
+            "draped anchor over 5000m peak must project higher (smaller sy) for {proj:?}: flat={y_flat}, draped={y_draped}"
+        );
+    }
 }

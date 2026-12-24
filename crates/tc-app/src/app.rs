@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
-use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, project_anchor_globe};
+use tc_anim::anchor::{
+    evaluate_layer_keyframe, project_anchor, project_anchor_globe, GlobeCamera,
+};
 use tc_anim::camera::{evaluate_projection, evaluate_scene_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::preset::{load_presets_from_dir, save_preset_to_dir, StylePreset};
@@ -35,8 +37,9 @@ use tc_geo::projection::wrap_lon;
 use tc_geo::search::{SearchClient, SearchResult};
 use tc_render::anchor_pass::resolve_parent_delta;
 use tc_render::scene::{RenderConfig, SceneRenderer};
+use tc_render::terrain::{dem_tiles_for_visual_coords, is_3d_relief_active};
 use tc_render::tiles_pass::frustum_for_camera;
-use tc_tiles::basemap::basemap_by_id;
+use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
@@ -78,6 +81,7 @@ pub struct TerraCraftApp {
     pub map_style_drag_undo_snapshot: Option<Project>,
     pub post_fx_drag_undo_snapshot: Option<Project>,
     pub globe_atmo_drag_undo_snapshot: Option<Project>,
+    pub terrain_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
     pub orbit_angle_deg: f64,
@@ -200,6 +204,7 @@ impl TerraCraftApp {
             map_style_drag_undo_snapshot: None,
             post_fx_drag_undo_snapshot: None,
             globe_atmo_drag_undo_snapshot: None,
+            terrain_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
             orbit_angle_deg: 180.0,
@@ -719,6 +724,8 @@ impl TerraCraftApp {
                 self.selected_audio_idx = None;
                 self.selected_subtitle_idx = None;
                 self.subtitle_drag_undo_snapshot = None;
+                self.globe_atmo_drag_undo_snapshot = None;
+                self.terrain_drag_undo_snapshot = None;
                 self.timeline_zoom = 1.0;
                 self.timeline_scroll_s = 0.0;
                 self.timeline_drag_layer_idx = None;
@@ -868,7 +875,23 @@ impl TerraCraftApp {
             basemap.max_zoom,
             self.project.settings.projection,
         );
-        let total = unique.len() as u64;
+        let terrain_enabled = self.project.settings.terrain.enabled;
+        let dem_unique: Vec<TileCoord> = if terrain_enabled {
+            let mut set: HashSet<TileCoord> = HashSet::new();
+            for coord in dem_tiles_for_visual_coords(&unique) {
+                set.insert(coord);
+                for parent in parent_tiles(coord, 1) {
+                    set.insert(parent);
+                }
+            }
+            let mut v: Vec<TileCoord> = set.into_iter().collect();
+            v.sort_by_key(|c| (c.z, c.y, c.x));
+            v
+        } else {
+            Vec::new()
+        };
+        let visual_total = unique.len() as u64;
+        let total = visual_total + dem_unique.len() as u64;
         if total == 0 {
             self.status_msg = "No corridor tiles to cache".into();
             return;
@@ -886,18 +909,33 @@ impl TerraCraftApp {
         self.status_msg = format!("Pre-caching 0 / {total} tiles...");
 
         self.rt.spawn(async move {
-            let missing = tiles
+            let mut missing = tiles
                 .ensure_tiles_concurrent(
                     basemap,
                     &unique,
                     Duration::from_secs(6),
                     DEFAULT_FETCH_PARALLELISM,
                     Some(&cancel),
-                    |done, tot| {
-                        *progress.lock().unwrap() = (done as u64, tot as u64);
+                    |done, _tot| {
+                        *progress.lock().unwrap() = (done as u64, total);
                     },
                 )
                 .await;
+            if !dem_unique.is_empty() && !cancel.load(Ordering::Relaxed) {
+                let dem_missing = tiles
+                    .ensure_tiles_concurrent(
+                        &TERRARIUM_ELEVATION,
+                        &dem_unique,
+                        Duration::from_secs(6),
+                        DEFAULT_FETCH_PARALLELISM,
+                        Some(&cancel),
+                        |done, _tot| {
+                            *progress.lock().unwrap() = (visual_total + done as u64, total);
+                        },
+                    )
+                    .await;
+                missing.extend(dem_missing);
+            }
             let (done, _) = *progress.lock().unwrap();
             let msg = if cancel.load(Ordering::Relaxed) {
                 format!("Tile pre-cache cancelled ({done}/{total} tiles)")
@@ -1643,6 +1681,15 @@ impl eframe::App for TerraCraftApp {
                 self.playhead_s,
             );
             let projection = projection_blend.dominant();
+            let cached_elev = self.renderer.last_elevation();
+            let drape_elev = is_3d_relief_active(
+                &self.project.settings.terrain,
+                &cam,
+                self.project.settings.draft_preview,
+            )
+            .then_some(cached_elev.as_deref())
+            .flatten()
+            .filter(|e| !e.is_empty());
 
             // Compute screen-space anchored element hit-test helper
             let hit_test_anchors = |pos: egui::Pos2, app: &TerraCraftApp, cam: &CameraState| {
@@ -1650,6 +1697,8 @@ impl eframe::App for TerraCraftApp {
                     .active_scene_idx
                     .min(app.project.scenes.len().saturating_sub(1));
                 let scene = &app.project.scenes[scene_idx];
+                let gc_opt = (projection == ProjectionMode::Globe)
+                    .then(|| GlobeCamera::from_camera(cam, vw as f64, vh as f64));
                 let mut hit: Option<(usize, f32)> = None;
                 for (i, layer) in scene.layers.iter().enumerate() {
                     if !scene.is_layer_effectively_visible(layer)
@@ -1682,6 +1731,9 @@ impl eframe::App for TerraCraftApp {
                     eff.lon = wrap_lon(eff.lon + delta.0);
                     eff.lat += delta.1;
                     eff.height += delta.2;
+                    if let Some(elev) = drape_elev {
+                        eff.height += elev.ground_height_px(eff.lon, eff.lat, cam, gc_opt.as_ref());
+                    }
                     if let Some(tx) = if projection == ProjectionMode::Globe {
                         project_anchor_globe(cam, &eff, None, vw, vh)
                     } else {
@@ -1730,6 +1782,7 @@ impl eframe::App for TerraCraftApp {
                                     nodes,
                                     self.active_vertex_idx,
                                     projection,
+                                    drape_elev,
                                 );
                             }
                             if hovered_vertex_target.is_none() {
@@ -1754,6 +1807,7 @@ impl eframe::App for TerraCraftApp {
                                     nodes,
                                     self.active_vertex_idx,
                                     projection,
+                                    drape_elev,
                                 )
                             {
                                 let min_nodes = if *closed { 3 } else { 2 };
@@ -1795,6 +1849,7 @@ impl eframe::App for TerraCraftApp {
                                     nodes,
                                     self.active_vertex_idx,
                                     projection,
+                                    drape_elev,
                                 ) {
                                     self.active_vertex_idx = Some(target.node_index());
                                     self.dragging_vertex = Some(target);
@@ -1959,6 +2014,7 @@ impl eframe::App for TerraCraftApp {
                                     rect,
                                     &cam,
                                     projection,
+                                    drape_elev,
                                 ) {
                                     if first_sp.distance(pos) <= CLOSE_POLYGON_RADIUS_PX {
                                         pen_close_hover = true;
@@ -1974,6 +2030,7 @@ impl eframe::App for TerraCraftApp {
                                     &self.draft_nodes,
                                     active_idx,
                                     projection,
+                                    drape_elev,
                                 );
                             }
                             if response.hovered() {
@@ -2094,10 +2151,20 @@ impl eframe::App for TerraCraftApp {
                     }
                 }
             }
-            // Use stride-2 tile sampling only during live playback crossfades so dual-pass
-            // stays fast without flickering vignette, grain, subtitles, or watermark.
-            let tile_draft =
-                cfg.draft || (self.playing && projection_blend.is_blending());
+            // Use stride-2 tile sampling during live playback crossfades or active motion
+            // with 3D Terrain enabled so silhouettes stay visible without stalling or flickering overlays.
+            let active_motion = self.playing
+                || orbit_zoom.any()
+                || self.dragging_vertex.is_some()
+                || self.dragging_layer_idx.is_some()
+                || self.pen_dragging_node.is_some()
+                || self.pen_drag_target.is_some()
+                || response.dragged_by(egui::PointerButton::Primary)
+                || response.dragged_by(egui::PointerButton::Secondary)
+                || response.dragged_by(egui::PointerButton::Middle);
+            let tile_draft = cfg.draft
+                || (self.playing && projection_blend.is_blending())
+                || (active_motion && self.project.settings.terrain.enabled);
             let pixmap = self.renderer.compose_pixmap_tile_draft(
                 scene,
                 self.playhead_s,
@@ -2114,9 +2181,19 @@ impl eframe::App for TerraCraftApp {
                 global_subtitle_t,
                 projection_blend,
                 atmosphere,
+                &self.project.settings.terrain,
                 cfg,
                 tile_draft,
             );
+            let overlay_elev = self.renderer.last_elevation();
+            let overlay_drape = is_3d_relief_active(
+                &self.project.settings.terrain,
+                &cam,
+                cfg.draft,
+            )
+            .then_some(overlay_elev.as_deref())
+            .flatten()
+            .filter(|e| !e.is_empty());
 
             let color_img = egui::ColorImage::from_rgba_unmultiplied(
                 [pixmap.width() as usize, pixmap.height() as usize],
@@ -2164,6 +2241,7 @@ impl eframe::App for TerraCraftApp {
                         pen_hover_target.or(self.pen_drag_target),
                         pen_close_hover,
                         projection,
+                        overlay_drape,
                     );
                 } else {
                     // Draw editable vertex dots & Bezier handles for selected manual Route/Polygon
@@ -2176,6 +2254,7 @@ impl eframe::App for TerraCraftApp {
                             self.active_vertex_idx,
                             hovered_vertex_target.or(self.dragging_vertex),
                             projection,
+                            overlay_drape,
                         );
                     }
 
@@ -2205,6 +2284,16 @@ impl eframe::App for TerraCraftApp {
                                 eff.lon = wrap_lon(eff.lon + delta.0);
                                 eff.lat += delta.1;
                                 eff.height += delta.2;
+                                if let Some(elev) = overlay_drape {
+                                    let gc_opt = (projection == ProjectionMode::Globe)
+                                        .then(|| GlobeCamera::from_camera(&cam, vw as f64, vh as f64));
+                                    eff.height += elev.ground_height_px(
+                                        eff.lon,
+                                        eff.lat,
+                                        &cam,
+                                        gc_opt.as_ref(),
+                                    );
+                                }
                                 if let Some(tx) = if projection == ProjectionMode::Globe {
                                     project_anchor_globe(&cam, &eff, None, vw, vh)
                                 } else {

@@ -2,12 +2,15 @@ use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
 use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
 use crate::postfx_pass::{render_vignette_and_grain_pass, render_watermark_pass};
 use crate::subtitle_pass::render_subtitles_pass;
-use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
+use crate::terrain::{is_3d_relief_active, ElevationField};
+use crate::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use rayon::prelude::*;
+use std::sync::Arc;
 use tc_anim::camera::{CameraState, ProjectionBlend};
 use tc_core::project::{
     GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, Scene, SubtitleCue, SubtitleStyle,
+    TerrainSettings,
 };
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
@@ -71,6 +74,7 @@ pub struct CpuFrameRenderer {
     assets: AnchorAssets,
     bg_cache: BackgroundCache,
     scratch_pixmap: Option<Pixmap>,
+    last_elevation: Option<Arc<ElevationField>>,
 }
 
 impl Default for CpuFrameRenderer {
@@ -85,7 +89,13 @@ impl CpuFrameRenderer {
             assets: AnchorAssets::new(),
             bg_cache: BackgroundCache::default(),
             scratch_pixmap: None,
+            last_elevation: None,
         }
+    }
+
+    /// Last rendered `ElevationField` (present only when `terrain.enabled == true`).
+    pub fn last_elevation(&self) -> Option<Arc<ElevationField>> {
+        self.last_elevation.clone()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -106,6 +116,7 @@ impl CpuFrameRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
     ) -> Pixmap {
         self.compose_pixmap_tile_draft(
@@ -124,14 +135,15 @@ impl CpuFrameRenderer {
             subtitle_time_s,
             projection,
             atmosphere,
+            terrain,
             cfg,
             cfg.draft,
         )
     }
 
     /// Same as `compose_pixmap`, but allows using `stride = 2` (`tile_draft = true`) strictly on
-    /// the tile passes (e.g. during live playback crossfades) while keeping `vignette`, `grain`,
-    /// `subtitles`, and `watermark` matched to `cfg.draft` so overlays never flicker.
+    /// the tile passes (e.g. during live playback crossfades or dragging) while keeping `vignette`,
+    /// `grain`, `subtitles`, and `watermark` matched to `cfg.draft` so overlays never flicker.
     #[allow(clippy::too_many_arguments)]
     pub fn compose_pixmap_tile_draft(
         &mut self,
@@ -150,6 +162,7 @@ impl CpuFrameRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
         tile_draft: bool,
     ) -> Pixmap {
@@ -157,8 +170,45 @@ impl CpuFrameRenderer {
         let h = cfg.height.max(1);
         let mut pixmap = Pixmap::new(w, h).expect("pixmap");
         let a = projection.blend.clamp(0.0, 1.0);
-        if projection.from == projection.to || a <= 1e-4 {
-            let mode = projection.from;
+        let blending = projection.from != projection.to && a > 1e-4 && a < 1.0 - 1e-4;
+
+        let elev_arc = if terrain.enabled {
+            let frustums = if blending {
+                vec![
+                    frustum_for_camera(cam, w, h, basemap.max_zoom, projection.from),
+                    frustum_for_camera(cam, w, h, basemap.max_zoom, projection.to),
+                ]
+            } else {
+                let mode = if a >= 1.0 - 1e-4 {
+                    projection.to
+                } else {
+                    projection.from
+                };
+                vec![frustum_for_camera(cam, w, h, basemap.max_zoom, mode)]
+            };
+            let field = Arc::new(ElevationField::load_for_frustums(
+                &frustums,
+                tiles,
+                rt,
+                terrain.exaggeration,
+            ));
+            self.last_elevation = Some(field.clone());
+            Some(field)
+        } else {
+            self.last_elevation = None;
+            None
+        };
+        let elev_ref = elev_arc.as_deref();
+        let relief_active =
+            is_3d_relief_active(terrain, cam, cfg.draft) && elev_ref.is_some_and(|e| !e.is_empty());
+        let drape_elev = relief_active.then_some(elev_ref).flatten();
+
+        if !blending {
+            let mode = if a >= 1.0 - 1e-4 {
+                projection.to
+            } else {
+                projection.from
+            };
             render_tiles_pass(
                 &mut pixmap,
                 cam,
@@ -170,27 +220,21 @@ impl CpuFrameRenderer {
                 map_style,
                 mode,
                 atmosphere,
+                terrain,
+                elev_ref,
+                relief_active,
                 &mut self.bg_cache,
             );
-            render_vector_layers(&mut pixmap, cam, scene, time_s, mode);
-            render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, mode);
-        } else if a >= 1.0 - 1e-4 {
-            let mode = projection.to;
-            render_tiles_pass(
+            render_vector_layers(&mut pixmap, cam, scene, time_s, mode, drape_elev);
+            render_anchor_layers(
                 &mut pixmap,
                 cam,
-                basemap,
-                tiles,
-                rt,
-                tile_draft,
-                background,
-                map_style,
+                scene,
+                time_s,
+                &mut self.assets,
                 mode,
-                atmosphere,
-                &mut self.bg_cache,
+                drape_elev,
             );
-            render_vector_layers(&mut pixmap, cam, scene, time_s, mode);
-            render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, mode);
         } else {
             render_tiles_pass(
                 &mut pixmap,
@@ -203,9 +247,12 @@ impl CpuFrameRenderer {
                 map_style,
                 projection.from,
                 atmosphere,
+                terrain,
+                elev_ref,
+                relief_active,
                 &mut self.bg_cache,
             );
-            render_vector_layers(&mut pixmap, cam, scene, time_s, projection.from);
+            render_vector_layers(&mut pixmap, cam, scene, time_s, projection.from, drape_elev);
             render_anchor_layers(
                 &mut pixmap,
                 cam,
@@ -213,6 +260,7 @@ impl CpuFrameRenderer {
                 time_s,
                 &mut self.assets,
                 projection.from,
+                drape_elev,
             );
 
             let mut pixmap_to = self
@@ -231,9 +279,19 @@ impl CpuFrameRenderer {
                 map_style,
                 projection.to,
                 atmosphere,
+                terrain,
+                elev_ref,
+                relief_active,
                 &mut self.bg_cache,
             );
-            render_vector_layers(&mut pixmap_to, cam, scene, time_s, projection.to);
+            render_vector_layers(
+                &mut pixmap_to,
+                cam,
+                scene,
+                time_s,
+                projection.to,
+                drape_elev,
+            );
             render_anchor_layers(
                 &mut pixmap_to,
                 cam,
@@ -241,6 +299,7 @@ impl CpuFrameRenderer {
                 time_s,
                 &mut self.assets,
                 projection.to,
+                drape_elev,
             );
 
             blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
@@ -269,6 +328,7 @@ impl CpuFrameRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
     ) -> Vec<u8> {
         let pixmap = self.compose_pixmap(
@@ -287,6 +347,7 @@ impl CpuFrameRenderer {
             subtitle_time_s,
             projection,
             atmosphere,
+            terrain,
             cfg,
         );
         pixmap.data().to_vec()
@@ -377,6 +438,10 @@ impl SceneRenderer {
         }
     }
 
+    pub fn last_elevation(&self) -> Option<Arc<ElevationField>> {
+        self.cpu.last_elevation()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn compose_pixmap(
         &mut self,
@@ -395,6 +460,7 @@ impl SceneRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
     ) -> Pixmap {
         self.cpu.compose_pixmap(
@@ -413,6 +479,7 @@ impl SceneRenderer {
             subtitle_time_s,
             projection,
             atmosphere,
+            terrain,
             cfg,
         )
     }
@@ -435,6 +502,7 @@ impl SceneRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
         tile_draft: bool,
     ) -> Pixmap {
@@ -454,6 +522,7 @@ impl SceneRenderer {
             subtitle_time_s,
             projection,
             atmosphere,
+            terrain,
             cfg,
             tile_draft,
         )
@@ -566,6 +635,7 @@ impl SceneRenderer {
         subtitle_time_s: f64,
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
+        terrain: &TerrainSettings,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
         let pixmap = self.compose_pixmap(
@@ -584,6 +654,7 @@ impl SceneRenderer {
             subtitle_time_s,
             projection,
             atmosphere,
+            terrain,
             cfg,
         );
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {

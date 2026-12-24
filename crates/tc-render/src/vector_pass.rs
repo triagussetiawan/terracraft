@@ -1,3 +1,4 @@
+use crate::terrain::ElevationField;
 use glam::DVec3;
 use std::f64::consts::PI;
 use tc_anim::anchor::{
@@ -17,12 +18,14 @@ pub fn render_vector_layers(
     scene: &Scene,
     time_s: f64,
     projection: ProjectionMode,
+    elevation: Option<&ElevationField>,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let vp = camera_view_proj(cam, w, h);
     let globe_cam = (projection == ProjectionMode::Globe)
         .then(|| GlobeCamera::from_camera(cam, w as f64, h as f64));
+    let elev_opt = elevation.filter(|e| !e.is_empty());
 
     for layer in &scene.layers {
         if !scene.is_layer_effectively_visible(layer) || time_s < layer.in_s || time_s > layer.out_s
@@ -49,9 +52,26 @@ pub fn render_vector_layers(
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
                 if let Some(ref gc) = globe_cam {
-                    draw_polygon_layer_globe(pixmap, gc, rings, style, progress, opacity_mul);
+                    draw_polygon_layer_globe(
+                        pixmap,
+                        gc,
+                        rings,
+                        style,
+                        progress,
+                        opacity_mul,
+                        elev_opt,
+                    );
                 } else {
-                    draw_polygon_layer(pixmap, cam, vp, rings, style, progress, opacity_mul);
+                    draw_polygon_layer(
+                        pixmap,
+                        cam,
+                        vp,
+                        rings,
+                        style,
+                        progress,
+                        opacity_mul,
+                        elev_opt,
+                    );
                 }
             }
             LayerKind::Route {
@@ -71,6 +91,7 @@ pub fn render_vector_layers(
                         progress,
                         *curved_arc,
                         opacity_mul,
+                        elev_opt,
                     );
                 } else {
                     draw_route_layer(
@@ -82,6 +103,7 @@ pub fn render_vector_layers(
                         progress,
                         *curved_arc,
                         opacity_mul,
+                        elev_opt,
                     );
                 }
             }
@@ -98,15 +120,59 @@ fn draw_on_progress(time_s: f64, draw_on_s: Option<(f64, f64)>) -> f32 {
     ((time_s - start) / span).clamp(0.0, 1.0) as f32
 }
 
+const TERRAIN_SUBDIV_TARGET_PX: f32 = 24.0;
+const TERRAIN_SUBDIV_MAX_STEPS: usize = 16;
+
 fn project_ring(
     cam: &CameraState,
     vp: glam::Mat4,
     ring: &[[f64; 2]],
     w: f32,
     h: f32,
+    elevation: Option<&ElevationField>,
 ) -> Vec<(f32, f32)> {
     let rs = viewport_scale(h as f64);
     let mut out: Vec<(f32, f32)> = Vec::with_capacity(ring.len().min(512));
+    if let Some(elev) = elevation {
+        if ring.len() < 2 {
+            return out;
+        }
+        let proj_pt = |lon: f64, lat: f64| -> Option<(f32, f32)> {
+            let h_px = elev.ground_height_px_flat(lon, lat, cam);
+            let world = lonlat_to_local_world_scaled(cam, lon, lat, h_px, rs);
+            project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
+        };
+        let mut prev_geo = ring[0];
+        let mut prev_scr = proj_pt(prev_geo[0], prev_geo[1]);
+        if let Some(sp) = prev_scr {
+            out.push(sp);
+        }
+        for &cur_geo in &ring[1..] {
+            let cur_scr = proj_pt(cur_geo[0], cur_geo[1]);
+            if let (Some(ps), Some(cs)) = (prev_scr, cur_scr) {
+                let dist = ((cs.0 - ps.0).powi(2) + (cs.1 - ps.1).powi(2)).sqrt();
+                if dist > TERRAIN_SUBDIV_TARGET_PX {
+                    let steps = ((dist / TERRAIN_SUBDIV_TARGET_PX).ceil() as usize)
+                        .clamp(2, TERRAIN_SUBDIV_MAX_STEPS);
+                    let dlon = shortest_lon_delta(prev_geo[0], cur_geo[0]);
+                    let dlat = cur_geo[1] - prev_geo[1];
+                    for s in 1..steps {
+                        let u = s as f64 / steps as f64;
+                        if let Some(mp) = proj_pt(prev_geo[0] + dlon * u, prev_geo[1] + dlat * u) {
+                            push_decimated(&mut out, mp);
+                        }
+                    }
+                }
+            }
+            if let Some(cs) = cur_scr {
+                push_decimated(&mut out, cs);
+            }
+            prev_geo = cur_geo;
+            prev_scr = cur_scr;
+        }
+        return out;
+    }
+
     for pt in ring {
         let world = lonlat_to_local_world_scaled(cam, pt[0], pt[1], 0.0, rs);
         if let Some((sp, _)) = project_world_point(vp, world, w, h) {
@@ -195,6 +261,7 @@ pub fn filter_polygon_rings<'a>(
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_polygon_layer(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -203,6 +270,7 @@ fn draw_polygon_layer(
     style: &PolygonStyle,
     progress: f32,
     opacity_mul: f32,
+    elevation: Option<&ElevationField>,
 ) {
     if opacity_mul <= 0.001 {
         return;
@@ -219,7 +287,7 @@ fn draw_polygon_layer(
     let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
     let projected: Vec<Vec<(f32, f32)>> = filtered
         .into_iter()
-        .map(|r| project_ring(cam, vp, r, w, h))
+        .map(|r| project_ring(cam, vp, r, w, h, elevation))
         .filter(|r| r.len() >= 3 && ring_intersects_viewport(r, w, h, pad))
         .collect();
     if projected.is_empty() {
@@ -332,6 +400,7 @@ fn draw_route_layer(
     progress: f32,
     curved_arc: bool,
     opacity_mul: f32,
+    elevation: Option<&ElevationField>,
 ) {
     if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
         return;
@@ -348,13 +417,54 @@ fn draw_route_layer(
         points.iter().map(|p| (p[0], p[1], 0.0)).collect()
     };
 
-    let proj: Vec<(f32, f32)> = expanded
-        .iter()
-        .filter_map(|&(lon, lat, elev)| {
-            let world = lonlat_to_local_world_scaled(cam, lon, lat, elev, rs);
+    let proj: Vec<(f32, f32)> = if let Some(elev) = elevation {
+        let mut out = Vec::with_capacity(expanded.len() * 2);
+        let proj_pt = |lon: f64, lat: f64, base_h: f64| -> Option<(f32, f32)> {
+            let h_px = base_h + elev.ground_height_px_flat(lon, lat, cam);
+            let world = lonlat_to_local_world_scaled(cam, lon, lat, h_px, rs);
             project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
-        })
-        .collect();
+        };
+        let mut prev = expanded[0];
+        let mut prev_scr = proj_pt(prev.0, prev.1, prev.2);
+        if let Some(sp) = prev_scr {
+            out.push(sp);
+        }
+        for &cur in &expanded[1..] {
+            let cur_scr = proj_pt(cur.0, cur.1, cur.2);
+            if let (Some(ps), Some(cs)) = (prev_scr, cur_scr) {
+                let dist = ((cs.0 - ps.0).powi(2) + (cs.1 - ps.1).powi(2)).sqrt();
+                if dist > TERRAIN_SUBDIV_TARGET_PX {
+                    let steps = ((dist / TERRAIN_SUBDIV_TARGET_PX).ceil() as usize)
+                        .clamp(2, TERRAIN_SUBDIV_MAX_STEPS);
+                    let dlon = shortest_lon_delta(prev.0, cur.0);
+                    let dlat = cur.1 - prev.1;
+                    let dh = cur.2 - prev.2;
+                    for s in 1..steps {
+                        let u = s as f64 / steps as f64;
+                        if let Some(mp) =
+                            proj_pt(prev.0 + dlon * u, prev.1 + dlat * u, prev.2 + dh * u)
+                        {
+                            out.push(mp);
+                        }
+                    }
+                }
+            }
+            if let Some(cs) = cur_scr {
+                out.push(cs);
+            }
+            prev = cur;
+            prev_scr = cur_scr;
+        }
+        out
+    } else {
+        expanded
+            .iter()
+            .filter_map(|&(lon, lat, elev)| {
+                let world = lonlat_to_local_world_scaled(cam, lon, lat, elev, rs);
+                project_world_point(vp, world, w, h).map(|(sp, _)| (sp.x, sp.y))
+            })
+            .collect()
+    };
 
     let trimmed = trim_points(&proj, progress);
     if trimmed.len() < 2 {
@@ -665,6 +775,7 @@ fn append_horizon_arc(gc: &GlobeCamera, out: &mut Vec<(f32, f32)>, from_p: DVec3
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_polygon_layer_globe(
     pixmap: &mut Pixmap,
     gc: &GlobeCamera,
@@ -672,6 +783,7 @@ fn draw_polygon_layer_globe(
     style: &PolygonStyle,
     progress: f32,
     opacity_mul: f32,
+    elevation: Option<&ElevationField>,
 ) {
     if opacity_mul <= 0.001 {
         return;
@@ -699,7 +811,14 @@ fn draw_polygon_layer_globe(
             continue;
         }
         let dense = subdivide_polyline_geodesic(raw_ring, true, GLOBE_GEODESIC_STEP_DEG);
-        let pts3d: Vec<(f64, f64, f64)> = dense.into_iter().map(|p| (p[0], p[1], 0.0)).collect();
+        let pts3d: Vec<(f64, f64, f64)> = if let Some(elev) = elevation {
+            dense
+                .into_iter()
+                .map(|p| (p[0], p[1], elev.ground_height_px_globe(p[0], p[1], gc)))
+                .collect()
+        } else {
+            dense.into_iter().map(|p| (p[0], p[1], 0.0)).collect()
+        };
         let (arcs, any_clipped, _) = project_polyline_clipped_globe(gc, &pts3d);
         if arcs.is_empty() {
             continue;
@@ -855,6 +974,7 @@ fn draw_route_layer_globe(
     progress: f32,
     curved_arc: bool,
     opacity_mul: f32,
+    elevation: Option<&ElevationField>,
 ) {
     if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
         return;
@@ -874,14 +994,18 @@ fn draw_route_layer_globe(
             .enumerate()
             .map(|(i, p)| {
                 let u = i as f64 / denom;
-                let elev = (PI * u).sin() * max_h;
-                (p[0], p[1], elev)
+                let base_h = (PI * u).sin() * max_h;
+                let gh = elevation.map_or(0.0, |e| e.ground_height_px_globe(p[0], p[1], gc));
+                (p[0], p[1], base_h + gh)
             })
             .collect()
     } else {
         subdivide_polyline_geodesic(points, false, GLOBE_GEODESIC_STEP_DEG)
             .into_iter()
-            .map(|p| (p[0], p[1], 0.0))
+            .map(|p| {
+                let gh = elevation.map_or(0.0, |e| e.ground_height_px_globe(p[0], p[1], gc));
+                (p[0], p[1], gh)
+            })
             .collect()
     };
 

@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering;
 use tc_core::project::{
     Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind, Layer,
     LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle, Scene,
-    TextStyle, WatermarkCorner,
+    TerrainSettings, TextStyle, WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -177,6 +177,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.subtitle_drag_undo_snapshot = None;
     app.post_fx_drag_undo_snapshot = None;
     app.globe_atmo_drag_undo_snapshot = None;
+    app.terrain_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
@@ -575,6 +576,142 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
             }
         }
     }
+
+    ui.add_space(3.0);
+
+    // Compact collapsible 3D Terrain card (AWS Terrarium hillshade + tilted ray-marched relief)
+    egui::CollapsingHeader::new(
+        egui::RichText::new("3D Terrain")
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("terrain_section_header")
+    .default_open(app.project.settings.terrain.enabled)
+    .show(ui, |ui| {
+        let mut terrain = app.project.settings.terrain.clone();
+        let mut discrete_changed = false;
+        let mut reset_clicked = false;
+        let mut drag_started = false;
+        let mut drag_stopped = false;
+        let mut value_changed = false;
+
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut terrain.enabled, "3D Terrain")
+                .on_hover_text("Load free AWS Open Data Terrarium elevation tiles for hillshade and relief")
+                .changed()
+            {
+                discrete_changed = true;
+            }
+            if terrain.enabled {
+                if ui
+                    .checkbox(&mut terrain.relief_3d, "3D Relief")
+                    .on_hover_text("True 3D mountain silhouettes when tilted (Full/Export); Draft uses fast Hillshade")
+                    .changed()
+                {
+                    discrete_changed = true;
+                }
+            }
+        });
+
+        if terrain.enabled {
+            ui.add_space(2.0);
+            egui::Grid::new("terrain_params_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    let slider_w = (ui.available_width() - 96.0).max(88.0);
+                    ui.spacing_mut().slider_width = slider_w;
+
+                    ui.label(egui::RichText::new("Exaggeration").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut terrain.exaggeration, 0.0..=5.0)
+                            .fixed_decimals(2)
+                            .suffix("x"),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Hillshade").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut terrain.hillshade_strength, 0.0..=1.0)
+                            .fixed_decimals(2),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Sun Azimuth").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut terrain.sun_azimuth_deg, 0.0..=360.0)
+                            .fixed_decimals(0)
+                            .suffix("°"),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Sun Altitude").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut terrain.sun_altitude_deg, 5.0..=85.0)
+                            .fixed_decimals(0)
+                            .suffix("°"),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+                });
+
+            ui.add_space(2.0);
+            if ui
+                .small_button("Reset")
+                .on_hover_text("Reset terrain relief and sun lighting values")
+                .clicked()
+            {
+                reset_clicked = true;
+            }
+        }
+
+        if reset_clicked {
+            let prev = app.project.clone();
+            app.project.settings.terrain = TerrainSettings {
+                enabled: true,
+                ..TerrainSettings::default()
+            };
+            app.terrain_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+            app.status_msg = "Reset 3D Terrain settings".into();
+        } else if discrete_changed {
+            let prev = app.project.clone();
+            app.project.settings.terrain = terrain;
+            app.terrain_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+            app.status_msg = if app.project.settings.terrain.enabled {
+                "3D Terrain enabled".into()
+            } else {
+                "3D Terrain disabled".into()
+            };
+        } else {
+            if drag_started && app.terrain_drag_undo_snapshot.is_none() {
+                app.terrain_drag_undo_snapshot = Some(app.project.clone());
+            }
+            if value_changed {
+                app.project.settings.terrain = terrain;
+            }
+            if drag_stopped {
+                if let Some(prev) = app.terrain_drag_undo_snapshot.take() {
+                    if prev.settings.terrain != app.project.settings.terrain {
+                        app.record_snapshot(prev);
+                    }
+                }
+            }
+        }
+    });
 
     ui.add_space(3.0);
 

@@ -9,8 +9,9 @@ use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_audio::mix::mix_tracks_to_wav;
 use tc_core::project::{LayerKind, OrientationMode, Project, Scene};
 use tc_render::scene::{CpuFrameRenderer, RenderConfig};
+use tc_render::terrain::dem_tiles_for_visual_coords;
 use tc_render::tiles_pass::frustum_for_camera;
-use tc_tiles::basemap::basemap_by_id;
+use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
 use thiserror::Error;
@@ -197,6 +198,39 @@ pub async fn export_project_mp4(
             }
             return Err(ExportError::Cancelled);
         }
+        if project.settings.terrain.enabled {
+            let mut dem_set: HashSet<TileCoord> = HashSet::new();
+            for coord in dem_tiles_for_visual_coords(&unique) {
+                dem_set.insert(coord);
+                for parent in parent_tiles(coord, 2) {
+                    dem_set.insert(parent);
+                }
+            }
+            let mut dem_unique: Vec<TileCoord> = dem_set.into_iter().collect();
+            dem_unique.sort_by_key(|c| (c.z, c.y, c.x));
+            let _ = tiles
+                .ensure_tiles_concurrent(
+                    &TERRARIUM_ELEVATION,
+                    &dem_unique,
+                    settings.wait_for_tiles_timeout,
+                    DEFAULT_FETCH_PARALLELISM,
+                    Some(&cancel),
+                    |done, total| {
+                        on_progress(ExportProgress {
+                            current_frame: done as u64,
+                            total_frames: (total as u64).max(1),
+                            scene_name: format!("Finalizing terrain ({done}/{total})"),
+                        });
+                    },
+                )
+                .await;
+            if cancel.load(Ordering::Relaxed) {
+                if let Some(ref wav) = temp_wav {
+                    let _ = std::fs::remove_file(wav);
+                }
+                return Err(ExportError::Cancelled);
+            }
+        }
     }
 
     let mut cmd = hidden_command("ffmpeg");
@@ -294,6 +328,7 @@ pub async fn export_project_mp4(
             let map_style = &project.settings.map_style;
             let post_fx = &project.settings.post_fx;
             let atmosphere = &project.settings.globe_atmosphere;
+            let terrain = &project.settings.terrain;
             let frame_seed = global_frame as u32;
             let use_mb = post_fx.motion_blur_enabled && post_fx.motion_blur_samples >= 2;
             let frame_bytes = if use_mb {
@@ -331,6 +366,7 @@ pub async fn export_project_mp4(
                             sub_global_t,
                             sub_projection,
                             atmosphere,
+                            terrain,
                             cfg,
                         );
                         sub_frames.push(bytes);
@@ -352,6 +388,7 @@ pub async fn export_project_mp4(
                         global_t,
                         projection,
                         atmosphere,
+                        terrain,
                         cfg,
                     )
                 }
@@ -371,6 +408,7 @@ pub async fn export_project_mp4(
                     global_t,
                     projection,
                     atmosphere,
+                    terrain,
                     cfg,
                 )
             };
