@@ -31,10 +31,18 @@ impl Default for AnchorAssets {
 
 pub(crate) fn load_system_font() -> Option<FontArc> {
     let candidates = [
+        // Windows
         r"C:\Windows\Fonts\segoeuib.ttf",
         r"C:\Windows\Fonts\segoeui.ttf",
         r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\arial.ttf",
+        // Linux (Google Colab / Debian / Ubuntu)
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
     ];
     candidates.iter().find_map(|p| {
         let bytes = std::fs::read(p).ok()?;

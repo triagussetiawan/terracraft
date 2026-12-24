@@ -3332,7 +3332,8 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
     if !app.export.open_dialog {
         return;
     }
-    if !app.export.running && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let colab_running = app.export.colab_running.load(Ordering::Relaxed);
+    if !app.export.running && !colab_running && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         app.export.open_dialog = false;
         return;
     }
@@ -3373,10 +3374,66 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     if ui.add(primary_cta_button("Start Export")).clicked() {
                         app.start_export();
                     }
-                    if ui.button("Close").clicked() {
+                    if ui
+                        .add_enabled(!colab_running, egui::Button::new("Close"))
+                        .clicked()
+                    {
                         app.export.open_dialog = false;
                     }
                 });
+            }
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            ui.label(
+                egui::RichText::new("Colab Render Bundle (.zip)")
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Packages project.json, relative assets/, and the Google Drive batch queue notebook for Linux rendering.",
+                )
+                .small()
+                .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Bundle:");
+                ui.text_edit_singleline(&mut app.export.colab_output_path);
+            });
+            ui.checkbox(&mut app.export.colab_include_tiles, "Include cached tiles")
+                .on_hover_text(
+                    "Packs cache/tiles/ into the bundle for offline rendering. Leave unchecked for smaller uploads when Colab can download tiles online.",
+                );
+
+            let can_bundle = !colab_running && !app.export.colab_output_path.trim().is_empty();
+            let bundle_label = if colab_running {
+                "Bundling..."
+            } else {
+                "Export Colab Bundle (.zip)"
+            };
+            if ui
+                .add_enabled(can_bundle, egui::Button::new(bundle_label))
+                .clicked()
+            {
+                app.start_colab_bundle_export();
+            }
+
+            let colab_st = app.export.colab_status.lock().unwrap().clone();
+            if !colab_st.is_empty() {
+                let is_err = *app.export.colab_is_error.lock().unwrap();
+                let is_warn = *app.export.colab_is_warning.lock().unwrap();
+                let color = if is_err {
+                    egui::Color32::from_rgb(240, 110, 110)
+                } else if is_warn {
+                    theme::ACCENT_AMBER
+                } else {
+                    theme::TEXT_MUTED
+                };
+                ui.label(egui::RichText::new(colab_st).small().color(color));
             }
         });
 }

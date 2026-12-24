@@ -3,7 +3,12 @@ name = "tc-export"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "terracraft-render"
+path = "src/bin/terracraft-render.rs"
+
 [dependencies]
+serde_json.workspace = true
 tc-anim = { path = "../tc-anim" }
 tc-audio = { path = "../tc-audio" }
 tc-core = { path = "../tc-core" }
@@ -11,7 +16,7 @@ tc-render = { path = "../tc-render" }
 tc-tiles = { path = "../tc-tiles" }
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread"] }
-wgpu = "24"
+zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3"

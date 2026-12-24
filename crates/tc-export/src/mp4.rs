@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,8 +8,7 @@ use std::time::Duration;
 use tc_anim::camera::evaluate_scene_camera;
 use tc_audio::mix::mix_tracks_to_wav;
 use tc_core::project::{LayerKind, OrientationMode, Project, Scene};
-use tc_render::gpu::GpuContext;
-use tc_render::scene::{RenderConfig, SceneRenderer};
+use tc_render::scene::{CpuFrameRenderer, RenderConfig};
 use tc_render::tiles_pass::frustum_for_camera;
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
@@ -22,6 +21,10 @@ pub enum ExportError {
     Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Zip error: {0}")]
+    Zip(#[from] zip::result::ZipError),
     #[error("Audio error: {0}")]
     Audio(#[from] tc_audio::decode::AudioError),
     #[error("Render error: {0}")]
@@ -37,6 +40,7 @@ pub struct ExportSettings {
     pub preset: String,
     pub wait_for_tiles_timeout: Duration,
     pub fetch_online_tiles: bool,
+    pub asset_base_dir: Option<PathBuf>,
 }
 
 impl ExportSettings {
@@ -47,8 +51,48 @@ impl ExportSettings {
             preset: "medium".into(),
             wait_for_tiles_timeout: Duration::from_secs(6),
             fetch_online_tiles: true,
+            asset_base_dir: None,
         }
     }
+}
+
+/// Resolve a potentially relative asset path against `base_dir`.
+/// Absolute paths (or paths when `base_dir` is `None`) are returned unchanged.
+pub fn resolve_asset_path(path: &Path, base_dir: Option<&Path>) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match base_dir {
+        Some(base) if !base.as_os_str().is_empty() => base.join(path),
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Clone `project` with all relative external asset paths resolved against `base_dir`.
+pub fn resolve_project_assets(project: &Project, base_dir: &Path) -> Project {
+    let mut resolved = project.clone();
+    if let Some(ref mut p) = resolved.settings.default_background.image_path {
+        *p = resolve_asset_path(p, Some(base_dir));
+    }
+    if let Some(ref mut p) = resolved.settings.post_fx.watermark_path {
+        *p = resolve_asset_path(p, Some(base_dir));
+    }
+    for track in &mut resolved.audio_tracks {
+        track.path = resolve_asset_path(&track.path, Some(base_dir));
+    }
+    for scene in &mut resolved.scenes {
+        if let Some(ref mut bg) = scene.background {
+            if let Some(ref mut p) = bg.image_path {
+                *p = resolve_asset_path(p, Some(base_dir));
+            }
+        }
+        for layer in &mut scene.layers {
+            if let LayerKind::Image { path, .. } = &mut layer.kind {
+                *path = resolve_asset_path(path, Some(base_dir));
+            }
+        }
+    }
+    resolved
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +103,7 @@ pub struct ExportProgress {
 }
 
 /// Deterministic multi-scene frame-by-frame exporter piping raw RGBA directly into FFmpeg H.264.
+/// Runs completely on CPU via `CpuFrameRenderer` so headless Linux / Google Colab runtimes require no GPU.
 pub async fn export_project_mp4(
     project: &Project,
     tiles: &TileManager,
@@ -66,6 +111,12 @@ pub async fn export_project_mp4(
     cancel: Arc<AtomicBool>,
     mut on_progress: impl FnMut(ExportProgress) + Send,
 ) -> Result<(), ExportError> {
+    let resolved_storage = settings
+        .asset_base_dir
+        .as_deref()
+        .map(|base| resolve_project_assets(project, base));
+    let project = resolved_storage.as_ref().unwrap_or(project);
+
     let w = project.meta.width.max(2);
     let h = project.meta.height.max(2);
     let fps = project.meta.fps.max(1);
@@ -86,8 +137,7 @@ pub async fn export_project_mp4(
         None
     };
 
-    let ctx = GpuContext::new_headless()?;
-    let mut renderer = SceneRenderer::new(&ctx.device, &ctx.queue, wgpu::TextureFormat::Rgba8Unorm);
+    let mut renderer = CpuFrameRenderer::new();
     let basemap = basemap_by_id(&project.settings.basemap_id);
 
     // Finalize phase: pre-fetch & verify all unique tiles (plus z-1/z-2 parent fallbacks)
@@ -232,7 +282,6 @@ pub async fn export_project_mp4(
                         let sub_cam = evaluate_scene_camera(scene, st);
                         let sub_global_t = scene_start_s + st;
                         let bytes = renderer.render_rgba_bytes(
-                            &ctx,
                             scene,
                             st,
                             &sub_cam,
@@ -246,13 +295,12 @@ pub async fn export_project_mp4(
                             &project.subtitle_style,
                             sub_global_t,
                             cfg,
-                        )?;
+                        );
                         sub_frames.push(bytes);
                     }
                     average_rgba_frames(&sub_frames)
                 } else {
                     renderer.render_rgba_bytes(
-                        &ctx,
                         scene,
                         t,
                         &cam,
@@ -266,11 +314,10 @@ pub async fn export_project_mp4(
                         &project.subtitle_style,
                         global_t,
                         cfg,
-                    )?
+                    )
                 }
             } else {
                 renderer.render_rgba_bytes(
-                    &ctx,
                     scene,
                     t,
                     &cam,
@@ -284,7 +331,7 @@ pub async fn export_project_mp4(
                     &project.subtitle_style,
                     global_t,
                     cfg,
-                )?
+                )
             };
             stdin.write_all(&frame_bytes)?;
 
@@ -507,5 +554,92 @@ mod tests {
         let f3 = vec![100, 0, 45, 255];
         let avg = average_rgba_frames(&[f0, f1, f2, f3]);
         assert_eq!(avg, vec![100, 100, 150, 255]);
+    }
+
+    #[test]
+    fn resolve_asset_path_handles_relative_and_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let rel = Path::new("assets/ship.png");
+        assert_eq!(resolve_asset_path(rel, Some(base)), base.join("assets/ship.png"));
+        assert_eq!(resolve_asset_path(rel, None), PathBuf::from("assets/ship.png"));
+
+        let abs = base.join("abs_logo.png");
+        assert_eq!(resolve_asset_path(&abs, Some(Path::new("other_dir"))), abs);
+    }
+
+    #[test]
+    fn resolve_project_assets_rewrites_all_external_file_fields() {
+        use tc_core::project::{AudioRole, AudioTrack, MapBackground};
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let mut project = Project::default_portrait("Rel Test");
+        project.settings.default_background.image_path = Some(PathBuf::from("assets/def_bg.png"));
+        project.settings.post_fx.watermark_path = Some(PathBuf::from("assets/wm.png"));
+        let abs_audio = base.join("absolute.wav");
+        project.audio_tracks.push(AudioTrack {
+            id: "a1".into(),
+            name: "VO".into(),
+            role: AudioRole::Voiceover,
+            path: PathBuf::from("assets/vo.wav"),
+            start_s: 0.0,
+            volume: 1.0,
+            fade_in_s: 0.0,
+            fade_out_s: 0.0,
+        });
+        project.audio_tracks.push(AudioTrack {
+            id: "a2".into(),
+            name: "ABS".into(),
+            role: AudioRole::Bgm,
+            path: abs_audio.clone(),
+            start_s: 0.0,
+            volume: 1.0,
+            fade_in_s: 0.0,
+            fade_out_s: 0.0,
+        });
+        project.scenes[0].background = Some(MapBackground {
+            image_path: Some(PathBuf::from("assets/scene_bg.jpg")),
+            ..MapBackground::default()
+        });
+        project.scenes[0].layers.push(Layer::new(
+            "Ship",
+            4.0,
+            LayerKind::Image {
+                path: PathBuf::from("assets/ship.png"),
+                anchor: Anchor {
+                    lon: 110.0,
+                    lat: -2.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                width_px: 64.0,
+                height_px: 64.0,
+                path_layer_id: None,
+            },
+        ));
+
+        let resolved = resolve_project_assets(&project, base);
+        assert_eq!(
+            resolved.settings.default_background.image_path,
+            Some(base.join("assets/def_bg.png"))
+        );
+        assert_eq!(
+            resolved.settings.post_fx.watermark_path,
+            Some(base.join("assets/wm.png"))
+        );
+        assert_eq!(resolved.audio_tracks[0].path, base.join("assets/vo.wav"));
+        assert_eq!(resolved.audio_tracks[1].path, abs_audio);
+        assert_eq!(
+            resolved.scenes[0].background.as_ref().unwrap().image_path,
+            Some(base.join("assets/scene_bg.jpg"))
+        );
+        match &resolved.scenes[0].layers[0].kind {
+            LayerKind::Image { path, .. } => assert_eq!(*path, base.join("assets/ship.png")),
+            _ => panic!("expected image layer"),
+        }
     }
 }

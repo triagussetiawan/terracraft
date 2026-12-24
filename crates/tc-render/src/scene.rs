@@ -39,12 +39,105 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+pub struct CpuFrameRenderer {
+    assets: AnchorAssets,
+    bg_cache: BackgroundCache,
+}
+
+impl Default for CpuFrameRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CpuFrameRenderer {
+    pub fn new() -> Self {
+        Self {
+            assets: AnchorAssets::new(),
+            bg_cache: BackgroundCache::default(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_pixmap(
+        &mut self,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        rt: Option<&tokio::runtime::Handle>,
+        background: &MapBackground,
+        map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
+        cfg: RenderConfig,
+    ) -> Pixmap {
+        let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
+        render_tiles_pass(
+            &mut pixmap,
+            cam,
+            basemap,
+            tiles,
+            rt,
+            cfg.draft,
+            background,
+            map_style,
+            &mut self.bg_cache,
+        );
+        render_vector_layers(&mut pixmap, cam, scene, time_s);
+        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
+        render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
+        render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
+        render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
+        pixmap
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_rgba_bytes(
+        &mut self,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        background: &MapBackground,
+        map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
+        cfg: RenderConfig,
+    ) -> Vec<u8> {
+        let pixmap = self.compose_pixmap(
+            scene,
+            time_s,
+            cam,
+            basemap,
+            tiles,
+            None,
+            background,
+            map_style,
+            post_fx,
+            frame_seed,
+            subtitles,
+            subtitle_style,
+            subtitle_time_s,
+            cfg,
+        );
+        pixmap.data().to_vec()
+    }
+}
+
 pub struct SceneRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    assets: AnchorAssets,
-    bg_cache: BackgroundCache,
+    cpu: CpuFrameRenderer,
     upload_tex: Option<(wgpu::Texture, u32, u32)>,
 }
 
@@ -119,8 +212,7 @@ impl SceneRenderer {
             pipeline,
             bind_group_layout,
             sampler,
-            assets: AnchorAssets::new(),
-            bg_cache: BackgroundCache::default(),
+            cpu: CpuFrameRenderer::new(),
             upload_tex: None,
         }
     }
@@ -143,24 +235,22 @@ impl SceneRenderer {
         subtitle_time_s: f64,
         cfg: RenderConfig,
     ) -> Pixmap {
-        let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
-        render_tiles_pass(
-            &mut pixmap,
+        self.cpu.compose_pixmap(
+            scene,
+            time_s,
             cam,
             basemap,
             tiles,
             rt,
-            cfg.draft,
             background,
             map_style,
-            &mut self.bg_cache,
-        );
-        render_vector_layers(&mut pixmap, cam, scene, time_s);
-        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
-        render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
-        render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
-        render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
-        pixmap
+            post_fx,
+            frame_seed,
+            subtitles,
+            subtitle_style,
+            subtitle_time_s,
+            cfg,
+        )
     }
 
     pub fn render_to_view(

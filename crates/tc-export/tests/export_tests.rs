@@ -41,6 +41,7 @@ async fn export_2s_portrait_no_audio_creates_playable_mp4() {
         preset: "ultrafast".into(),
         wait_for_tiles_timeout: Duration::from_secs(1),
         fetch_online_tiles: false,
+        asset_base_dir: None,
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -88,6 +89,7 @@ async fn export_respects_cancel_flag_and_cleans_up_ffmpeg() {
         preset: "ultrafast".into(),
         wait_for_tiles_timeout: Duration::from_secs(1),
         fetch_online_tiles: false,
+        asset_base_dir: None,
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
@@ -118,6 +120,7 @@ async fn export_two_scenes_matches_combined_duration() {
         preset: "ultrafast".into(),
         wait_for_tiles_timeout: Duration::from_secs(1),
         fetch_online_tiles: false,
+        asset_base_dir: None,
     };
 
     let mut count = 0u64;

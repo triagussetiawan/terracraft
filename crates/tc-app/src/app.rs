@@ -25,7 +25,10 @@ use tc_core::project::{
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
-use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
+use tc_export::colab::{export_colab_bundle, ColabBundleOptions};
+use tc_export::mp4::{
+    export_project_mp4, resolve_project_assets, ExportProgress, ExportSettings,
+};
 use tc_geo::formats::{import_geo_file, GeoGeometry};
 use tc_geo::historical::{HistoricalClient, HistoricalEntity, HISTORICAL_ERAS};
 use tc_geo::projection::wrap_lon;
@@ -47,6 +50,12 @@ pub struct ExportState {
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<Mutex<Option<ExportProgress>>>,
     pub status: Arc<Mutex<String>>,
+    pub colab_output_path: String,
+    pub colab_include_tiles: bool,
+    pub colab_running: Arc<AtomicBool>,
+    pub colab_status: Arc<Mutex<String>>,
+    pub colab_is_warning: Arc<Mutex<bool>>,
+    pub colab_is_error: Arc<Mutex<bool>>,
 }
 
 pub struct TerraCraftApp {
@@ -157,10 +166,15 @@ impl TerraCraftApp {
             wgpu::TextureFormat::Rgba8Unorm,
         );
 
-        let default_out = std::env::current_dir()
+        let default_out_dir = std::env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))
-            .join("out")
+            .join("out");
+        let default_out = default_out_dir
             .join("terracraft_export.mp4")
+            .to_string_lossy()
+            .to_string();
+        let default_colab_zip = default_out_dir
+            .join("terracraft_colab.zip")
             .to_string_lossy()
             .to_string();
 
@@ -230,6 +244,12 @@ impl TerraCraftApp {
                 cancel: Arc::new(AtomicBool::new(false)),
                 progress: Arc::new(Mutex::new(None)),
                 status: Arc::new(Mutex::new(String::new())),
+                colab_output_path: default_colab_zip,
+                colab_include_tiles: false,
+                colab_running: Arc::new(AtomicBool::new(false)),
+                colab_status: Arc::new(Mutex::new(String::new())),
+                colab_is_warning: Arc::new(Mutex::new(false)),
+                colab_is_error: Arc::new(Mutex::new(false)),
             },
             pending_boundary: Arc::new(Mutex::new(None)),
             boundary_status: Arc::new(Mutex::new(None)),
@@ -1111,12 +1131,17 @@ impl TerraCraftApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = self.export.progress.clone();
         let status = self.export.status.clone();
+        let asset_base_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
         let settings = ExportSettings {
             output_path: PathBuf::from(&self.export.output_path),
             crf: self.export.crf,
             preset: "medium".into(),
             wait_for_tiles_timeout: Duration::from_secs(6),
             fetch_online_tiles: true,
+            asset_base_dir,
         };
         self.export.cancel = cancel.clone();
         self.export.running = true;
@@ -1131,6 +1156,76 @@ impl TerraCraftApp {
                 Ok(_) => *status.lock().unwrap() = "Done!".into(),
                 Err(e) => *status.lock().unwrap() = format!("Stopped: {e}"),
             }
+        });
+    }
+
+    pub fn start_colab_bundle_export(&mut self) {
+        if self.export.colab_running.load(Ordering::Relaxed) {
+            return;
+        }
+        let base_dir = self
+            .project_path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let project = match base_dir.as_deref() {
+            Some(dir) => resolve_project_assets(&self.project, dir),
+            None => self.project.clone(),
+        };
+        let cache_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("cache");
+        let opts = ColabBundleOptions {
+            output_zip: PathBuf::from(self.export.colab_output_path.trim()),
+            include_cached_tiles: self.export.colab_include_tiles,
+            cache_dir,
+        };
+        let running = self.export.colab_running.clone();
+        let status = self.export.colab_status.clone();
+        let is_warning = self.export.colab_is_warning.clone();
+        let is_error = self.export.colab_is_error.clone();
+
+        running.store(true, Ordering::Relaxed);
+        *status.lock().unwrap() = "Bundling Colab archive...".into();
+        *is_warning.lock().unwrap() = false;
+        *is_error.lock().unwrap() = false;
+
+        std::thread::spawn(move || {
+            match export_colab_bundle(&project, &opts) {
+                Ok(report) => {
+                    let mb = report.zip_bytes as f64 / (1024.0 * 1024.0);
+                    let mut msg = format!("Bundled {} assets, {:.1} MB", report.assets_bundled, mb);
+                    if report.tiles_bundled > 0 {
+                        msg.push_str(&format!(", {} tiles", report.tiles_bundled));
+                    }
+                    msg.push_str(&format!(" -> {}", report.output_zip.to_string_lossy()));
+                    if !report.missing_assets.is_empty() {
+                        let sample: Vec<&str> = report
+                            .missing_assets
+                            .iter()
+                            .take(3)
+                            .map(|s| s.as_str())
+                            .collect();
+                        let extra = if report.missing_assets.len() > 3 {
+                            format!(" (+{} more)", report.missing_assets.len() - 3)
+                        } else {
+                            String::new()
+                        };
+                        msg.push_str(&format!(
+                            "\nWarning: {} missing asset(s): {}{}",
+                            report.missing_assets.len(),
+                            sample.join(", "),
+                            extra
+                        ));
+                        *is_warning.lock().unwrap() = true;
+                    }
+                    *status.lock().unwrap() = msg;
+                }
+                Err(e) => {
+                    *is_error.lock().unwrap() = true;
+                    *status.lock().unwrap() = format!("Bundle failed: {e}");
+                }
+            }
+            running.store(false, Ordering::Relaxed);
         });
     }
 
@@ -1239,6 +1334,9 @@ impl eframe::App for TerraCraftApp {
                 self.export.running = false;
                 self.status_msg = st;
             }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if self.export.colab_running.load(Ordering::Relaxed) {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
 
