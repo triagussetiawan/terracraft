@@ -1528,6 +1528,28 @@ fn draw_post_fx_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                         value_changed |= r.changed();
                         ui.end_row();
 
+                        ui.label(egui::RichText::new("Depth Haze").small().color(theme::TEXT_MUTED));
+                        let r = ui
+                            .add(
+                                egui::Slider::new(&mut fx.depth_haze, 0.0..=1.0).fixed_decimals(2),
+                            )
+                            .on_hover_text(
+                                "Aerial perspective haze for tilted 2.5D and 3D Globe views (skipped in Draft FX)",
+                            );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Haze Color").small().color(theme::TEXT_MUTED));
+                        let c_resp = ui
+                            .color_edit_button_srgba_unmultiplied(&mut fx.depth_haze_color)
+                            .on_hover_text("Color for distant atmospheric depth haze");
+                        if c_resp.changed() {
+                            discrete_changed = true;
+                        }
+                        ui.end_row();
+
                         ui.label(egui::RichText::new("Motion Blur").small().color(theme::TEXT_MUTED));
                         if ui
                             .checkbox(&mut fx.motion_blur_enabled, "Export")

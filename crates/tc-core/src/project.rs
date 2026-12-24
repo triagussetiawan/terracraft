@@ -205,6 +205,10 @@ pub struct PostFxSettings {
     pub watermark_scale: f32,
     #[serde(default = "default_watermark_opacity")]
     pub watermark_opacity: f32,
+    #[serde(default)]
+    pub depth_haze: f32,
+    #[serde(default = "default_depth_haze_color")]
+    pub depth_haze_color: [u8; 4],
 }
 
 fn default_mb_samples() -> u8 {
@@ -223,6 +227,10 @@ fn default_watermark_opacity() -> f32 {
     0.85
 }
 
+fn default_depth_haze_color() -> [u8; 4] {
+    [180, 205, 235, 255]
+}
+
 impl Default for PostFxSettings {
     fn default() -> Self {
         Self {
@@ -235,6 +243,8 @@ impl Default for PostFxSettings {
             watermark_corner: WatermarkCorner::default(),
             watermark_scale: default_watermark_scale(),
             watermark_opacity: default_watermark_opacity(),
+            depth_haze: 0.0,
+            depth_haze_color: default_depth_haze_color(),
         }
     }
 }
@@ -1403,5 +1413,26 @@ mod tests {
         let rt_pin: LayerKind =
             serde_json::from_str(&serde_json::to_string(&enabled_pin).unwrap()).unwrap();
         assert_eq!(rt_pin, enabled_pin);
+    }
+
+    #[test]
+    fn legacy_post_fx_without_depth_haze_defaults_off_and_roundtrips() {
+        let legacy_fx: PostFxSettings = serde_json::from_value(serde_json::json!({
+            "vignette": 0.25,
+            "film_grain": 0.05
+        }))
+        .unwrap();
+        assert_eq!(legacy_fx.depth_haze, 0.0);
+        assert_eq!(legacy_fx.depth_haze_color, [180, 205, 235, 255]);
+
+        let custom = PostFxSettings {
+            depth_haze: 0.65,
+            depth_haze_color: [210, 195, 175, 255],
+            ..PostFxSettings::default()
+        };
+        let rt: PostFxSettings =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!((rt.depth_haze - 0.65).abs() < 1e-6);
+        assert_eq!(rt.depth_haze_color, [210, 195, 175, 255]);
     }
 }

@@ -615,15 +615,29 @@ fn draw_dashed_polyline(painter: &Painter, pts: &[Pos2], stroke: Stroke, dash_px
 }
 
 /// Simple ear-clipping triangulation for screen-space polygon preview fills.
+/// Deduplicates consecutive vertices closer than `1.5 px` (including closing wrap-around)
+/// and drops degenerate sliver triangles (`|cross| <= 0.25`).
 fn triangulate_screen_polygon(poly: &[Pos2]) -> Vec<[Pos2; 3]> {
-    let n = poly.len();
+    let mut clean: Vec<Pos2> = Vec::with_capacity(poly.len());
+    for &p in poly {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            continue;
+        }
+        if clean.last().is_none_or(|prev| prev.distance(p) >= 1.5) {
+            clean.push(p);
+        }
+    }
+    while clean.len() >= 2 && clean.last().unwrap().distance(clean[0]) < 1.5 {
+        clean.pop();
+    }
+    let n = clean.len();
     if n < 3 {
         return Vec::new();
     }
     let signed_area: f32 = (0..n)
         .map(|i| {
-            let a = poly[i];
-            let b = poly[(i + 1) % n];
+            let a = clean[i];
+            let b = clean[(i + 1) % n];
             a.x * b.y - b.x * a.y
         })
         .sum();
@@ -653,15 +667,15 @@ fn triangulate_screen_polygon(poly: &[Pos2]) -> Vec<[Pos2; 3]> {
             let ia = indices[(i + len - 1) % len];
             let ib = indices[i];
             let ic = indices[(i + 1) % len];
-            let (a, b, c) = (poly[ia], poly[ib], poly[ic]);
-            if cross(a, b, c) <= 1e-4 {
+            let (a, b, c) = (clean[ia], clean[ib], clean[ic]);
+            if cross(a, b, c) <= 0.25 {
                 continue;
             }
             let any_inside = indices
                 .iter()
                 .copied()
                 .filter(|&k| k != ia && k != ib && k != ic)
-                .any(|k| point_in_tri(poly[k], a, b, c));
+                .any(|k| point_in_tri(clean[k], a, b, c));
             if !any_inside {
                 tris.push([a, b, c]);
                 indices.remove(i);
@@ -670,11 +684,28 @@ fn triangulate_screen_polygon(poly: &[Pos2]) -> Vec<[Pos2; 3]> {
             }
         }
         if !clipped {
+            // Strip nearly-collinear vertices along dense curved segments so clipping continues.
+            for i in 0..len {
+                let ia = indices[(i + len - 1) % len];
+                let ib = indices[i];
+                let ic = indices[(i + 1) % len];
+                let area2 = cross(clean[ia], clean[ib], clean[ic]).abs();
+                if area2 <= 0.25 {
+                    indices.remove(i);
+                    clipped = true;
+                    break;
+                }
+            }
+        }
+        if !clipped {
             break;
         }
     }
     if indices.len() == 3 {
-        tris.push([poly[indices[0]], poly[indices[1]], poly[indices[2]]]);
+        let (a, b, c) = (clean[indices[0]], clean[indices[1]], clean[indices[2]]);
+        if cross(a, b, c).abs() > 0.25 {
+            tris.push([a, b, c]);
+        }
     }
     tris
 }
@@ -794,12 +825,17 @@ pub fn paint_pen_overlay(
                 }
             }
         }
-        for tri in triangulate_screen_polygon(&fill_poly) {
-            clipped.add(Shape::convex_polygon(
-                vec![tri[0], tri[1], tri[2]],
-                fill_color,
-                Stroke::NONE,
-            ));
+        let tris = triangulate_screen_polygon(&fill_poly);
+        if !tris.is_empty() {
+            let mut mesh = egui::Mesh::default();
+            for tri in tris {
+                let base = mesh.vertices.len() as u32;
+                for v in tri {
+                    mesh.colored_vertex(v, fill_color);
+                }
+                mesh.add_triangle(base, base + 1, base + 2);
+            }
+            clipped.add(Shape::mesh(mesh));
         }
     }
 
@@ -1080,5 +1116,43 @@ mod tests {
         );
         assert_eq!(draft[0].handle_out, [4.0, 3.0]);
         assert_eq!(draft[0].handle_in, [-3.0, -2.0]);
+    }
+
+    #[test]
+    fn triangulate_screen_polygon_handles_dense_curved_concave_polygons() {
+        let mut poly = Vec::new();
+        // Curved concave crescent with duplicate/closely spaced (< 1.5 px) points
+        let steps = 40;
+        for i in 0..=steps {
+            let t = std::f32::consts::PI * (i as f32 / steps as f32);
+            let p = egui::pos2(200.0 + 120.0 * t.cos(), 200.0 + 120.0 * t.sin());
+            poly.push(p);
+            // Inject sub-pixel duplicate right next to every 4th vertex
+            if i % 4 == 0 {
+                poly.push(p + egui::vec2(0.4, 0.3));
+            }
+        }
+        // Inner concave return arc
+        for i in (0..=steps).rev() {
+            let t = std::f32::consts::PI * (i as f32 / steps as f32);
+            let p = egui::pos2(200.0 + 60.0 * t.cos(), 200.0 + 80.0 * t.sin());
+            poly.push(p);
+        }
+        // Closing point within 1.5 px of start
+        poly.push(poly[0] + egui::vec2(0.5, -0.4));
+
+        let tris = triangulate_screen_polygon(&poly);
+        assert!(
+            tris.len() >= 10,
+            "expected healthy fan of triangles for curved concave polygon, got {}",
+            tris.len()
+        );
+        for [a, b, c] in tris {
+            for p in [a, b, c] {
+                assert!(p.x.is_finite() && p.y.is_finite(), "non-finite vertex {p:?}");
+            }
+            let cross = ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs();
+            assert!(cross > 0.25, "degenerate triangle leaked with |cross|={cross}");
+        }
     }
 }

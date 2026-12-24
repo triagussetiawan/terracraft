@@ -165,6 +165,13 @@ pub fn tool_definitions() -> Value {
                         "properties": {
                             "vignette": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                             "film_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "depth_haze": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "depth_haze_color": {
+                                "oneOf": [
+                                    rgba_schema,
+                                    { "type": "string", "description": "Hex color '#rrggbb' or '#rrggbbaa'." }
+                                ]
+                            },
                             "motion_blur_enabled": { "type": "boolean" },
                             "motion_blur_samples": { "type": "integer", "minimum": 1, "maximum": 16 },
                             "shutter_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
@@ -1010,6 +1017,12 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
         }
         if let Some(v) = fx_obj.get("film_grain") {
             fx.film_grain = parse_finite_f64_value(v, "post_fx.film_grain")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("depth_haze") {
+            fx.depth_haze = parse_finite_f64_value(v, "post_fx.depth_haze")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("depth_haze_color") {
+            fx.depth_haze_color = parse_color_hex_or_rgba(v, "post_fx.depth_haze_color")?;
         }
         if let Some(v) = fx_obj.get("motion_blur_enabled") {
             fx.motion_blur_enabled = v
@@ -2395,6 +2408,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             false,
             background,
             map_style,
+            &project.settings.post_fx,
+            false,
             mode,
             atmosphere,
             terrain,
@@ -2423,6 +2438,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             false,
             background,
             map_style,
+            &project.settings.post_fx,
+            false,
             pb.from,
             atmosphere,
             terrain,
@@ -2453,6 +2470,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             false,
             background,
             map_style,
+            &project.settings.post_fx,
+            false,
             pb.to,
             atmosphere,
             terrain,

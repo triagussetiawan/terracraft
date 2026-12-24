@@ -16,7 +16,9 @@ use tc_render::anchor_pass::{
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::terrain::{encode_terrarium_rgb, is_3d_relief_active, ElevationField};
-use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
+use tc_render::tiles_pass::{
+    compute_depth_haze_factor, frustum_for_camera, render_tiles_pass, BackgroundCache,
+};
 use tc_render::vector_pass::{filter_polygon_rings, render_vector_layers};
 use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::cache::DiskTileCache;
@@ -278,6 +280,8 @@ fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
         false,
         &MapBackground::default(),
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -357,6 +361,8 @@ fn polar_outside_mercator_preserves_solid_background_and_fades_edge() {
         false,
         &bg,
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -416,6 +422,8 @@ fn polar_outside_mercator_preserves_vertical_gradient_background() {
         false,
         &bg,
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -482,6 +490,8 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         false,
         &bg_img,
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -508,6 +518,8 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         false,
         &bg_missing,
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -611,6 +623,8 @@ fn render_tiles_pass_styles_tiles_without_tinting_background() {
         false,
         &bg,
         &style,
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Mercator,
         &GlobeAtmosphere::default(),
         &TerrainSettings::default(),
@@ -1178,6 +1192,8 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
             draft,
             &bg,
             &style,
+            &PostFxSettings::default(),
+            false,
             ProjectionMode::Mercator,
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
@@ -1194,6 +1210,8 @@ fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() 
             draft,
             &bg,
             &style,
+            &PostFxSettings::default(),
+            false,
             ProjectionMode::Mercator,
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
@@ -1375,6 +1393,8 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         false,
         &bg,
         &MapStyle::default(),
+        &PostFxSettings::default(),
+        false,
         ProjectionMode::Globe,
         &atmo,
         &TerrainSettings::default(),
@@ -1745,6 +1765,8 @@ fn terrain_ray_march_flat_and_globe_displace_peak_and_disabled_is_identical() {
             false,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            false,
             proj,
             &GlobeAtmosphere::default(),
             &disabled,
@@ -1761,6 +1783,8 @@ fn terrain_ray_march_flat_and_globe_displace_peak_and_disabled_is_identical() {
             false,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            false,
             proj,
             &GlobeAtmosphere::default(),
             &disabled,
@@ -1780,6 +1804,8 @@ fn terrain_ray_march_flat_and_globe_displace_peak_and_disabled_is_identical() {
             false,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            false,
             proj,
             &GlobeAtmosphere::default(),
             &enabled,
@@ -2492,5 +2518,148 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
     assert!(
         outer_diff > 20,
         "expected expanding radar pulse ring pixels beyond pin body at t=0.4s, got {outer_diff}"
+    );
+}
+
+#[test]
+fn depth_haze_factor_math_and_horizon_pixel_shift() {
+    // Zero at pitch <= 10° or strength == 0.0
+    assert_eq!(compute_depth_haze_factor(0.0, 2.5, 0.8, false), 0.0);
+    assert_eq!(compute_depth_haze_factor(10.0, 2.5, 0.8, false), 0.0);
+    assert_eq!(compute_depth_haze_factor(45.0, 2.5, 0.0, false), 0.0);
+    assert_eq!(compute_depth_haze_factor(10.0, 0.9, 0.8, true), 0.0);
+    assert_eq!(compute_depth_haze_factor(45.0, 0.9, 0.0, true), 0.0);
+
+    // Monotonic with distance in Flat Mercator and grazing angle in Globe, clamped <= 0.92
+    let f_near = compute_depth_haze_factor(45.0, 1.0, 0.8, false);
+    let f_mid = compute_depth_haze_factor(45.0, 2.0, 0.8, false);
+    let f_far = compute_depth_haze_factor(45.0, 4.0, 0.8, false);
+    assert_eq!(f_near, 0.0);
+    assert!(f_mid > f_near && f_far > f_mid);
+    assert!(compute_depth_haze_factor(75.0, 100.0, 1.0, false) <= 0.92 + 1e-6);
+
+    let g_center = compute_depth_haze_factor(45.0, 0.0, 0.8, true);
+    let g_mid = compute_depth_haze_factor(45.0, 0.5, 0.8, true);
+    let g_limb = compute_depth_haze_factor(45.0, 0.98, 0.8, true);
+    assert_eq!(g_center, 0.0);
+    assert!(g_mid > g_center && g_limb > g_mid);
+    assert!(compute_depth_haze_factor(75.0, 1.0, 1.0, true) <= 0.92 + 1e-6);
+
+    // Pixel shift test: tilted 55° flat view shifts upper horizon pixel toward depth_haze_color
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 10 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+    let dark_tile = make_solid_png([24, 38, 44, 255]);
+    for z in 0..=4u8 {
+        let n = 1u32 << z;
+        for ty in 0..n {
+            for tx in 0..n {
+                cache
+                    .put(bm.id, tc_tiles::frustum::TileCoord { z, x: tx, y: ty }, &dark_tile)
+                    .expect("seed tile");
+            }
+        }
+    }
+    let tiles = TileManager::new(cache, 1);
+    let cam = CameraState {
+        lon: 110.0,
+        lat: 0.0,
+        zoom: 4.0,
+        pitch: 55.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let w = 160u32;
+    let h = 120u32;
+    let bg = MapBackground::default();
+    let fx_off = PostFxSettings::default();
+    let fx_on = PostFxSettings {
+        depth_haze: 0.8,
+        depth_haze_color: [190, 215, 245, 255],
+        ..PostFxSettings::default()
+    };
+
+    let mut bg_cache = BackgroundCache::default();
+    let mut pm_off = Pixmap::new(w, h).unwrap();
+    let mut pm_on = Pixmap::new(w, h).unwrap();
+    let mut pm_draft = Pixmap::new(w, h).unwrap();
+    render_tiles_pass(
+        &mut pm_off,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &MapStyle::default(),
+        &fx_off,
+        false,
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
+        &mut bg_cache,
+    );
+    render_tiles_pass(
+        &mut pm_on,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &MapStyle::default(),
+        &fx_on,
+        false,
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
+        &mut bg_cache,
+    );
+    render_tiles_pass(
+        &mut pm_draft,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        true,
+        &bg,
+        &MapStyle::default(),
+        &fx_on,
+        true,
+        ProjectionMode::Mercator,
+        &GlobeAtmosphere::default(),
+        &TerrainSettings::default(),
+        None,
+        false,
+        &mut bg_cache,
+    );
+
+    let top_off = px_rgb(&pm_off, w / 2, 2);
+    let top_on = px_rgb(&pm_on, w / 2, 2);
+    let mid_top_on = px_rgb(&pm_on, w / 2, 20);
+    let bot_off = px_rgb(&pm_off, w / 2, h - 10);
+    let bot_on = px_rgb(&pm_on, w / 2, h - 10);
+    assert!(
+        top_on[0] > top_off[0] + 25 && top_on[2] > top_off[2] + 35,
+        "expected upper horizon pixel to shift toward haze color: off={top_off:?}, on={top_on:?}"
+    );
+    assert!(
+        top_on[2] > mid_top_on[2],
+        "haze must increase closer to horizon: top={top_on:?}, lower={mid_top_on:?}"
+    );
+    assert_eq!(
+        bot_on, bot_off,
+        "foreground pixel closer than center must remain haze-free"
+    );
+
+    let top_draft = px_rgb(&pm_draft, w / 2, 2);
+    assert_eq!(
+        top_draft, top_off,
+        "draft_fx=true must skip depth haze cleanly"
     );
 }

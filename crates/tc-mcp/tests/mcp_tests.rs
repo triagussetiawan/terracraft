@@ -1592,3 +1592,75 @@ fn vis02_hatch_and_pulse_mcp_roundtrip_and_render_png() {
     let png_bytes = std::fs::read(&png_path).expect("vis02 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn set_project_settings_depth_haze_hex_and_rgba_surface_and_render() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("vis03.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "title": "VIS-03 Depth Haze" }),
+    );
+    assert!(!is_err);
+
+    // Hex color
+    let (is_err, upd) = call_tool(
+        &ctx,
+        2,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "post_fx": {
+                "depth_haze": 0.75,
+                "depth_haze_color": "#b4cdeb"
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings hex failed: {upd}");
+    assert_eq!(upd["post_fx"]["depth_haze"], 0.75);
+    assert_eq!(upd["post_fx"]["depth_haze_color"], json!([180, 205, 235, 255]));
+
+    // RGBA color & summary check
+    let (is_err, upd2) = call_tool(
+        &ctx,
+        3,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "post_fx": {
+                "depth_haze": 0.6,
+                "depth_haze_color": [200, 215, 240, 255]
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings rgba failed: {upd2}");
+
+    let (is_err, summary) = call_tool(&ctx, 4, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    let fx = &summary["post_fx"];
+    assert!((fx["depth_haze"].as_f64().unwrap() - 0.6).abs() < 1e-5);
+    assert_eq!(fx["depth_haze_color"], json!([200, 215, 240, 255]));
+
+    let png_path = tmp.path().join("vis03_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        5,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 6.0,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("vis03 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

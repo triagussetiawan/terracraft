@@ -12,7 +12,8 @@ use std::time::SystemTime;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels, GlobeCamera};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    BackgroundMode, GlobeAtmosphere, MapBackground, MapStyle, ProjectionMode, TerrainSettings,
+    BackgroundMode, GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, ProjectionMode,
+    TerrainSettings,
 };
 use tc_geo::projection::{lonlat_to_mercator, sphere_to_lonlat};
 use tc_tiles::basemap::BasemapSpec;
@@ -269,6 +270,34 @@ pub fn apply_map_style_rgb(rgb: [u8; 3], style: &MapStyle, px: u32, py: u32) -> 
     ]
 }
 
+/// Compute atmospheric depth haze blend factor in `0.0..=0.92`.
+///
+/// - Returns `0.0` when `strength <= 1e-4` or `pitch_deg <= 10.0`.
+/// - `pitch_factor` ramps smoothly from `0.0` at `10°` to `1.0` at `45°+`.
+/// - Flat Mercator (`is_globe == false`): `depth_metric` is `hit_dist / center_dist`.
+/// - 3D Globe (`is_globe == true`): `depth_metric` is grazing factor `1.0 - ndotv`.
+pub fn compute_depth_haze_factor(
+    pitch_deg: f64,
+    depth_metric: f32,
+    strength: f32,
+    is_globe: bool,
+) -> f32 {
+    if !pitch_deg.is_finite() || !depth_metric.is_finite() || !strength.is_finite() {
+        return 0.0;
+    }
+    let s = strength.clamp(0.0, 1.0);
+    if s <= 1e-4 || pitch_deg <= 10.0 {
+        return 0.0;
+    }
+    let pitch_factor = ((pitch_deg as f32 - 10.0) / 35.0).clamp(0.0, 1.0);
+    let dist_curve = if is_globe {
+        depth_metric.clamp(0.0, 1.0).powf(2.2)
+    } else {
+        ((depth_metric - 1.05) / 2.2).clamp(0.0, 1.0).powi(2)
+    };
+    (dist_curve * pitch_factor * s).clamp(0.0, 0.92)
+}
+
 /// Render basemap tiles into `pixmap` using exact inverse view-projection ray intersection
 /// onto the `z = 0` Web Mercator plane (or analytic `f64` ray-sphere intersection in `Globe` mode)
 /// so tilted/rotated 2.5D tiles stay locked to anchors.
@@ -282,6 +311,8 @@ pub fn render_tiles_pass(
     draft: bool,
     background: &MapBackground,
     map_style: &MapStyle,
+    post_fx: &PostFxSettings,
+    draft_fx: bool,
     projection: ProjectionMode,
     atmosphere: &GlobeAtmosphere,
     terrain: &TerrainSettings,
@@ -341,6 +372,8 @@ pub fn render_tiles_pass(
             z_target,
             draft,
             map_style,
+            post_fx,
+            draft_fx,
             atmosphere,
             terrain,
             elevation,
@@ -361,6 +394,23 @@ pub fn render_tiles_pass(
 
     let stride = if draft { 2u32 } else { 1u32 };
     let apply_style = !map_style.is_identity();
+    let haze_strength = post_fx.depth_haze.clamp(0.0, 1.0);
+    let haze_alpha = post_fx.depth_haze_color[3] as f32 / 255.0;
+    let haze_enabled = !draft_fx && haze_strength > 1e-4 && haze_alpha > 1e-4 && cam.pitch > 10.0;
+    let haze_rgb = [
+        post_fx.depth_haze_color[0] as f32,
+        post_fx.depth_haze_color[1] as f32,
+        post_fx.depth_haze_color[2] as f32,
+    ];
+    let fov_rad = (cam.fov as f32).clamp(15.0, 90.0).to_radians();
+    let center_dist = ((h as f32 * 0.5) / (fov_rad * 0.5).tan()).max(1e-3);
+    let pitch_rad = (cam.pitch as f32).clamp(0.0, 75.0).to_radians();
+    let bearing_rad = (cam.bearing as f32).to_radians();
+    let eye_local = Vec3::new(
+        center_dist * pitch_rad.sin() * bearing_rad.sin(),
+        -center_dist * pitch_rad.sin() * bearing_rad.cos(),
+        center_dist * pitch_rad.cos(),
+    );
     let terrain_elev = (terrain.enabled)
         .then_some(elevation)
         .flatten()
@@ -406,7 +456,7 @@ pub fn render_tiles_pass(
 
             for px in (0..w).step_by(stride as usize) {
                 let ndc_x = 2.0 * ((px as f32 + 0.5) / w_f32) - 1.0;
-                let hit_xy = if let (true, Some(elev)) = (do_relief && z_max_px > 0.25, terrain_elev) {
+                let hit_xyz = if let (true, Some(elev)) = (do_relief && z_max_px > 0.25, terrain_elev) {
                     intersect_terrain_flat_row(
                         col0,
                         near_row,
@@ -426,7 +476,7 @@ pub fn render_tiles_pass(
                 } else {
                     intersect_plane_z0_row(col0, near_row, far_row, ndc_x)
                 };
-                let Some((wx, wy)) = hit_xy else {
+                let Some((wx, wy, wz)) = hit_xyz else {
                     continue;
                 };
 
@@ -473,11 +523,28 @@ pub fn render_tiles_pass(
                         rgb[2] = (rgb[2] as f32 * shade).round().clamp(0.0, 255.0) as u8;
                     }
                 }
-                let rgb = if apply_style {
+                let mut rgb = if apply_style {
                     apply_map_style_rgb(rgb, map_style, px, py)
                 } else {
                     rgb
                 };
+                if haze_enabled {
+                    let depth_metric = Vec3::new(wx, wy, wz).distance(eye_local) / center_dist;
+                    let hf = compute_depth_haze_factor(cam.pitch, depth_metric, haze_strength, false)
+                        * haze_alpha;
+                    if hf > 0.001 {
+                        let inv_h = 1.0 - hf;
+                        rgb[0] = (rgb[0] as f32 * inv_h + haze_rgb[0] * hf)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        rgb[1] = (rgb[1] as f32 * inv_h + haze_rgb[1] * hf)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        rgb[2] = (rgb[2] as f32 * inv_h + haze_rgb[2] * hf)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
+                }
 
                 let inv_alpha = 1.0 - alpha;
                 let max_dx = (w - px).min(stride);
@@ -524,7 +591,7 @@ fn intersect_terrain_flat_row<'a>(
     z_max_px: f32,
     elev: &'a ElevationField,
     dem_cache: &mut DemTileCache<'a>,
-) -> Option<(f32, f32)> {
+) -> Option<(f32, f32, f32)> {
     let dx = col0 * ndc_x;
     let p_near = dx + near_row;
     let p_far = dx + far_row;
@@ -562,7 +629,8 @@ fn intersect_terrain_flat_row<'a>(
         const COARSE_STEPS: usize = 16;
         let p0 = a + dir * t_start;
         if p0.z <= sample_h_at(p0, dem_cache) {
-            return (p0.x.is_finite() && p0.y.is_finite()).then_some((p0.x, p0.y));
+            return (p0.x.is_finite() && p0.y.is_finite() && p0.z.is_finite())
+                .then_some((p0.x, p0.y, p0.z));
         }
         let mut t_prev = t_start;
         let span = t_end - t_start;
@@ -582,18 +650,25 @@ fn intersect_terrain_flat_row<'a>(
                     }
                 }
                 let hit = a + dir * hi;
-                return (hit.x.is_finite() && hit.y.is_finite()).then_some((hit.x, hit.y));
+                return (hit.x.is_finite() && hit.y.is_finite() && hit.z.is_finite())
+                    .then_some((hit.x, hit.y, hit.z));
             }
             t_prev = t_cur;
         }
     }
 
     let hit = a + dir * t_bot;
-    (hit.x.is_finite() && hit.y.is_finite()).then_some((hit.x, hit.y))
+    (hit.x.is_finite() && hit.y.is_finite() && hit.z.is_finite())
+        .then_some((hit.x, hit.y, hit.z))
 }
 
 #[inline]
-fn intersect_plane_z0_row(col0: Vec4, near_row: Vec4, far_row: Vec4, ndc_x: f32) -> Option<(f32, f32)> {
+fn intersect_plane_z0_row(
+    col0: Vec4,
+    near_row: Vec4,
+    far_row: Vec4,
+    ndc_x: f32,
+) -> Option<(f32, f32, f32)> {
     let dx = col0 * ndc_x;
     let p_near = dx + near_row;
     let p_far = dx + far_row;
@@ -612,7 +687,7 @@ fn intersect_plane_z0_row(col0: Vec4, near_row: Vec4, far_row: Vec4, ndc_x: f32)
     }
     let hit = a + (b - a) * t;
     if hit.x.is_finite() && hit.y.is_finite() {
-        Some((hit.x, hit.y))
+        Some((hit.x, hit.y, 0.0))
     } else {
         None
     }
@@ -742,6 +817,8 @@ fn render_globe_tiles_pass(
     z_target: u8,
     draft: bool,
     map_style: &MapStyle,
+    post_fx: &PostFxSettings,
+    draft_fx: bool,
     atmosphere: &GlobeAtmosphere,
     terrain: &TerrainSettings,
     elevation: Option<&ElevationField>,
@@ -761,6 +838,14 @@ fn render_globe_tiles_pass(
         atmosphere.color[0] as f64,
         atmosphere.color[1] as f64,
         atmosphere.color[2] as f64,
+    ];
+    let haze_strength = post_fx.depth_haze.clamp(0.0, 1.0);
+    let haze_alpha = post_fx.depth_haze_color[3] as f32 / 255.0;
+    let haze_enabled = !draft_fx && haze_strength > 1e-4 && haze_alpha > 1e-4 && cam.pitch > 10.0;
+    let haze_rgb = [
+        post_fx.depth_haze_color[0] as f32,
+        post_fx.depth_haze_color[1] as f32,
+        post_fx.depth_haze_color[2] as f32,
     ];
     let stride = if draft { 2u32 } else { 1u32 };
     let apply_style = !map_style.is_identity();
@@ -855,8 +940,29 @@ fn render_globe_tiles_pass(
                         continue;
                     };
 
+                    let ndotv = (-dir.dot(normal)).clamp(0.0, 1.0);
+                    if haze_enabled {
+                        let hf = compute_depth_haze_factor(
+                            cam.pitch,
+                            (1.0 - ndotv) as f32,
+                            haze_strength,
+                            true,
+                        ) * haze_alpha;
+                        if hf > 0.001 {
+                            let inv_h = 1.0 - hf;
+                            rgb[0] = (rgb[0] as f32 * inv_h + haze_rgb[0] * hf)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgb[1] = (rgb[1] as f32 * inv_h + haze_rgb[1] * hf)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            rgb[2] = (rgb[2] as f32 * inv_h + haze_rgb[2] * hf)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                    }
+
                     if atmo_enabled {
-                        let ndotv = (-dir.dot(normal)).clamp(0.0, 1.0);
                         let fresnel = (1.0 - ndotv).powi(3);
                         let rim = (fresnel * atmo_intensity * 0.55).clamp(0.0, 0.85);
                         if rim > 0.001 {
