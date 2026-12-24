@@ -1,10 +1,17 @@
+use image::{ImageFormat, Rgba, RgbaImage};
+use std::io::Cursor;
+use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{Layer, LayerKind, PolygonStyle, Scene};
+use tc_geo::projection::lonlat_to_mercator;
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
+use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass};
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::TileManager;
+use tc_tiles::frustum::{frustum_ray_mercator, parent_tile, visible_tiles_for_frustum};
+use tiny_skia::Pixmap;
 
 fn make_scene_with_box(dim_outside: f32) -> (Scene, CameraState) {
     let mut scene = Scene::default_indonesia("Render Test");
@@ -98,4 +105,110 @@ fn dim_outside_darkens_background_outside_polygon() {
         lum(&base),
         lum(&dimmed)
     );
+}
+
+#[test]
+fn frustum_ray_matches_camera_view_proj_inverse() {
+    let w = 1080u32;
+    let h = 1920u32;
+    for pitch in [0.0, 25.0, 45.0] {
+        for bearing in [-4.0, 35.0] {
+            for roll in [0.0, 12.0] {
+                let cam = CameraState {
+                    lon: 114.5,
+                    lat: 0.5,
+                    zoom: 5.5,
+                    pitch,
+                    bearing,
+                    roll,
+                    fov: 45.0,
+                };
+                let frustum = frustum_for_camera(&cam, w, h, 18);
+                let inv_vp = camera_view_proj(&cam, w as f32, h as f32).inverse();
+                let world_px = world_pixels(cam.zoom) * viewport_scale(h as f64);
+                let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
+
+                for (nx, ny) in [(0.0, 0.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                    let (mx_f, my_f) = frustum_ray_mercator(&frustum, nx, ny).expect("hit");
+                    let p0 = inv_vp * glam::Vec4::new(nx as f32, ny as f32, 0.0, 1.0);
+                    let p1 = inv_vp * glam::Vec4::new(nx as f32, ny as f32, 1.0, 1.0);
+                    let a = p0.truncate() / p0.w;
+                    let b = p1.truncate() / p1.w;
+                    let t = -a.z / (b.z - a.z);
+                    let hit = a + (b - a) * t;
+                    let mx_vp = (cam_mx + hit.x as f64 / world_px).rem_euclid(1.0);
+                    let my_vp = (cam_my - hit.y as f64 / world_px).clamp(0.0005, 0.9995);
+
+                    let mut dx = (mx_f - mx_vp).abs();
+                    if dx > 0.5 {
+                        dx = 1.0 - dx;
+                    }
+                    let dy = (my_f - my_vp).abs();
+                    assert!(
+                        dx < 1e-4 && dy < 1e-4,
+                        "mismatch at pitch={pitch} bearing={bearing} roll={roll} ndc=({nx},{ny}): frustum=({mx_f:.6},{my_f:.6}) vp=({mx_vp:.6},{my_vp:.6})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn make_solid_png(color: [u8; 4]) -> Vec<u8> {
+    let img = RgbaImage::from_pixel(4, 4, Rgba(color));
+    let mut buf = Vec::new();
+    img.write_to(&mut Cursor::new(&mut buf), ImageFormat::Png)
+        .expect("encode png");
+    buf
+}
+
+#[test]
+fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 10 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.5,
+        zoom: 5.5,
+        pitch: 25.0,
+        bearing: -4.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let w = 270u32;
+    let h = 480u32;
+    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom);
+    let coords = visible_tiles_for_frustum(&frustum);
+    assert!(coords.len() >= 2);
+
+    // Seed parent tiles for the entire frustum in green, and only the center tile in red.
+    let green = make_solid_png([20, 220, 40, 255]);
+    let red = make_solid_png([220, 30, 30, 255]);
+    for &c in &coords {
+        if let Some(p) = parent_tile(c) {
+            cache.put(bm.id, p, &green).expect("seed parent");
+        }
+    }
+    cache.put(bm.id, coords[0], &red).expect("seed center");
+
+    let tiles = TileManager::new(cache, 2);
+    let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false);
+
+    // Verify center painted red (target) and corners painted green (parent fallback, not ocean blue).
+    let data = pixmap.data();
+    let pixel = |x: u32, y: u32| {
+        let idx = ((y * w + x) * 4) as usize;
+        [data[idx], data[idx + 1], data[idx + 2]]
+    };
+    let c_px = pixel(w / 2, h / 2);
+    assert!(c_px[0] > 180 && c_px[1] < 80, "expected red center, got {c_px:?}");
+    for (x, y) in [(10, 10), (w - 10, 10), (10, h - 10), (w - 10, h - 10)] {
+        let p = pixel(x, y);
+        assert!(
+            p[1] > 180 && p[0] < 80,
+            "expected green parent fallback at ({x},{y}), got {p:?}"
+        );
+    }
 }

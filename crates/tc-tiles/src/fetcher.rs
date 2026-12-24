@@ -5,10 +5,17 @@ use image::RgbaImage;
 use lru::LruCache;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tc_geo::search::USER_AGENT;
 use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+
+/// Default decoded-RGBA tile count kept in memory (~128 MiB max at 256x256 RGBA).
+pub const DEFAULT_MEM_CACHE_TILES: usize = 512;
+/// Default bounded concurrency for bulk tile pre-fetching.
+pub const DEFAULT_FETCH_PARALLELISM: usize = 4;
 
 pub enum TileLookup {
     Ready(Arc<RgbaImage>),
@@ -39,7 +46,7 @@ pub struct TileManager {
 
 impl TileManager {
     pub fn new(cache: DiskTileCache, max_concurrency: usize) -> Self {
-        let cap = NonZeroUsize::new(256).expect("nonzero");
+        let cap = NonZeroUsize::new(DEFAULT_MEM_CACHE_TILES).expect("nonzero");
         let http = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(Duration::from_secs(12))
@@ -52,6 +59,10 @@ impl TileManager {
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
             http,
         }
+    }
+
+    pub fn lookup_cached_exact(&self, basemap: &BasemapSpec, coord: TileCoord) -> Option<Arc<RgbaImage>> {
+        self.get_from_mem_or_disk(basemap.id, coord)
     }
 
     pub fn lookup_cached_or_fallback(&self, basemap: &BasemapSpec, coord: TileCoord) -> TileLookup {
@@ -170,15 +181,74 @@ impl TileManager {
         tiles: &[TileCoord],
         timeout: Duration,
     ) -> Vec<TileCoord> {
+        self.ensure_tiles_concurrent(
+            basemap,
+            tiles,
+            timeout,
+            DEFAULT_FETCH_PARALLELISM,
+            None,
+            |_, _| {},
+        )
+        .await
+    }
+
+    /// Fetch missing tiles with bounded concurrency (respecting `TileManager`'s semaphore),
+    /// cooperative cancellation, and per-tile progress reporting.
+    /// Returns coordinates that failed to load or were skipped due to cancellation.
+    pub async fn ensure_tiles_concurrent(
+        &self,
+        basemap: &BasemapSpec,
+        tiles: &[TileCoord],
+        timeout: Duration,
+        max_parallel: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_progress: impl FnMut(usize, usize),
+    ) -> Vec<TileCoord> {
+        let total = tiles.len();
         let mut missing = Vec::new();
-        for &coord in tiles {
-            if self.get_from_mem_or_disk(basemap.id, coord).is_some() {
-                continue;
+        let mut done = 0usize;
+        let mut next = 0usize;
+        let limit = max_parallel.clamp(1, 16);
+        let mut set: JoinSet<(TileCoord, bool)> = JoinSet::new();
+        let bm = *basemap;
+
+        while next < total || !set.is_empty() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                set.abort_all();
+                break;
             }
-            let fut = self.fetch_and_store(basemap, coord);
-            match tokio::time::timeout(timeout, fut).await {
-                Ok(Ok(_)) => {}
-                _ => missing.push(coord),
+            while next < total && set.len() < limit {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    break;
+                }
+                let coord = tiles[next];
+                next += 1;
+                if self.get_from_mem_or_disk(bm.id, coord).is_some() {
+                    done += 1;
+                    on_progress(done, total);
+                    continue;
+                }
+                let mgr = self.clone();
+                set.spawn(async move {
+                    let ok = matches!(
+                        tokio::time::timeout(timeout, mgr.fetch_and_store(&bm, coord)).await,
+                        Ok(Ok(_))
+                    );
+                    (coord, ok)
+                });
+            }
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                set.abort_all();
+                break;
+            }
+            if let Some(res) = set.join_next().await {
+                done += 1;
+                match res {
+                    Ok((_, true)) => {}
+                    Ok((coord, false)) => missing.push(coord),
+                    Err(_) => {}
+                }
+                on_progress(done, total);
             }
         }
         missing

@@ -7,8 +7,31 @@ use tc_anim::camera::CameraState;
 use tc_geo::projection::lonlat_to_mercator;
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
-use tc_tiles::frustum::{visible_tiles_for_camera, TileCoord};
+use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, CameraFrustum, TileCoord};
 use tiny_skia::Pixmap;
+
+/// Build the exact `CameraFrustum` shared by preview rendering and MP4 export so both
+/// agree 100% on which basemap tiles are needed for every camera state and resolution.
+pub fn frustum_for_camera(
+    cam: &CameraState,
+    width: u32,
+    height: u32,
+    max_zoom: u8,
+) -> CameraFrustum {
+    let res_scale = viewport_scale(height as f64);
+    CameraFrustum {
+        lon: cam.lon,
+        lat: cam.lat,
+        zoom: (cam.zoom + res_scale.log2()).max(0.0),
+        pitch_deg: cam.pitch,
+        bearing_deg: cam.bearing,
+        roll_deg: cam.roll,
+        fov_deg: cam.fov,
+        width,
+        height,
+        max_zoom,
+    }
+}
 
 /// Render basemap tiles into `pixmap` using exact inverse view-projection ray intersection
 /// onto the `z = 0` Web Mercator plane so tilted/rotated 2.5D tiles stay locked to anchors.
@@ -31,19 +54,11 @@ pub fn render_tiles_pass(
     pixmap.fill(bg);
 
     let res_scale = viewport_scale(h as f64);
-    let effective_zoom = (cam.zoom + res_scale.log2()).clamp(0.0, basemap.max_zoom as f64);
-    let coords = visible_tiles_for_camera(
-        cam.lon,
-        cam.lat,
-        effective_zoom,
-        cam.pitch,
-        cam.bearing,
-        w,
-        h,
-        basemap.max_zoom,
-    );
+    let frustum = frustum_for_camera(cam, w, h, basemap.max_zoom);
+    let coords = visible_tiles_for_frustum(&frustum);
     let mut loaded: HashMap<TileCoord, Arc<RgbaImage>> = HashMap::new();
-    for coord in coords {
+    let mut any_missing = false;
+    for &coord in &coords {
         let lookup = match rt {
             Some(handle) => tiles.get_or_request(basemap, coord, handle),
             None => tiles.lookup_cached_or_fallback(basemap, coord),
@@ -53,16 +68,34 @@ pub fn render_tiles_pass(
                 loaded.insert(coord, img);
             }
             TileLookup::Fallback { image, tile } => {
+                any_missing = true;
                 loaded.entry(tile).or_insert(image);
             }
-            TileLookup::Pending => {}
+            TileLookup::Pending => {
+                any_missing = true;
+            }
+        }
+    }
+    if any_missing {
+        for &coord in &coords {
+            for parent in parent_tiles(coord, 2) {
+                if !loaded.contains_key(&parent) {
+                    if let Some(img) = tiles.lookup_cached_exact(basemap, parent) {
+                        loaded.insert(parent, img);
+                    }
+                }
+            }
         }
     }
     if loaded.is_empty() {
         return;
     }
 
-    let z_target = effective_zoom.round().clamp(0.0, basemap.max_zoom as f64) as u8;
+    let z_target = coords
+        .iter()
+        .map(|c| c.z)
+        .max()
+        .unwrap_or_else(|| frustum.zoom.round().clamp(0.0, basemap.max_zoom as f64) as u8);
     let vp = camera_view_proj(cam, w as f32, h as f32);
     let inv_vp = vp.inverse();
     let world_px = world_pixels(cam.zoom) * res_scale;
