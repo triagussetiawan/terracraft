@@ -178,6 +178,8 @@ pub struct Scene {
     #[serde(default)]
     pub camera_keyframes: Vec<CameraKeyframe>,
     #[serde(default)]
+    pub camera_follow_layer_id: Option<String>,
+    #[serde(default)]
     pub groups: Vec<LayerGroup>,
     #[serde(default)]
     pub layers: Vec<Layer>,
@@ -215,6 +217,7 @@ impl Scene {
                     ease: EasingKind::EaseInOut,
                 },
             ],
+            camera_follow_layer_id: None,
             groups: Vec::new(),
             layers: Vec::new(),
         }

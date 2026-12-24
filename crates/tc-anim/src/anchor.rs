@@ -1,6 +1,6 @@
 use crate::camera::CameraState;
 use glam::{Mat4, Vec2, Vec3, Vec4};
-use tc_core::project::{Anchor, LayerKeyframe, OrientationMode};
+use tc_core::project::{Anchor, Layer, LayerKeyframe, LayerKind, OrientationMode};
 use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta, wrap_lon};
 
 /// Interpolate a layer's keyframed transform `(lon, lat, height, scale, opacity)` at time `t`.
@@ -272,4 +272,89 @@ pub fn sample_path_at(points: &[[f64; 2]], progress: f64) -> ([f64; 2], f64) {
         accum += len;
     }
     (*points.last().unwrap(), 0.0)
+}
+
+fn resolve_path_anchor_pos(
+    anchor: &Anchor,
+    path_layer_id: Option<&str>,
+    layers: &[Layer],
+    t: f64,
+) -> Anchor {
+    let Some(pid) = path_layer_id else {
+        return *anchor;
+    };
+    let Some(route_layer) = layers.iter().find(|l| l.id == pid) else {
+        return *anchor;
+    };
+    if let LayerKind::Route { points, .. } = &route_layer.kind {
+        let span = (route_layer.out_s - route_layer.in_s).max(1e-6);
+        let prog = ((t - route_layer.in_s) / span).clamp(0.0, 1.0);
+        let (pos, _) = sample_path_at(points, prog);
+        return Anchor {
+            lon: pos[0],
+            lat: pos[1],
+            ..*anchor
+        };
+    }
+    *anchor
+}
+
+fn resolve_layer_local_anchor(layer: &Layer, layers: &[Layer], t: f64) -> Option<(Anchor, Anchor)> {
+    let base = *layer.anchor()?;
+    let mut eff = if let Some(k) = evaluate_layer_keyframe(&layer.keyframes, t) {
+        Anchor {
+            lon: k.lon,
+            lat: k.lat,
+            height: k.height,
+            ..base
+        }
+    } else {
+        base
+    };
+    if let LayerKind::Image { path_layer_id, .. } = &layer.kind {
+        eff = resolve_path_anchor_pos(&eff, path_layer_id.as_deref(), layers, t);
+    }
+    Some((base, eff))
+}
+
+/// Resolve an anchored layer's animated world-space `Anchor` `(lon, lat, height)` at time `t`,
+/// incorporating `LayerKeyframe`, `FollowPath` `path_layer_id` route sampling (for `Image` layers),
+/// and cycle-safe recursive `parent_id` displacement (max depth 8).
+pub fn resolve_layer_world_anchor(layer: &Layer, layers: &[Layer], t: f64) -> Option<Anchor> {
+    let (_, mut eff) = resolve_layer_local_anchor(layer, layers, t)?;
+
+    const MAX_DEPTH: usize = 8;
+    let mut visited: Vec<&str> = Vec::with_capacity(MAX_DEPTH + 1);
+    visited.push(layer.id.as_str());
+
+    let mut total_dlon = 0.0_f64;
+    let mut total_dlat = 0.0_f64;
+    let mut total_dheight = 0.0_f64;
+    let mut cur_parent_id = layer.parent_id.as_deref();
+
+    for _ in 0..MAX_DEPTH {
+        let Some(pid) = cur_parent_id else {
+            break;
+        };
+        if visited.contains(&pid) {
+            break;
+        }
+        let Some(parent) = layers.iter().find(|l| l.id == pid) else {
+            break;
+        };
+        visited.push(parent.id.as_str());
+
+        if let Some((base, parent_eff)) = resolve_layer_local_anchor(parent, layers, t) {
+            total_dlon += shortest_lon_delta(base.lon, parent_eff.lon);
+            total_dlat += parent_eff.lat - base.lat;
+            total_dheight += parent_eff.height - base.height;
+        }
+
+        cur_parent_id = parent.parent_id.as_deref();
+    }
+
+    eff.lon = wrap_lon(eff.lon + total_dlon);
+    eff.lat += total_dlat;
+    eff.height += total_dheight;
+    Some(eff)
 }

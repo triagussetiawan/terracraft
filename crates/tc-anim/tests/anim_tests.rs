@@ -1,7 +1,12 @@
-use tc_anim::anchor::{evaluate_layer_entrance, project_anchor, sample_path_at};
-use tc_anim::camera::{evaluate_camera, CameraState};
+use tc_anim::anchor::{
+    evaluate_layer_entrance, project_anchor, resolve_layer_world_anchor, sample_path_at,
+};
+use tc_anim::camera::{evaluate_camera, evaluate_scene_camera, CameraState};
 use tc_anim::easing::eval_easing;
-use tc_core::project::{Anchor, CameraKeyframe, EasingKind, OrientationMode};
+use tc_core::project::{
+    Anchor, CameraKeyframe, EasingKind, Layer, LayerKeyframe, LayerKind, OrientationMode,
+    RouteStyle, Scene,
+};
 
 #[test]
 fn easing_endpoints_and_monotonic_presets() {
@@ -217,4 +222,220 @@ fn evaluate_layer_entrance_handles_fades_pop_in_overshoot_and_passthrough() {
     assert!(sc_peak > 1.0, "expected pop-in overshoot > 1.0 near u=0.65, got {sc_peak}");
     let (_, sc_end) = evaluate_layer_entrance(1.0, 6.0, 0.0, 0.0, 1.0, 2.0);
     assert!((sc_end - 1.0).abs() < 1e-4, "expected pop-in settle ~1.0, got {sc_end}");
+}
+
+#[test]
+fn evaluate_scene_camera_tracks_follow_path_image_at_midpoint_preserving_zoom_and_pitch() {
+    let mut scene = Scene::default_indonesia("Follow Test");
+    scene.duration_s = 10.0;
+    scene.camera_keyframes = vec![
+        CameraKeyframe {
+            t: 0.0,
+            lon: 90.0,
+            lat: -5.0,
+            zoom: 6.5,
+            pitch: 32.0,
+            bearing: 10.0,
+            roll: 1.5,
+            fov: 48.0,
+            ease: EasingKind::Linear,
+        },
+        CameraKeyframe {
+            t: 10.0,
+            lon: 90.0,
+            lat: -5.0,
+            zoom: 8.5,
+            pitch: 44.0,
+            bearing: 30.0,
+            roll: 3.5,
+            fov: 52.0,
+            ease: EasingKind::Linear,
+        },
+    ];
+
+    let route_pts = vec![[100.0, 0.0], [120.0, 10.0]];
+    let route = Layer::new(
+        "Shipping Lane",
+        10.0,
+        LayerKind::Route {
+            points: route_pts.clone(),
+            style: RouteStyle::default(),
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    let route_id = route.id.clone();
+
+    let ship = Layer::new(
+        "Ship",
+        10.0,
+        LayerKind::Image {
+            path: "ship.png".into(),
+            anchor: Anchor {
+                lon: 100.0,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::FollowPath,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            width_px: 48.0,
+            height_px: 48.0,
+            path_layer_id: Some(route_id),
+        },
+    );
+    let ship_id = ship.id.clone();
+
+    scene.layers.push(route);
+    scene.layers.push(ship);
+    scene.camera_follow_layer_id = Some(ship_id);
+
+    // At midpoint t = 5.0 (w = 1.0), camera locks onto route midpoint while preserving zoom/pitch/etc.
+    let (expected_pos, _) = sample_path_at(&route_pts, 0.5);
+    let cam_mid = evaluate_scene_camera(&scene, 5.0);
+    assert!(
+        (cam_mid.lon - expected_pos[0]).abs() < 1e-6,
+        "expected lon={}, got {}",
+        expected_pos[0],
+        cam_mid.lon
+    );
+    assert!(
+        (cam_mid.lat - expected_pos[1]).abs() < 1e-6,
+        "expected lat={}, got {}",
+        expected_pos[1],
+        cam_mid.lat
+    );
+    assert!((cam_mid.zoom - 7.5).abs() < 1e-6);
+    assert!((cam_mid.pitch - 38.0).abs() < 1e-6);
+    assert!((cam_mid.bearing - 20.0).abs() < 1e-6);
+    assert!((cam_mid.roll - 2.5).abs() < 1e-6);
+    assert!((cam_mid.fov - 50.0).abs() < 1e-6);
+
+    // At in_s (t = 0.0) and out_s (t = 10.0), smoothstep blend weight is 0.0 -> matches base camera.
+    let cam_start = evaluate_scene_camera(&scene, 0.0);
+    assert!((cam_start.lon - 90.0).abs() < 1e-6);
+    assert!((cam_start.lat - (-5.0)).abs() < 1e-6);
+
+    let cam_end = evaluate_scene_camera(&scene, 10.0);
+    assert!((cam_end.lon - 90.0).abs() < 1e-6);
+    assert!((cam_end.lat - (-5.0)).abs() < 1e-6);
+
+    // At t = 0.2 (halfway into 0.4s blend-in), smoothstep(0.5) == 0.5.
+    let (pos_02, _) = sample_path_at(&route_pts, 0.02);
+    let cam_02 = evaluate_scene_camera(&scene, 0.2);
+    let exp_lon_02 = 90.0 + (pos_02[0] - 90.0) * 0.5;
+    let exp_lat_02 = -5.0 + (pos_02[1] - (-5.0)) * 0.5;
+    assert!((cam_02.lon - exp_lon_02).abs() < 1e-6);
+    assert!((cam_02.lat - exp_lat_02).abs() < 1e-6);
+}
+
+#[test]
+fn resolve_layer_world_anchor_handles_keyframes_parent_chain_and_cycles() {
+    let mk_pin = |name: &str, lon: f64, lat: f64, h: f64| {
+        Layer::new(
+            name,
+            10.0,
+            LayerKind::Pin {
+                label: name.into(),
+                anchor: Anchor {
+                    lon,
+                    lat,
+                    height: h,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 255, 255, 255],
+                radius_px: 8.0,
+            },
+        )
+    };
+
+    let mut parent = mk_pin("Parent", 100.0, 0.0, 0.0);
+    parent.keyframes = vec![
+        LayerKeyframe { t: 0.0, lon: 100.0, lat: 0.0, height: 0.0, scale: 1.0, opacity: 1.0 },
+        LayerKeyframe { t: 10.0, lon: 110.0, lat: 4.0, height: 20.0, scale: 1.0, opacity: 1.0 },
+    ];
+    let mut child = mk_pin("Child", 102.0, -1.0, 5.0);
+    child.parent_id = Some(parent.id.clone());
+
+    let layers = vec![parent, child.clone()];
+    let resolved = resolve_layer_world_anchor(&layers[1], &layers, 5.0).expect("anchored");
+    assert!((resolved.lon - 107.0).abs() < 1e-6);
+    assert!((resolved.lat - 1.0).abs() < 1e-6);
+    assert!((resolved.height - 15.0).abs() < 1e-6);
+
+    // Cycle safety: A <-> B does not infinite-loop and resolves cleanly.
+    let mut a = mk_pin("A", 100.0, 0.0, 0.0);
+    let mut b = mk_pin("B", 101.0, 1.0, 0.0);
+    a.parent_id = Some(b.id.clone());
+    b.parent_id = Some(a.id.clone());
+    b.keyframes = vec![
+        LayerKeyframe { t: 0.0, lon: 101.0, lat: 1.0, height: 0.0, scale: 1.0, opacity: 1.0 },
+        LayerKeyframe { t: 10.0, lon: 103.0, lat: 3.0, height: 0.0, scale: 1.0, opacity: 1.0 },
+    ];
+    let cyc = vec![a, b];
+    let ra = resolve_layer_world_anchor(&cyc[0], &cyc, 5.0).expect("cycle-safe");
+    assert!((ra.lon - 101.0).abs() < 1e-6);
+    assert!((ra.lat - 1.0).abs() < 1e-6);
+
+    // Non-anchored route returns None.
+    let route = Layer::new(
+        "Route",
+        10.0,
+        LayerKind::Route {
+            points: vec![[0.0, 0.0], [1.0, 1.0]],
+            style: RouteStyle::default(),
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    assert!(resolve_layer_world_anchor(&route, &[route.clone()], 5.0).is_none());
+}
+
+#[test]
+fn evaluate_scene_camera_blends_across_antimeridian() {
+    let mut scene = Scene::default_indonesia("Antimeridian");
+    scene.duration_s = 10.0;
+    scene.camera_keyframes = vec![CameraKeyframe {
+        t: 0.0,
+        lon: 179.0,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+        ease: EasingKind::Linear,
+    }];
+    let pin = Layer::new(
+        "Target",
+        10.0,
+        LayerKind::Pin {
+            label: "Target".into(),
+            anchor: Anchor {
+                lon: -179.0,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            color: [255, 255, 255, 255],
+            radius_px: 8.0,
+        },
+    );
+    scene.camera_follow_layer_id = Some(pin.id.clone());
+    scene.layers.push(pin);
+
+    let cam = evaluate_scene_camera(&scene, 0.2); // smoothstep(0.5) = 0.5
+    assert!(cam.lon.abs() > 179.5, "expected wrap near +-180, got {}", cam.lon);
 }

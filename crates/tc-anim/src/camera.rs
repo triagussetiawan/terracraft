@@ -1,5 +1,6 @@
+use crate::anchor::resolve_layer_world_anchor;
 use crate::easing::eval_easing;
-use tc_core::project::{CameraKeyframe, EasingKind};
+use tc_core::project::{CameraKeyframe, EasingKind, Scene};
 use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta, wrap_lon, MAX_MERCATOR_LAT};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -105,5 +106,46 @@ fn kf_to_state(k: &CameraKeyframe) -> CameraState {
         bearing: k.bearing.rem_euclid(360.0),
         roll: k.roll,
         fov: k.fov.clamp(15.0, 90.0),
+    }
+}
+
+fn smoothstep01(x: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluate the effective camera for `scene` at time `t`, including dynamic `Auto-Follow Target`
+/// tracking with smoothstep blend-in and blend-out over the target layer's `[in_s, out_s]` span.
+pub fn evaluate_scene_camera(scene: &Scene, t: f64) -> CameraState {
+    let base = evaluate_camera(&scene.camera_keyframes, t);
+    let Some(ref target_id) = scene.camera_follow_layer_id else {
+        return base;
+    };
+    let Some(layer) = scene.layers.iter().find(|l| &l.id == target_id) else {
+        return base;
+    };
+    if t < layer.in_s || t > layer.out_s {
+        return base;
+    }
+    let Some(target) = resolve_layer_world_anchor(layer, &scene.layers, t) else {
+        return base;
+    };
+
+    let span = layer.out_s - layer.in_s;
+    let blend = span.min(0.4).min(span * 0.25);
+    let w = if blend <= 1e-6 {
+        1.0
+    } else {
+        let w_in = smoothstep01((t - layer.in_s) / blend);
+        let w_out = smoothstep01((layer.out_s - t) / blend);
+        w_in.min(w_out)
+    };
+
+    let lon = wrap_lon(base.lon + shortest_lon_delta(base.lon, target.lon) * w);
+    let lat = (base.lat + (target.lat - base.lat) * w).clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+    CameraState {
+        lon,
+        lat,
+        ..base
     }
 }

@@ -469,3 +469,24 @@ fn orientation_mode_standing_3d_serde_round_trip() {
     let decoded: OrientationMode = serde_json::from_str(&json).expect("deserialize standing_3d");
     assert_eq!(decoded, OrientationMode::Standing3D);
 }
+
+#[test]
+fn legacy_scene_without_camera_follow_layer_id_deserializes_to_none() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "meta": { "title": "Legacy Follow", "aspect": "9:16", "width": 1080, "height": 1920, "fps": 30 },
+        "settings": { "basemap_id": "esri_world_imagery", "cache_limit_mb": 2048, "draft_preview": false },
+        "scenes": [
+            {
+                "id": "s1",
+                "name": "Scene 1",
+                "duration_s": 10.0,
+                "camera_keyframes": [],
+                "layers": []
+            }
+        ],
+        "audio_tracks": []
+    }"#;
+    let project: Project = serde_json::from_str(legacy_json).expect("legacy project loads");
+    assert_eq!(project.scenes[0].camera_follow_layer_id, None);
+}

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tc_anim::camera::evaluate_camera;
+use tc_anim::camera::evaluate_scene_camera;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CameraKeyframe, EasingKind, Layer,
     LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
@@ -1158,7 +1158,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     );
 
     let (scene, local_t) = scene_at_time(&project, t);
-    let cam = evaluate_camera(&scene.camera_keyframes, local_t);
+    let cam = evaluate_scene_camera(scene, local_t);
     let basemap = basemap_by_id(&project.settings.basemap_id);
 
     if fetch_online {

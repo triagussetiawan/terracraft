@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
-use tc_anim::camera::{evaluate_camera, CameraState};
+use tc_anim::camera::{evaluate_scene_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
     sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerGroup,
@@ -61,6 +61,9 @@ pub struct TerraCraftApp {
     pub graph_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
+    pub orbit_angle_deg: f64,
+    pub orbit_duration_s: f64,
+    pub orbit_pitch_deg: Option<f64>,
     pub selected_audio_idx: Option<usize>,
     pub pending_autosave_recovery: Option<(PathBuf, PathBuf)>,
     pub playhead_s: f64,
@@ -148,6 +151,9 @@ impl TerraCraftApp {
             graph_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
+            orbit_angle_deg: 180.0,
+            orbit_duration_s: 4.0,
+            orbit_pitch_deg: None,
             selected_audio_idx: None,
             pending_autosave_recovery: None,
             playhead_s: 0.0,
@@ -214,7 +220,7 @@ impl TerraCraftApp {
         if let Some(ov) = self.camera_override {
             ov
         } else {
-            evaluate_camera(&self.active_scene().camera_keyframes, self.playhead_s)
+            evaluate_scene_camera(self.active_scene(), self.playhead_s)
         }
     }
 
@@ -393,6 +399,35 @@ impl TerraCraftApp {
             self.record_snapshot(prev);
             self.status_msg = format!("Pasted {count} keyframe(s)");
         }
+    }
+
+    pub fn generate_camera_orbit(&mut self, delta_deg: f64, duration_s: f64, target_pitch: f64) {
+        let start_cam = self.current_camera();
+        let start_t = self.playhead_s;
+        let max_t = self.active_scene().duration_s.max(0.0);
+        let generated = generate_orbit_keyframes(
+            start_cam,
+            start_t,
+            duration_s,
+            delta_deg,
+            target_pitch,
+            max_t,
+        );
+        let count = generated.len();
+        if count == 0 {
+            return;
+        }
+        let prev = self.project.clone();
+        let inserted = insert_camera_kfs_batch(&mut self.active_scene_mut().camera_keyframes, generated);
+        self.selected_cam_kfs = inserted;
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+        self.camera_override = None;
+        self.auto_kf_camera_dirty = false;
+        self.record_snapshot(prev);
+        self.status_msg = format!("Generated {delta_deg:.0}° orbit ({count} keyframes)");
     }
 
     pub fn toggle_layer_expanded(&mut self, layer_id: &str) -> bool {
@@ -1824,6 +1859,77 @@ pub fn copy_camera_kfs_sorted(
     out
 }
 
+pub fn insert_camera_kfs_batch(
+    keyframes: &mut Vec<CameraKeyframe>,
+    incoming: Vec<CameraKeyframe>,
+) -> BTreeSet<usize> {
+    if incoming.is_empty() {
+        return BTreeSet::new();
+    }
+    keyframes.retain(|existing| incoming.iter().all(|n| (existing.t - n.t).abs() > 0.03));
+
+    let mut tagged: Vec<(CameraKeyframe, bool)> = keyframes
+        .drain(..)
+        .map(|kf| (kf, false))
+        .chain(incoming.into_iter().map(|kf| (kf, true)))
+        .collect();
+    tagged.sort_by(|(a, _), (b, _)| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut new_selected = BTreeSet::new();
+    for (idx, (kf, is_new)) in tagged.into_iter().enumerate() {
+        keyframes.push(kf);
+        if is_new {
+            new_selected.insert(idx);
+        }
+    }
+    new_selected
+}
+
+/// Generate evenly spaced `Linear` camera orbit keyframes split into segments of at most `90°`
+/// so `shortest_angle_delta` always rotates in the requested direction (including `180°`, `360°`, `-360°`).
+/// Preserves `(lon, lat, zoom, roll, fov)`, smoothly interpolates `pitch` to `target_pitch`,
+/// and clamps all timestamps to `0.0..=max_t`.
+pub fn generate_orbit_keyframes(
+    start_cam: CameraState,
+    start_t: f64,
+    duration_s: f64,
+    delta_deg: f64,
+    target_pitch: f64,
+    max_t: f64,
+) -> Vec<CameraKeyframe> {
+    let max_t = max_t.max(0.0);
+    let t0 = start_t.clamp(0.0, max_t);
+    let t1 = (t0 + duration_s.max(0.0)).clamp(0.0, max_t);
+    let abs_delta = delta_deg.abs();
+    let segments = if abs_delta < 1e-6 {
+        1
+    } else {
+        (abs_delta / 90.0).ceil() as usize
+    };
+    let start_pitch = start_cam.pitch.clamp(0.0, 75.0);
+    let end_pitch = target_pitch.clamp(0.0, 75.0);
+
+    let mut out = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let frac = i as f64 / segments as f64;
+        let t = (t0 + (t1 - t0) * frac).clamp(0.0, max_t);
+        let bearing = (start_cam.bearing + delta_deg * frac).rem_euclid(360.0);
+        let pitch = start_pitch + (end_pitch - start_pitch) * frac;
+        out.push(CameraKeyframe {
+            t,
+            lon: start_cam.lon,
+            lat: start_cam.lat,
+            zoom: start_cam.zoom,
+            pitch,
+            bearing,
+            roll: start_cam.roll,
+            fov: start_cam.fov,
+            ease: EasingKind::Linear,
+        });
+    }
+    out
+}
+
 pub fn paste_camera_kfs_at(
     keyframes: &mut Vec<CameraKeyframe>,
     copied: &[CameraKeyframe],
@@ -2460,5 +2566,82 @@ mod tests {
         assert_eq!(kfs.len(), 4);
         assert_eq!(kfs[2].t, 3.5);
         assert_eq!(kfs[2].ease, EasingKind::SmoothFlyTo);
+    }
+
+    #[test]
+    fn generate_orbit_keyframes_splits_360_and_neg_180_into_le_90_deg_linear_steps() {
+        let start_cam = CameraState {
+            lon: 106.8,
+            lat: -6.2,
+            zoom: 7.0,
+            pitch: 10.0,
+            bearing: 20.0,
+            roll: -1.5,
+            fov: 46.0,
+        };
+
+        // 360 deg orbit -> 4 segments (5 keyframes), each step <= 90 deg, all timestamps clamped.
+        let kfs_360 = generate_orbit_keyframes(start_cam, 2.0, 4.0, 360.0, 42.0, 10.0);
+        assert_eq!(kfs_360.len(), 5);
+        assert!((kfs_360[0].t - 2.0).abs() < 1e-6);
+        assert!((kfs_360[4].t - 6.0).abs() < 1e-6);
+        let mut accum_pos = 0.0;
+        for w in kfs_360.windows(2) {
+            let d = tc_anim::camera::shortest_angle_delta(w[0].bearing, w[1].bearing);
+            assert!(d > 0.0 && d <= 90.0 + 1e-6, "expected positive step <= 90, got {d}");
+            assert_eq!(w[0].ease, EasingKind::Linear);
+            accum_pos += d;
+        }
+        assert!((accum_pos - 360.0).abs() < 1e-6);
+        for k in &kfs_360 {
+            assert!((k.lon - 106.8).abs() < 1e-6);
+            assert!((k.lat - (-6.2)).abs() < 1e-6);
+            assert!((k.zoom - 7.0).abs() < 1e-6);
+            assert!((k.roll - (-1.5)).abs() < 1e-6);
+            assert!((k.fov - 46.0).abs() < 1e-6);
+            assert!(k.t >= 0.0 && k.t <= 10.0);
+        }
+        assert!((kfs_360[0].pitch - 10.0).abs() < 1e-6);
+        assert!((kfs_360[4].pitch - 42.0).abs() < 1e-6);
+
+        // -180 deg orbit starting near end of timeline clamps timestamps to max_t = 5.0.
+        let kfs_neg180 = generate_orbit_keyframes(start_cam, 3.0, 6.0, -180.0, 42.0, 5.0);
+        assert_eq!(kfs_neg180.len(), 3);
+        let mut accum_neg = 0.0;
+        for w in kfs_neg180.windows(2) {
+            let d = tc_anim::camera::shortest_angle_delta(w[0].bearing, w[1].bearing);
+            assert!(d < 0.0 && d >= -90.0 - 1e-6, "expected negative step >= -90, got {d}");
+            assert_eq!(w[0].ease, EasingKind::Linear);
+            accum_neg += d;
+        }
+        assert!((accum_neg - (-180.0)).abs() < 1e-6);
+        for k in &kfs_neg180 {
+            assert!(k.t >= 0.0 && k.t <= 5.0);
+        }
+        assert!((kfs_neg180[2].t - 5.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn insert_orbit_keyframes_replaces_within_tolerance_sorts_and_selects() {
+        let mut existing = vec![
+            mk_kf(0.0, 100.0, EasingKind::SmoothFlyTo),
+            mk_kf(2.01, 102.0, EasingKind::EaseIn), // within 0.03s of 2.0 -> replaced
+            mk_kf(8.0, 108.0, EasingKind::EaseOut),
+        ];
+        let start_cam = CameraState {
+            lon: 110.0,
+            lat: -2.0,
+            zoom: 6.0,
+            pitch: 30.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 45.0,
+        };
+        let orbit = generate_orbit_keyframes(start_cam, 2.0, 2.0, 180.0, 42.0, 10.0);
+        let sel = insert_camera_kfs_batch(&mut existing, orbit);
+        assert_eq!(existing.len(), 5); // 0.0, 2.0, 3.0, 4.0, 8.0
+        assert_eq!(sel, BTreeSet::from([1, 2, 3]));
+        assert!((existing[1].lon - 110.0).abs() < 1e-6);
+        assert!((existing[4].t - 8.0).abs() < 1e-6);
     }
 }

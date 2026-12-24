@@ -1368,6 +1368,146 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     app.add_camera_keyframe();
                 }
 
+                // Auto-Follow Target (locks camera lon/lat to an anchored layer dynamically)
+                ui.add_space(6.0);
+                let (follow_cur_id, follow_options) = {
+                    let scene = app.active_scene();
+                    let opts: Vec<(String, String)> = scene
+                        .layers
+                        .iter()
+                        .filter(|l| l.anchor().is_some())
+                        .map(|l| (l.id.clone(), l.name.clone()))
+                        .collect();
+                    (scene.camera_follow_layer_id.clone(), opts)
+                };
+                let follow_label = match follow_cur_id.as_deref() {
+                    None => "None",
+                    Some(id) => follow_options
+                        .iter()
+                        .find(|(lid, _)| lid == id)
+                        .map(|(_, name)| name.as_str())
+                        .unwrap_or("Missing Layer"),
+                };
+                let mut follow_change: Option<Option<String>> = None;
+                ui.horizontal(|ui| {
+                    ui.label("Auto-Follow:")
+                        .on_hover_text("Dynamically lock camera lon/lat onto an anchored Pin, Text, or Image layer");
+                    egui::ComboBox::from_id_salt("camera_auto_follow_combo")
+                        .selected_text(truncate_chars(follow_label, 18))
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(follow_cur_id.is_none(), "None")
+                                .clicked()
+                                && follow_cur_id.is_some()
+                            {
+                                follow_change = Some(None);
+                            }
+                            for (lid, lname) in &follow_options {
+                                let selected = follow_cur_id.as_deref() == Some(lid.as_str());
+                                if ui.selectable_label(selected, lname).clicked() && !selected {
+                                    follow_change = Some(Some(lid.clone()));
+                                }
+                            }
+                        });
+                });
+                if let Some(new_target) = follow_change {
+                    let prev = app.project.clone();
+                    let target_name = new_target.as_ref().and_then(|id| {
+                        follow_options
+                            .iter()
+                            .find(|(lid, _)| lid == id)
+                            .map(|(_, name)| name.clone())
+                    });
+                    app.active_scene_mut().camera_follow_layer_id = new_target;
+                    app.camera_override = None;
+                    app.record_snapshot(prev);
+                    app.status_msg = match target_name {
+                        Some(name) => format!("Camera auto-following '{name}'"),
+                        None => "Camera auto-follow disabled".into(),
+                    };
+                }
+
+                // Collapsible 1-click Camera Orbit keyframe generator
+                ui.add_space(6.0);
+                let mut wants_generate_orbit = false;
+                let default_pitch = if cam.pitch > 0.5 { cam.pitch } else { 42.0 };
+                let mut orbit_pitch = app.orbit_pitch_deg.unwrap_or(default_pitch);
+                effect_card(
+                    ui,
+                    "cam_orbit_card",
+                    "Camera Orbit",
+                    false,
+                    |ui| {
+                        egui::Grid::new("cam_orbit_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                prop_row(ui, "Angle", |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 3.0;
+                                            for deg in [90.0, 180.0, 360.0, -90.0] {
+                                                let active =
+                                                    (app.orbit_angle_deg - deg).abs() < 0.01;
+                                                let lbl = format!("{deg:.0}°");
+                                                if ui
+                                                    .selectable_label(active, lbl)
+                                                    .clicked()
+                                                {
+                                                    app.orbit_angle_deg = deg;
+                                                }
+                                            }
+                                        });
+                                        ui.add(
+                                            egui::DragValue::new(&mut app.orbit_angle_deg)
+                                                .speed(5.0)
+                                                .range(-720.0..=720.0)
+                                                .suffix("°"),
+                                        );
+                                    });
+                                });
+                                prop_row(ui, "Duration", |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut app.orbit_duration_s)
+                                            .speed(0.1)
+                                            .range(0.5..=60.0)
+                                            .suffix("s"),
+                                    );
+                                });
+                                prop_row(ui, "Pitch", |ui| {
+                                    if ui
+                                        .add(
+                                            egui::DragValue::new(&mut orbit_pitch)
+                                                .speed(0.5)
+                                                .range(0.0..=75.0)
+                                                .suffix("°"),
+                                        )
+                                        .changed()
+                                    {
+                                        app.orbit_pitch_deg = Some(orbit_pitch);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                        if ui
+                            .button("Generate Orbit")
+                            .on_hover_text(
+                                "Insert Linear orbit keyframes starting at the playhead (<= 90° per segment)",
+                            )
+                            .clicked()
+                        {
+                            wants_generate_orbit = true;
+                        }
+                    },
+                );
+                if wants_generate_orbit {
+                    app.generate_camera_orbit(
+                        app.orbit_angle_deg,
+                        app.orbit_duration_s,
+                        orbit_pitch,
+                    );
+                }
+
                 let valid_sel: Vec<usize> = app
                     .selected_cam_kfs
                     .iter()

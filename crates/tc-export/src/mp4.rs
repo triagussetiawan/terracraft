@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tc_anim::camera::evaluate_camera;
+use tc_anim::camera::evaluate_scene_camera;
 use tc_audio::mix::mix_tracks_to_wav;
 use tc_core::project::Project;
 use tc_render::gpu::GpuContext;
@@ -98,7 +98,7 @@ pub async fn export_project_mp4(
             let scene_frames = (scene.duration_s.max(0.0) * fps as f64).round() as u64;
             for f in 0..scene_frames {
                 let t = f as f64 / fps as f64;
-                let cam = evaluate_camera(&scene.camera_keyframes, t);
+                let cam = evaluate_scene_camera(scene, t);
                 let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
                 for coord in visible_tiles_for_frustum(&frustum) {
                     needed.insert(coord);
@@ -199,7 +199,7 @@ pub async fn export_project_mp4(
             }
 
             let t = f as f64 / fps as f64;
-            let cam = evaluate_camera(&scene.camera_keyframes, t);
+            let cam = evaluate_scene_camera(scene, t);
 
             if settings.fetch_online_tiles {
                 let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
