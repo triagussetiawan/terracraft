@@ -1,0 +1,361 @@
+use serde_json::{json, Value};
+use tc_mcp::protocol::handle_json_line;
+use tc_mcp::tools::McpContext;
+use tempfile::tempdir;
+
+fn make_ctx(cache_root: &std::path::Path) -> McpContext {
+    McpContext::new(cache_root.join("cache")).expect("McpContext")
+}
+
+fn call_rpc(ctx: &McpContext, req: Value) -> Value {
+    let raw = handle_json_line(&req.to_string(), ctx).expect("expected JSON-RPC response");
+    serde_json::from_str(&raw).expect("valid JSON response")
+}
+
+fn call_tool(ctx: &McpContext, id: u64, name: &str, args: Value) -> (bool, Value) {
+    let resp = call_rpc(
+        ctx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": args
+            }
+        }),
+    );
+    let result = resp.get("result").expect("tool call must have result");
+    let is_err = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .expect("content[0].text string");
+    let parsed = serde_json::from_str::<Value>(text).unwrap_or_else(|_| Value::String(text.into()));
+    (is_err, parsed)
+}
+
+#[test]
+fn initialize_and_tools_list_expose_14_brand_neutral_tools() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+
+    let init = call_rpc(
+        &ctx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(init["result"]["serverInfo"]["name"], "terracraft-mcp");
+    assert!(init["result"]["capabilities"]["tools"].is_object());
+
+    let notif = handle_json_line(
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string(),
+        &ctx,
+    );
+    assert!(notif.is_none());
+
+    let list = call_rpc(
+        &ctx,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+    );
+    let tools = list["result"]["tools"].as_array().expect("tools array");
+    let expected_names = [
+        "create_project",
+        "get_project_summary",
+        "set_project_settings",
+        "search_location",
+        "add_camera_keyframe",
+        "add_border_layer",
+        "add_label_layer",
+        "add_pin_layer",
+        "add_route_layer",
+        "add_image_layer",
+        "add_audio_track",
+        "update_or_remove_layer",
+        "render_frame_png",
+        "export_mp4",
+    ];
+    assert_eq!(tools.len(), expected_names.len());
+
+    let actual_names: Vec<&str> = tools
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    for expected in expected_names {
+        assert!(
+            actual_names.contains(&expected),
+            "missing tool '{expected}' in {actual_names:?}"
+        );
+    }
+
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            !name.to_lowercase().contains("terracraft"),
+            "tool name '{name}' must be brand-neutral"
+        );
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "schema type for {name}");
+        assert!(schema["properties"].is_object(), "schema properties for {name}");
+        assert!(schema["required"].is_array(), "schema required for {name}");
+    }
+}
+
+#[test]
+fn end_to_end_authoring_summary_and_offline_png_render() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("demo.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+    let png_path = tmp.path().join("frames").join("frame_01.png");
+    let png_str = png_path.to_string_lossy().to_string();
+
+    let (is_err, created) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({
+            "path": proj_str,
+            "title": "MCP Integration Test",
+            "aspect": "9:16",
+            "fps": 30,
+            "duration_s": 12.0,
+            "basemap_id": "carto_dark"
+        }),
+    );
+    assert!(!is_err, "create_project failed: {created}");
+    assert_eq!(created["width"], 1080);
+    assert_eq!(created["height"], 1920);
+    assert!(proj_path.exists());
+
+    let (is_err, settings) = call_tool(
+        &ctx,
+        2,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "duration_s": 15.0,
+            "background": {
+                "mode": "gradient",
+                "color_top": [12, 24, 48, 255],
+                "color_bottom": [4, 8, 16, 255],
+                "edge_fade": 0.05
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings failed: {settings}");
+    assert_eq!(settings["duration_s"], 15.0);
+
+    let (is_err, kf) = call_tool(
+        &ctx,
+        3,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 2.5,
+            "lon": 106.8456,
+            "lat": -6.2088,
+            "zoom": 7.0,
+            "pitch": 20.0,
+            "bearing": 12.0,
+            "roll": 0.0,
+            "ease": "ease_in_out"
+        }),
+    );
+    assert!(!is_err, "add_camera_keyframe failed: {kf}");
+    assert_eq!(kf["keyframe_count"], 3);
+
+    // Replace keyframe near 2.5s (within 0.03s) without duplicating
+    let (is_err, kf2) = call_tool(
+        &ctx,
+        4,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 2.51,
+            "lon": 107.6191,
+            "lat": -6.9175,
+            "zoom": 7.5
+        }),
+    );
+    assert!(!is_err, "replace camera keyframe failed: {kf2}");
+    assert_eq!(kf2["keyframe_count"], 3);
+
+    let (is_err, label) = call_tool(
+        &ctx,
+        5,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "Jakarta",
+            "lon": 106.8456,
+            "lat": -6.2088,
+            "in_s": 0.0,
+            "out_s": 8.0,
+            "font_size": 36.0
+        }),
+    );
+    assert!(!is_err, "add_label_layer failed: {label}");
+    let label_id = label["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, pin) = call_tool(
+        &ctx,
+        6,
+        "add_pin_layer",
+        json!({
+            "path": proj_str,
+            "label": "Bandung",
+            "lon": 107.6191,
+            "lat": -6.9175,
+            "radius_px": 12.0
+        }),
+    );
+    assert!(!is_err, "add_pin_layer failed: {pin}");
+    let pin_id = pin["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, route) = call_tool(
+        &ctx,
+        7,
+        "add_route_layer",
+        json!({
+            "path": proj_str,
+            "name": "JKT-BDG",
+            "points": [[106.8456, -6.2088], [107.6191, -6.9175]],
+            "dashed": true,
+            "arrow_head": true,
+            "draw_on_s": [1.0, 4.0]
+        }),
+    );
+    assert!(!is_err, "add_route_layer failed: {route}");
+    assert_eq!(route["point_count"], 2);
+
+    let (is_err, summary) = call_tool(
+        &ctx,
+        8,
+        "get_project_summary",
+        json!({ "path": proj_str }),
+    );
+    assert!(!is_err, "get_project_summary failed: {summary}");
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 3);
+    assert!(layers[2].get("points").is_none(), "summary should omit raw route coordinates");
+    assert_eq!(layers[2]["point_count"], 2);
+
+    let (is_err, updated) = call_tool(
+        &ctx,
+        9,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": label_id,
+            "name": "Jakarta Label",
+            "visible": true,
+            "in_s": 0.5,
+            "out_s": 10.0
+        }),
+    );
+    assert!(!is_err, "update layer failed: {updated}");
+    assert_eq!(updated["name"], "Jakarta Label");
+    assert_eq!(updated["removed"], false);
+
+    let (is_err, removed) = call_tool(
+        &ctx,
+        10,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": pin_id,
+            "remove": true
+        }),
+    );
+    assert!(!is_err, "remove layer failed: {removed}");
+    assert_eq!(removed["removed"], true);
+
+    let (is_err, render) = call_tool(
+        &ctx,
+        11,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 2.5,
+            "output_png": png_str,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    assert_eq!(render["width"], 540);
+    assert_eq!(render["height"], 960);
+
+    let png_bytes = std::fs::read(&png_path).expect("rendered PNG must exist");
+    assert!(png_bytes.len() > 200, "PNG should be non-empty");
+    assert!(
+        png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "file must have valid PNG magic header"
+    );
+}
+
+#[test]
+fn invalid_inputs_return_structured_tool_errors() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let missing = tmp.path().join("does_not_exist.terracraft.json");
+
+    let (is_err, err_val) = call_tool(
+        &ctx,
+        1,
+        "get_project_summary",
+        json!({ "path": missing.to_string_lossy() }),
+    );
+    assert!(is_err, "missing file should set isError=true: {err_val}");
+
+    let proj_path = tmp.path().join("valid.terracraft.json");
+    let (is_err, _) = call_tool(
+        &ctx,
+        2,
+        "create_project",
+        json!({ "path": proj_path.to_string_lossy() }),
+    );
+    assert!(!is_err);
+
+    let (is_err, err_val) = call_tool(
+        &ctx,
+        3,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_path.to_string_lossy(),
+            "layer_id": "nonexistent-layer-id",
+            "remove": true
+        }),
+    );
+    assert!(is_err, "unknown layer_id should set isError=true: {err_val}");
+
+    let (is_err, err_val) = call_tool(
+        &ctx,
+        4,
+        "add_route_layer",
+        json!({
+            "path": proj_path.to_string_lossy(),
+            "points": [[106.0, -6.0]]
+        }),
+    );
+    assert!(is_err, "single-point route should set isError=true: {err_val}");
+
+    let (is_err, _) = call_tool(&ctx, 5, "unknown_tool_name", json!({}));
+    assert!(is_err);
+
+    let parse_err: Value =
+        serde_json::from_str(&handle_json_line("{not json", &ctx).unwrap()).unwrap();
+    assert_eq!(parse_err["error"]["code"], -32700);
+}

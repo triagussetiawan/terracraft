@@ -6,7 +6,7 @@ use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
 use tc_anim::camera::{evaluate_camera, CameraState};
 use tc_core::history::HistoryStack;
@@ -65,6 +65,8 @@ pub struct TerraCraftApp {
     pub dragging_layer_idx: Option<usize>,
     pub cached_tile_mb: f64,
     pub last_cache_check: Instant,
+    pub last_disk_mtime: Option<SystemTime>,
+    pub last_mtime_check: Instant,
 }
 
 impl TerraCraftApp {
@@ -133,6 +135,8 @@ impl TerraCraftApp {
             dragging_layer_idx: None,
             cached_tile_mb,
             last_cache_check: Instant::now(),
+            last_disk_mtime: None,
+            last_mtime_check: Instant::now(),
         }
     }
 
@@ -377,6 +381,8 @@ impl TerraCraftApp {
             match save_project_atomic(&path, &self.project) {
                 Ok(_) => {
                     self.project_path = Some(path.clone());
+                    self.last_disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    self.last_mtime_check = Instant::now();
                     self.status_msg = format!("Saved {}", path.display());
                 }
                 Err(e) => self.status_msg = format!("Save failed: {e}"),
@@ -393,6 +399,8 @@ impl TerraCraftApp {
                 Ok(p) => {
                     self.project = p;
                     self.project_path = Some(path.clone());
+                    self.last_disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                    self.last_mtime_check = Instant::now();
                     self.active_scene_idx = 0;
                     self.selected_layer_idx = None;
                     self.playhead_s = 0.0;
@@ -521,6 +529,47 @@ impl eframe::App for TerraCraftApp {
         if now.duration_since(self.last_cache_check) >= Duration::from_secs(4) {
             self.cached_tile_mb = self.tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
             self.last_cache_check = now;
+        }
+        // Poll for external .terracraft.json edits (e.g. from tc-mcp) every ~1.0s when idle
+        if let Some(ref p) = self.project_path {
+            if !self.playing && self.dragging_layer_idx.is_none() && !self.export.running {
+                if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
+                    self.last_mtime_check = now;
+                    if let Ok(mtime) = std::fs::metadata(p).and_then(|m| m.modified()) {
+                        let is_newer = self
+                            .last_disk_mtime
+                            .map(|prev| mtime > prev)
+                            .unwrap_or(true);
+                        if is_newer {
+                            if let Ok(reloaded) = load_project(p) {
+                                self.project = reloaded;
+                                self.last_disk_mtime = Some(mtime);
+                                self.camera_override = None;
+                                if !self.project.scenes.is_empty() {
+                                    self.active_scene_idx =
+                                        self.active_scene_idx.min(self.project.scenes.len() - 1);
+                                } else {
+                                    self.active_scene_idx = 0;
+                                }
+                                let layer_count = self
+                                    .project
+                                    .scenes
+                                    .get(self.active_scene_idx)
+                                    .map(|s| s.layers.len())
+                                    .unwrap_or(0);
+                                self.selected_layer_idx = if layer_count == 0 {
+                                    None
+                                } else {
+                                    self.selected_layer_idx.map(|i| i.min(layer_count - 1))
+                                };
+                                self.status_msg = "Reloaded external changes".into();
+                            }
+                            // Silently ignore transient read/parse errors mid-write and retry next tick.
+                        }
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(1000));
+            }
         }
 
         // Hotkeys

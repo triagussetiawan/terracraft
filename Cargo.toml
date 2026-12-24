@@ -9,6 +9,7 @@ members = [
     "crates/tc-render",
     "crates/tc-export",
     "crates/tc-app",
+    "crates/tc-mcp",
 ]
 
 [workspace.package]

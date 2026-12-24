@@ -1,0 +1,24 @@
+[package]
+name = "tc-mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "terracraft-mcp"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tc-anim = { path = "../tc-anim" }
+tc-core = { path = "../tc-core" }
+tc-export = { path = "../tc-export" }
+tc-geo = { path = "../tc-geo" }
+tc-render = { path = "../tc-render" }
+tc-tiles = { path = "../tc-tiles" }
+tiny-skia = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,1362 @@
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+use tc_anim::camera::evaluate_camera;
+use tc_core::project::{
+    Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CameraKeyframe, EasingKind, Layer,
+    LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
+};
+use tc_core::storage::{load_project, save_project_atomic};
+use tc_export::mp4::{export_project_mp4, ExportSettings};
+use tc_geo::formats::GeoGeometry;
+use tc_geo::search::SearchClient;
+use tc_render::anchor_pass::{render_anchor_layers, AnchorAssets};
+use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
+use tc_render::vector_pass::render_vector_layers;
+use tc_tiles::basemap::basemap_by_id;
+use tc_tiles::cache::DiskTileCache;
+use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
+use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
+use tiny_skia::Pixmap;
+use uuid::Uuid;
+
+pub struct McpContext {
+    pub rt: tokio::runtime::Runtime,
+    pub tiles: TileManager,
+    pub search_client: SearchClient,
+}
+
+impl McpContext {
+    pub fn new(cache_dir: PathBuf) -> Result<Self, String> {
+        let rt = tokio::runtime::Runtime::new()
+            .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+        let tiles = TileManager::new(
+            DiskTileCache::new(cache_dir.join("tiles"), 2048 * 1024 * 1024),
+            DEFAULT_FETCH_PARALLELISM,
+        );
+        let search_client = SearchClient::new(cache_dir.join("geo"));
+        Ok(Self {
+            rt,
+            tiles,
+            search_client,
+        })
+    }
+}
+
+pub fn tool_definitions() -> Value {
+    let rgba_schema = json!({
+        "type": "array",
+        "items": { "type": "integer", "minimum": 0, "maximum": 255 },
+        "minItems": 4,
+        "maxItems": 4
+    });
+
+    json!([
+        {
+            "name": "create_project",
+            "description": "Create a new .terracraft.json project file with 1 scene and default settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Output .terracraft.json file path." },
+                    "title": { "type": "string", "description": "Project title (default: 'Untitled Map')." },
+                    "aspect": { "type": "string", "enum": ["9:16", "16:9"], "description": "Video aspect ratio (default: '9:16')." },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 120, "description": "Frames per second (default: 30)." },
+                    "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Initial scene duration in seconds (default: 10.0)." },
+                    "basemap_id": { "type": "string", "description": "Basemap identifier (e.g. esri_world_imagery, osm_standard, carto_dark, carto_light)." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "get_project_summary",
+            "description": "Read a .terracraft.json project and return a compact summary of meta, settings, background, camera keyframes, layer metadata (without dumping full polygon coordinates), and audio tracks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .terracraft.json file." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "set_project_settings",
+            "description": "Update project basemap, scene duration, or default map background settings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to .terracraft.json file." },
+                    "basemap_id": { "type": "string", "description": "Basemap identifier." },
+                    "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Duration in seconds for the active/first scene." },
+                    "background": {
+                        "type": "object",
+                        "properties": {
+                            "mode": { "type": "string", "enum": ["solid", "gradient", "image"] },
+                            "color_top": rgba_schema,
+                            "color_bottom": rgba_schema,
+                            "image_path": { "type": ["string", "null"] },
+                            "edge_fade": { "type": "number", "minimum": 0.0, "maximum": 0.15 }
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "search_location",
+            "description": "Search for a real-world place using Photon/Nominatim with local caching and return matching coordinates and bounding boxes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Place name or search query." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum number of results (default: 8)." }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_camera_keyframe",
+            "description": "Insert or replace a camera keyframe near time t (within 0.03s), keeping keyframes sorted by time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "t": { "type": "number", "minimum": 0 },
+                    "lon": { "type": "number" },
+                    "lat": { "type": "number" },
+                    "zoom": { "type": "number" },
+                    "pitch": { "type": "number" },
+                    "bearing": { "type": "number" },
+                    "roll": { "type": "number" },
+                    "fov": { "type": "number" },
+                    "ease": {
+                        "type": "string",
+                        "enum": ["linear", "ease_in", "ease_out", "ease_in_out", "smooth_fly_to"]
+                    }
+                },
+                "required": ["path", "t", "lon", "lat", "zoom"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_border_layer",
+            "description": "Fetch a boundary polygon via Natural Earth 10m / Nominatim and append it as a polygon layer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "query": { "type": "string", "description": "Country, state, island, or region name." },
+                    "name": { "type": "string" },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "fill": rgba_schema,
+                    "stroke": rgba_schema,
+                    "stroke_width": { "type": "number", "minimum": 0 },
+                    "glow": { "type": "number", "minimum": 0 },
+                    "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "draw_on_s": {
+                        "type": ["array", "null"],
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2
+                    }
+                },
+                "required": ["path", "query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_label_layer",
+            "description": "Append an anchored text label layer to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "text": { "type": "string" },
+                    "lon": { "type": "number" },
+                    "lat": { "type": "number" },
+                    "height": { "type": "number" },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path"] },
+                    "scale_with_zoom": { "type": "boolean" },
+                    "ref_zoom": { "type": "number" },
+                    "color": rgba_schema,
+                    "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                    "stroke_color": rgba_schema,
+                    "stroke_width": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "text", "lon", "lat"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_pin_layer",
+            "description": "Append an anchored map pin marker layer to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "label": { "type": "string" },
+                    "lon": { "type": "number" },
+                    "lat": { "type": "number" },
+                    "height": { "type": "number" },
+                    "color": rgba_schema,
+                    "radius_px": { "type": "number", "exclusiveMinimum": 0 },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "label", "lon", "lat"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_route_layer",
+            "description": "Append a route polyline layer connecting [lon, lat] waypoints.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "name": { "type": "string" },
+                    "points": {
+                        "type": "array",
+                        "minItems": 2,
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    },
+                    "color": rgba_schema,
+                    "width": { "type": "number", "exclusiveMinimum": 0 },
+                    "dashed": { "type": "boolean" },
+                    "arrow_head": { "type": "boolean" },
+                    "curved_arc": { "type": "boolean" },
+                    "draw_on_s": {
+                        "type": ["array", "null"],
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2
+                    },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "points"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_image_layer",
+            "description": "Append an anchored image overlay layer to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "image_path": { "type": "string" },
+                    "lon": { "type": "number" },
+                    "lat": { "type": "number" },
+                    "height": { "type": "number" },
+                    "width_px": { "type": "number", "exclusiveMinimum": 0 },
+                    "height_px": { "type": "number", "exclusiveMinimum": 0 },
+                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path"] },
+                    "scale_with_zoom": { "type": "boolean" },
+                    "ref_zoom": { "type": "number" },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "image_path", "lon", "lat"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_audio_track",
+            "description": "Append an audio track (voiceover, bgm, or sfx) to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "audio_path": { "type": "string" },
+                    "role": { "type": "string", "enum": ["voiceover", "bgm", "sfx"] },
+                    "start_s": { "type": "number", "minimum": 0 },
+                    "volume": { "type": "number", "minimum": 0 },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "audio_path"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "update_or_remove_layer",
+            "description": "Update common metadata (name, visible, in_s, out_s) on a layer by layer_id, or remove it when remove=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "layer_id": { "type": "string" },
+                    "remove": { "type": "boolean" },
+                    "name": { "type": "string" },
+                    "visible": { "type": "boolean" },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "layer_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "render_frame_png",
+            "description": "Render a single frame at time t to a PNG file for visual inspection (defaults to max 960px on the long edge).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "t": { "type": "number", "minimum": 0 },
+                    "output_png": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 16, "maximum": 3840 },
+                    "height": { "type": "integer", "minimum": 16, "maximum": 3840 },
+                    "fetch_online_tiles": { "type": "boolean", "description": "Fetch visible tiles and parent fallbacks online (default: true)." }
+                },
+                "required": ["path", "t", "output_png"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "export_mp4",
+            "description": "Export the full project deterministically to an H.264 MP4 video using FFmpeg.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "output_mp4": { "type": "string" },
+                    "crf": { "type": "integer", "minimum": 0, "maximum": 51 },
+                    "fetch_online_tiles": { "type": "boolean" }
+                },
+                "required": ["path", "output_mp4"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+pub fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    match name {
+        "create_project" => tool_create_project(args),
+        "get_project_summary" => tool_get_project_summary(args),
+        "set_project_settings" => tool_set_project_settings(args),
+        "search_location" => tool_search_location(args, ctx),
+        "add_camera_keyframe" => tool_add_camera_keyframe(args),
+        "add_border_layer" => tool_add_border_layer(args, ctx),
+        "add_label_layer" => tool_add_label_layer(args),
+        "add_pin_layer" => tool_add_pin_layer(args),
+        "add_route_layer" => tool_add_route_layer(args),
+        "add_image_layer" => tool_add_image_layer(args),
+        "add_audio_track" => tool_add_audio_track(args),
+        "update_or_remove_layer" => tool_update_or_remove_layer(args),
+        "render_frame_png" => tool_render_frame_png(args, ctx),
+        "export_mp4" => tool_export_mp4(args, ctx),
+        other => Err(format!("Unknown tool: '{other}'")),
+    }
+}
+
+fn tool_create_project(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let title = opt_str(args, "title").unwrap_or("Untitled Map");
+    let aspect = match opt_str(args, "aspect").unwrap_or("9:16") {
+        "9:16" => AspectRatio::Portrait9x16,
+        "16:9" => AspectRatio::Landscape16x9,
+        other => return Err(format!("Invalid aspect '{other}': expected '9:16' or '16:9'")),
+    };
+    let fps = match args.get("fps") {
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "Parameter 'fps' must be a positive integer".to_string())?;
+            if !(1..=120).contains(&n) {
+                return Err("Parameter 'fps' must be between 1 and 120".into());
+            }
+            n as u32
+        }
+        None => 30,
+    };
+
+    let mut project = Project::new(title, aspect, fps);
+    if let Some(dur) = opt_f64(args, "duration_s")? {
+        if dur <= 0.0 {
+            return Err("Parameter 'duration_s' must be greater than 0".into());
+        }
+        project.scenes[0].duration_s = dur;
+    }
+    if let Some(bm) = opt_str(args, "basemap_id") {
+        project.settings.basemap_id = bm.to_string();
+    }
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "title": project.meta.title,
+        "aspect": if aspect == AspectRatio::Portrait9x16 { "9:16" } else { "16:9" },
+        "width": project.meta.width,
+        "height": project.meta.height,
+        "fps": project.meta.fps,
+        "duration_s": project.scenes[0].duration_s,
+        "basemap_id": project.settings.basemap_id,
+        "scene_id": project.scenes[0].id
+    }))
+}
+
+fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let project = load_existing(&path)?;
+
+    let scenes: Vec<Value> = project
+        .scenes
+        .iter()
+        .map(|s| {
+            let layers: Vec<Value> = s.layers.iter().map(layer_summary).collect();
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "duration_s": s.duration_s,
+                "background": s.background,
+                "effective_background": s.effective_background(&project.settings),
+                "camera_keyframes": s.camera_keyframes,
+                "layers": layers
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "schema_version": project.schema_version,
+        "meta": project.meta,
+        "settings": project.settings,
+        "total_duration_s": project.total_duration_s(),
+        "scenes": scenes,
+        "audio_tracks": project.audio_tracks
+    }))
+}
+
+fn layer_summary(layer: &Layer) -> Value {
+    let (layer_type, point_count, ring_count) = match &layer.kind {
+        LayerKind::Polygon { rings, .. } => {
+            let pts: usize = rings.iter().map(|r| r.len()).sum();
+            ("polygon", pts, Some(rings.len()))
+        }
+        LayerKind::Route { points, .. } => ("route", points.len(), None),
+        LayerKind::Text { .. } => ("text", 1, None),
+        LayerKind::Pin { .. } => ("pin", 1, None),
+        LayerKind::Image { .. } => ("image", 1, None),
+    };
+    let mut obj = json!({
+        "id": layer.id,
+        "name": layer.name,
+        "type": layer_type,
+        "visible": layer.visible,
+        "locked": layer.locked,
+        "in_s": layer.in_s,
+        "out_s": layer.out_s,
+        "point_count": point_count,
+        "keyframe_count": layer.keyframes.len()
+    });
+    if let Some(rc) = ring_count {
+        obj["ring_count"] = json!(rc);
+    }
+    obj
+}
+
+fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let mut project = load_existing(&path)?;
+
+    if let Some(bm) = opt_str(args, "basemap_id") {
+        project.settings.basemap_id = bm.to_string();
+    }
+    if let Some(dur) = opt_f64(args, "duration_s")? {
+        if dur <= 0.0 {
+            return Err("Parameter 'duration_s' must be greater than 0".into());
+        }
+        let scene = ensure_first_scene_mut(&mut project);
+        scene.duration_s = dur;
+    }
+    if let Some(bg_val) = args.get("background") {
+        let bg_obj = bg_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'background' must be an object".to_string())?;
+        let bg = &mut project.settings.default_background;
+        if let Some(mode_str) = bg_obj.get("mode").and_then(Value::as_str) {
+            bg.mode = match mode_str {
+                "solid" => BackgroundMode::Solid,
+                "gradient" => BackgroundMode::Gradient,
+                "image" => BackgroundMode::Image,
+                other => {
+                    return Err(format!(
+                        "Invalid background mode '{other}': expected 'solid', 'gradient', or 'image'"
+                    ))
+                }
+            };
+        }
+        if let Some(v) = bg_obj.get("color_top") {
+            bg.color_top = parse_rgba_value(v, "background.color_top")?;
+        }
+        if let Some(v) = bg_obj.get("color_bottom") {
+            bg.color_bottom = parse_rgba_value(v, "background.color_bottom")?;
+        }
+        if let Some(v) = bg_obj.get("image_path") {
+            if v.is_null() {
+                bg.image_path = None;
+            } else if let Some(s) = v.as_str() {
+                bg.image_path = Some(PathBuf::from(s));
+            } else {
+                return Err("Parameter 'background.image_path' must be a string or null".into());
+            }
+        }
+        if let Some(v) = bg_obj.get("edge_fade") {
+            let f = v
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| "Parameter 'background.edge_fade' must be a finite number".to_string())?;
+            bg.edge_fade = (f as f32).clamp(0.0, 0.15);
+        }
+    }
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "basemap_id": project.settings.basemap_id,
+        "duration_s": project.scenes.first().map(|s| s.duration_s).unwrap_or(0.0),
+        "default_background": project.settings.default_background
+    }))
+}
+
+fn tool_search_location(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let query = req_str(args, "query")?.trim();
+    if query.is_empty() {
+        return Err("Parameter 'query' cannot be empty".into());
+    }
+    let limit = match args.get("limit") {
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "Parameter 'limit' must be a positive integer".to_string())?
+            .clamp(1, 20) as usize,
+        None => 8,
+    };
+
+    let mut results = ctx
+        .rt
+        .block_on(ctx.search_client.search(query))
+        .map_err(|e| format!("Location search failed: {e}"))?;
+    results.truncate(limit);
+
+    let items: Vec<Value> = results
+        .into_iter()
+        .map(|r| {
+            json!({
+                "display_name": r.display_name,
+                "category": r.category,
+                "lon": r.lon,
+                "lat": r.lat,
+                "bbox": r.bbox
+            })
+        })
+        .collect();
+
+    Ok(json!({
+        "query": query,
+        "results": items
+    }))
+}
+
+fn tool_add_camera_keyframe(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let t = req_f64(args, "t")?;
+    if t < 0.0 {
+        return Err("Parameter 't' must be >= 0".into());
+    }
+    let lon = req_f64(args, "lon")?;
+    let lat = req_f64(args, "lat")?;
+    let zoom = req_f64(args, "zoom")?;
+    let pitch = opt_f64(args, "pitch")?.unwrap_or(0.0);
+    let bearing = opt_f64(args, "bearing")?.unwrap_or(0.0);
+    let roll = opt_f64(args, "roll")?.unwrap_or(0.0);
+    let fov = opt_f64(args, "fov")?.unwrap_or(45.0);
+    let ease = match opt_str(args, "ease").unwrap_or("smooth_fly_to") {
+        "linear" => EasingKind::Linear,
+        "ease_in" => EasingKind::EaseIn,
+        "ease_out" => EasingKind::EaseOut,
+        "ease_in_out" => EasingKind::EaseInOut,
+        "smooth_fly_to" => EasingKind::SmoothFlyTo,
+        other => {
+            return Err(format!(
+                "Invalid ease '{other}': expected linear, ease_in, ease_out, ease_in_out, or smooth_fly_to"
+            ))
+        }
+    };
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    scene.camera_keyframes.retain(|k| (k.t - t).abs() > 0.03);
+    scene.camera_keyframes.push(CameraKeyframe {
+        t,
+        lon,
+        lat,
+        zoom,
+        pitch,
+        bearing,
+        roll,
+        fov,
+        ease,
+    });
+    scene
+        .camera_keyframes
+        .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    let count = scene.camera_keyframes.len();
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "t": t,
+        "lon": lon,
+        "lat": lat,
+        "zoom": zoom,
+        "pitch": pitch,
+        "bearing": bearing,
+        "roll": roll,
+        "fov": fov,
+        "keyframe_count": count
+    }))
+}
+
+fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let query = req_str(args, "query")?.trim();
+    if query.is_empty() {
+        return Err("Parameter 'query' cannot be empty".into());
+    }
+    let mut project = load_existing(&path)?;
+    let feat = ctx
+        .rt
+        .block_on(ctx.search_client.fetch_boundary_geojson(query))
+        .map_err(|e| format!("Boundary fetch failed: {e}"))?
+        .ok_or_else(|| format!("Boundary not found for '{query}'"))?;
+
+    let rings = match feat.geometry {
+        GeoGeometry::Polygon(r) => r,
+        GeoGeometry::LineString(pts) => vec![pts],
+        GeoGeometry::Point(_) => {
+            return Err(format!("Boundary for '{query}' is a point, not a polygon"))
+        }
+    };
+    if rings.is_empty() {
+        return Err(format!("Boundary for '{query}' returned no rings"));
+    }
+
+    let bbox = compute_rings_bbox(&rings);
+    let ring_count = rings.len();
+    let point_count: usize = rings.iter().map(|r| r.len()).sum();
+
+    let mut style = PolygonStyle::default();
+    if let Some(v) = args.get("fill") {
+        style.fill = parse_rgba_value(v, "fill")?;
+    }
+    if let Some(v) = args.get("stroke") {
+        style.stroke = parse_rgba_value(v, "stroke")?;
+    }
+    if let Some(w) = opt_f64(args, "stroke_width")? {
+        style.stroke_width = w.max(0.0) as f32;
+    }
+    if let Some(g) = opt_f64(args, "glow")? {
+        style.glow = g.max(0.0) as f32;
+    }
+    if let Some(d) = opt_f64(args, "dim_outside")? {
+        style.dim_outside = (d as f32).clamp(0.0, 1.0);
+    }
+    let draw_on_s = opt_draw_on(args)?;
+
+    let layer_name = opt_str(args, "name")
+        .map(String::from)
+        .or(feat.name)
+        .unwrap_or_else(|| query.to_string());
+
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+    let mut layer = Layer::new(
+        layer_name.clone(),
+        out_s,
+        LayerKind::Polygon {
+            rings,
+            style,
+            draw_on_s,
+        },
+    );
+    layer.in_s = in_s;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": layer_name,
+        "ring_count": ring_count,
+        "point_count": point_count,
+        "bbox": bbox
+    }))
+}
+
+fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let text = req_str(args, "text")?;
+    let lon = req_f64(args, "lon")?;
+    let lat = req_f64(args, "lat")?;
+    let height = opt_f64(args, "height")?.unwrap_or(0.0);
+    let orientation = parse_orientation(opt_str(args, "orientation"))?;
+    let scale_with_zoom = opt_bool(args, "scale_with_zoom")?.unwrap_or(false);
+    let ref_zoom = opt_f64(args, "ref_zoom")?;
+
+    let mut style = TextStyle::default();
+    if let Some(v) = args.get("color") {
+        style.color = parse_rgba_value(v, "color")?;
+    }
+    if let Some(fs) = opt_f64(args, "font_size")? {
+        if fs <= 0.0 {
+            return Err("Parameter 'font_size' must be > 0".into());
+        }
+        style.font_size = fs as f32;
+    }
+    if let Some(v) = args.get("stroke_color") {
+        style.stroke_color = parse_rgba_value(v, "stroke_color")?;
+    }
+    if let Some(sw) = opt_f64(args, "stroke_width")? {
+        style.stroke_width = sw.max(0.0) as f32;
+    }
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+
+    let mut layer = Layer::new(
+        text,
+        out_s,
+        LayerKind::Text {
+            text: text.to_string(),
+            anchor: Anchor {
+                lon,
+                lat,
+                height,
+                orientation,
+                ref_zoom,
+                scale_with_zoom,
+            },
+            style,
+        },
+    );
+    layer.in_s = in_s;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": text
+    }))
+}
+
+fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let label = req_str(args, "label")?;
+    let lon = req_f64(args, "lon")?;
+    let lat = req_f64(args, "lat")?;
+    let height = opt_f64(args, "height")?.unwrap_or(0.0);
+    let color = match args.get("color") {
+        Some(v) => parse_rgba_value(v, "color")?,
+        None => [125, 225, 255, 255],
+    };
+    let radius_px = match opt_f64(args, "radius_px")? {
+        Some(r) if r > 0.0 => r as f32,
+        Some(_) => return Err("Parameter 'radius_px' must be > 0".into()),
+        None => 10.0,
+    };
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+
+    let mut layer = Layer::new(
+        label,
+        out_s,
+        LayerKind::Pin {
+            label: label.to_string(),
+            anchor: Anchor {
+                lon,
+                lat,
+                height,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+            },
+            color,
+            radius_px,
+        },
+    );
+    layer.in_s = in_s;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": label
+    }))
+}
+
+fn tool_add_route_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let raw_pts = args
+        .get("points")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Parameter 'points' must be an array of [lon, lat] pairs".to_string())?;
+    if raw_pts.len() < 2 {
+        return Err("Parameter 'points' must contain at least 2 [lon, lat] pairs".into());
+    }
+    let mut points = Vec::with_capacity(raw_pts.len());
+    for (i, item) in raw_pts.iter().enumerate() {
+        let pair = item
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or_else(|| format!("points[{i}] must be a [lon, lat] pair"))?;
+        let lon = pair[0]
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("points[{i}][0] must be a finite number"))?;
+        let lat = pair[1]
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("points[{i}][1] must be a finite number"))?;
+        points.push([lon, lat]);
+    }
+
+    let name = opt_str(args, "name").unwrap_or("Route");
+    let mut style = RouteStyle::default();
+    if let Some(v) = args.get("color") {
+        style.color = parse_rgba_value(v, "color")?;
+    }
+    if let Some(w) = opt_f64(args, "width")? {
+        if w <= 0.0 {
+            return Err("Parameter 'width' must be > 0".into());
+        }
+        style.width = w as f32;
+    }
+    if let Some(d) = opt_bool(args, "dashed")? {
+        style.dashed = d;
+    }
+    if let Some(a) = opt_bool(args, "arrow_head")? {
+        style.arrow_head = a;
+    }
+    let curved_arc = opt_bool(args, "curved_arc")?.unwrap_or(false);
+    let draw_on_s = opt_draw_on(args)?;
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+    let point_count = points.len();
+
+    let mut layer = Layer::new(
+        name,
+        out_s,
+        LayerKind::Route {
+            points,
+            style,
+            draw_on_s,
+            curved_arc,
+        },
+    );
+    layer.in_s = in_s;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": name,
+        "point_count": point_count
+    }))
+}
+
+fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let image_path = PathBuf::from(req_str(args, "image_path")?);
+    let lon = req_f64(args, "lon")?;
+    let lat = req_f64(args, "lat")?;
+    let height = opt_f64(args, "height")?.unwrap_or(0.0);
+    let width_px = match opt_f64(args, "width_px")? {
+        Some(w) if w > 0.0 => w as f32,
+        Some(_) => return Err("Parameter 'width_px' must be > 0".into()),
+        None => 96.0,
+    };
+    let height_px = match opt_f64(args, "height_px")? {
+        Some(h) if h > 0.0 => h as f32,
+        Some(_) => return Err("Parameter 'height_px' must be > 0".into()),
+        None => 96.0,
+    };
+    let orientation = parse_orientation(opt_str(args, "orientation"))?;
+    let scale_with_zoom = opt_bool(args, "scale_with_zoom")?.unwrap_or(false);
+    let ref_zoom = opt_f64(args, "ref_zoom")?;
+
+    let name = image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Image")
+        .to_string();
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+
+    let mut layer = Layer::new(
+        name.clone(),
+        out_s,
+        LayerKind::Image {
+            path: image_path,
+            anchor: Anchor {
+                lon,
+                lat,
+                height,
+                orientation,
+                ref_zoom,
+                scale_with_zoom,
+            },
+            width_px,
+            height_px,
+            path_layer_id: None,
+        },
+    );
+    layer.in_s = in_s;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": name
+    }))
+}
+
+fn tool_add_audio_track(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let audio_path = PathBuf::from(req_str(args, "audio_path")?);
+    let role_str = opt_str(args, "role").unwrap_or("voiceover");
+    let role = match role_str {
+        "voiceover" => AudioRole::Voiceover,
+        "bgm" => AudioRole::Bgm,
+        "sfx" => AudioRole::Sfx,
+        other => {
+            return Err(format!(
+                "Invalid role '{other}': expected 'voiceover', 'bgm', or 'sfx'"
+            ))
+        }
+    };
+    let start_s = opt_f64(args, "start_s")?.unwrap_or(0.0).max(0.0);
+    let volume = opt_f64(args, "volume")?.unwrap_or(1.0).max(0.0) as f32;
+    let fade_in_s = opt_f64(args, "fade_in_s")?.unwrap_or(0.0).max(0.0);
+    let fade_out_s = opt_f64(args, "fade_out_s")?.unwrap_or(0.0).max(0.0);
+
+    let name = audio_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Audio")
+        .to_string();
+    let track_id = Uuid::new_v4().to_string();
+
+    let mut project = load_existing(&path)?;
+    project.audio_tracks.push(AudioTrack {
+        id: track_id.clone(),
+        name: name.clone(),
+        role,
+        path: audio_path,
+        start_s,
+        volume,
+        fade_in_s,
+        fade_out_s,
+    });
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "track_id": track_id,
+        "name": name,
+        "role": role_str
+    }))
+}
+
+fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let layer_id = req_str(args, "layer_id")?;
+    let remove = opt_bool(args, "remove")?.unwrap_or(false);
+
+    let mut project = load_existing(&path)?;
+    let mut found: Option<(usize, usize)> = None;
+    for (si, scene) in project.scenes.iter().enumerate() {
+        if let Some(li) = scene.layers.iter().position(|l| l.id == layer_id) {
+            found = Some((si, li));
+            break;
+        }
+    }
+    let Some((si, li)) = found else {
+        return Err(format!("Layer not found: '{layer_id}'"));
+    };
+
+    if remove {
+        project.scenes[si].layers.remove(li);
+        save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+        return Ok(json!({
+            "layer_id": layer_id,
+            "removed": true
+        }));
+    }
+
+    let (name, visible, in_s, out_s) = {
+        let layer = &mut project.scenes[si].layers[li];
+        if let Some(new_name) = opt_str(args, "name") {
+            layer.name = new_name.to_string();
+        }
+        if let Some(vis) = opt_bool(args, "visible")? {
+            layer.visible = vis;
+        }
+        let next_in = opt_f64(args, "in_s")?.unwrap_or(layer.in_s);
+        let next_out = opt_f64(args, "out_s")?.unwrap_or(layer.out_s);
+        if next_in < 0.0 || next_out < next_in {
+            return Err(format!(
+                "Invalid layer timing: in_s={next_in}, out_s={next_out}"
+            ));
+        }
+        layer.in_s = next_in;
+        layer.out_s = next_out;
+        (layer.name.clone(), layer.visible, layer.in_s, layer.out_s)
+    };
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "removed": false,
+        "name": name,
+        "visible": visible,
+        "in_s": in_s,
+        "out_s": out_s
+    }))
+}
+
+fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let t = req_f64(args, "t")?;
+    if t < 0.0 {
+        return Err("Parameter 't' must be >= 0".into());
+    }
+    let output_png = req_path(args, "output_png")?;
+    let fetch_online = opt_bool(args, "fetch_online_tiles")?.unwrap_or(true);
+
+    let project = load_existing(&path)?;
+    if project.scenes.is_empty() {
+        return Err("Project contains no scenes".into());
+    }
+
+    let (w, h) = resolve_preview_dimensions(
+        project.meta.width,
+        project.meta.height,
+        args.get("width").and_then(Value::as_u64),
+        args.get("height").and_then(Value::as_u64),
+    );
+
+    let (scene, local_t) = scene_at_time(&project, t);
+    let cam = evaluate_camera(&scene.camera_keyframes, local_t);
+    let basemap = basemap_by_id(&project.settings.basemap_id);
+
+    if fetch_online {
+        let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom);
+        let mut needed: HashSet<TileCoord> = HashSet::new();
+        for coord in visible_tiles_for_frustum(&frustum) {
+            needed.insert(coord);
+            for parent in parent_tiles(coord, 2) {
+                needed.insert(parent);
+            }
+        }
+        let mut unique: Vec<TileCoord> = needed.into_iter().collect();
+        unique.sort_by_key(|c| (c.z, c.y, c.x));
+        let _ = ctx.rt.block_on(ctx.tiles.ensure_tiles_concurrent(
+            basemap,
+            &unique,
+            Duration::from_secs(6),
+            DEFAULT_FETCH_PARALLELISM,
+            None,
+            |_, _| {},
+        ));
+    }
+
+    // Mirrors SceneRenderer::compose_pixmap directly using tc-render's public CPU passes
+    // so headless environments without a GPU driver can still inspect rendered frames.
+    let mut pixmap = Pixmap::new(w, h).ok_or_else(|| "Failed to allocate render pixmap".to_string())?;
+    let mut bg_cache = BackgroundCache::default();
+    let mut assets = AnchorAssets::new();
+    let background = scene.effective_background(&project.settings);
+
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        basemap,
+        &ctx.tiles,
+        None,
+        false,
+        background,
+        &mut bg_cache,
+    );
+    render_vector_layers(&mut pixmap, &cam, &scene.layers, local_t);
+    render_anchor_layers(&mut pixmap, &cam, &scene.layers, local_t, &mut assets);
+
+    if let Some(parent) = output_png.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create output directory: {e}"))?;
+        }
+    }
+    pixmap
+        .save_png(&output_png)
+        .map_err(|e| format!("Failed to save PNG '{}': {e}", output_png.display()))?;
+
+    Ok(json!({
+        "output_png": output_png.to_string_lossy(),
+        "width": w,
+        "height": h,
+        "t": t
+    }))
+}
+
+fn tool_export_mp4(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let output_mp4 = req_path(args, "output_mp4")?;
+    let crf = match args.get("crf") {
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| "Parameter 'crf' must be an integer between 0 and 51".to_string())?
+            .min(51) as u8,
+        None => 18,
+    };
+    let fetch_online_tiles = opt_bool(args, "fetch_online_tiles")?.unwrap_or(true);
+
+    let project = load_existing(&path)?;
+    let duration_s = project.total_duration_s();
+    let mut settings = ExportSettings::default_for(output_mp4.clone());
+    settings.crf = crf;
+    settings.fetch_online_tiles = fetch_online_tiles;
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    ctx.rt
+        .block_on(export_project_mp4(
+            &project,
+            &ctx.tiles,
+            &settings,
+            cancel,
+            |_progress| {},
+        ))
+        .map_err(|e| format!("MP4 export failed: {e}"))?;
+
+    Ok(json!({
+        "output_mp4": output_mp4.to_string_lossy(),
+        "duration_s": duration_s
+    }))
+}
+
+fn resolve_preview_dimensions(
+    proj_w: u32,
+    proj_h: u32,
+    req_w: Option<u64>,
+    req_h: Option<u64>,
+) -> (u32, u32) {
+    let pw = proj_w.max(1) as f64;
+    let ph = proj_h.max(1) as f64;
+    let aspect = pw / ph;
+
+    let (w, h) = match (req_w, req_h) {
+        (Some(w), Some(h)) => (w as f64, h as f64),
+        (Some(w), None) => {
+            let wf = w as f64;
+            (wf, (wf / aspect).round())
+        }
+        (None, Some(h)) => {
+            let hf = h as f64;
+            ((hf * aspect).round(), hf)
+        }
+        (None, None) => {
+            let max_edge = 960.0;
+            let scale = (max_edge / pw.max(ph)).min(1.0);
+            ((pw * scale).round(), (ph * scale).round())
+        }
+    };
+
+    ((w as u32).clamp(16, 3840), (h as u32).clamp(16, 3840))
+}
+
+fn scene_at_time(project: &Project, t: f64) -> (&Scene, f64) {
+    let mut acc = 0.0;
+    for scene in &project.scenes {
+        let dur = scene.duration_s.max(0.0);
+        if t < acc + dur {
+            return (scene, (t - acc).max(0.0));
+        }
+        acc += dur;
+    }
+    let last = project.scenes.last().expect("scenes checked non-empty");
+    (last, last.duration_s.max(0.0))
+}
+
+fn ensure_first_scene_mut(project: &mut Project) -> &mut Scene {
+    if project.scenes.is_empty() {
+        project.scenes.push(Scene::default_indonesia("Scene 1"));
+    }
+    &mut project.scenes[0]
+}
+
+fn load_existing(path: &Path) -> Result<Project, String> {
+    if !path.exists() {
+        return Err(format!("Project file not found: '{}'", path.display()));
+    }
+    load_project(path).map_err(|e| format!("Failed to load project '{}': {e}", path.display()))
+}
+
+fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("Missing or invalid string parameter '{key}'"))
+}
+
+fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key).and_then(Value::as_str)
+}
+
+fn req_path(args: &Value, key: &str) -> Result<PathBuf, String> {
+    let s = req_str(args, key)?.trim();
+    if s.is_empty() {
+        return Err(format!("Parameter '{key}' cannot be empty"));
+    }
+    Ok(PathBuf::from(s))
+}
+
+fn req_f64(args: &Value, key: &str) -> Result<f64, String> {
+    args.get(key)
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("Missing or invalid numeric parameter '{key}'"))
+}
+
+fn opt_f64(args: &Value, key: &str) -> Result<Option<f64>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(Some)
+            .ok_or_else(|| format!("Parameter '{key}' must be a finite number")),
+    }
+}
+
+fn opt_bool(args: &Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("Parameter '{key}' must be a boolean")),
+    }
+}
+
+fn parse_rgba_value(v: &Value, key: &str) -> Result<[u8; 4], String> {
+    let arr = v
+        .as_array()
+        .filter(|a| a.len() == 4)
+        .ok_or_else(|| format!("Parameter '{key}' must be an [r, g, b, a] array"))?;
+    let mut out = [0u8; 4];
+    for (i, item) in arr.iter().enumerate() {
+        let n = item
+            .as_u64()
+            .filter(|&x| x <= 255)
+            .ok_or_else(|| format!("{key}[{i}] must be an integer 0..=255"))?;
+        out[i] = n as u8;
+    }
+    Ok(out)
+}
+
+fn parse_orientation(s: Option<&str>) -> Result<OrientationMode, String> {
+    match s.unwrap_or("billboard") {
+        "flat_on_map" => Ok(OrientationMode::FlatOnMap),
+        "billboard" => Ok(OrientationMode::Billboard),
+        "follow_path" => Ok(OrientationMode::FollowPath),
+        other => Err(format!(
+            "Invalid orientation '{other}': expected 'flat_on_map', 'billboard', or 'follow_path'"
+        )),
+    }
+}
+
+fn opt_in_out(args: &Value, default_out: f64) -> Result<(f64, f64), String> {
+    let in_s = opt_f64(args, "in_s")?.unwrap_or(0.0);
+    let out_s = opt_f64(args, "out_s")?.unwrap_or(default_out);
+    if in_s < 0.0 || out_s < in_s {
+        return Err(format!("Invalid timing range: in_s={in_s}, out_s={out_s}"));
+    }
+    Ok((in_s, out_s))
+}
+
+fn opt_draw_on(args: &Value) -> Result<Option<(f64, f64)>, String> {
+    match args.get("draw_on_s") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| "Parameter 'draw_on_s' must be [start_s, end_s] or null".to_string())?;
+            let start = arr[0]
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| "draw_on_s[0] must be a finite number".to_string())?;
+            let end = arr[1]
+                .as_f64()
+                .filter(|x| x.is_finite())
+                .ok_or_else(|| "draw_on_s[1] must be a finite number".to_string())?;
+            Ok(Some((start, end)))
+        }
+    }
+}
+
+fn compute_rings_bbox(rings: &[Vec<[f64; 2]>]) -> [f64; 4] {
+    let (mut min_lon, mut min_lat, mut max_lon, mut max_lat) =
+        (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for ring in rings {
+        for p in ring {
+            min_lon = min_lon.min(p[0]);
+            min_lat = min_lat.min(p[1]);
+            max_lon = max_lon.max(p[0]);
+            max_lat = max_lat.max(p[1]);
+        }
+    }
+    if min_lon.is_finite() {
+        [min_lon, min_lat, max_lon, max_lat]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}

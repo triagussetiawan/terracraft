@@ -4139,6 +4139,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tc-mcp"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tc-anim",
+ "tc-core",
+ "tc-export",
+ "tc-geo",
+ "tc-render",
+ "tc-tiles",
+ "tempfile",
+ "tiny-skia",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "tc-render"
 version = "0.1.0"
 dependencies = [

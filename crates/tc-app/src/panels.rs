@@ -162,6 +162,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
 fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.project = project;
     app.project_path = None;
+    app.last_disk_mtime = None;
     app.active_scene_idx = 0;
     app.selected_layer_idx = None;
     app.selected_kf_idx = None;

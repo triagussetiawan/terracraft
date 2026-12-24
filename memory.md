@@ -12,7 +12,7 @@
 - **Primary Outputs:** `9:16` (`1080x1920`) Shorts (40-70s) and `16:9` (`1920x1080`) Long videos (7-13 min) at `30 fps`, sharp MP4 (H.264).
 - **Source of Truth PRD:** `docs/PRD.md`.
 
-## 1. Architecture (8 Rust Crates)
+## 1. Architecture (9 Rust Crates)
 - `tc-core`: `.terracraft.json` schema (`CURRENT_SCHEMA_VERSION = 1`), multi-scene model, undo/redo history, atomic save + autosave.
 - `tc-geo`: Right-handed Mercator projection, `.geojson`/`.kml`/`.gpx`/`.csv` importers, Douglas-Peucker simplifier, Photon/Nominatim search & boundary fetcher, Natural Earth 10m local coastline priority.
 - `tc-tiles`: Frustum LOD, validated disk LRU cache, async tile fetcher, 4 basemaps (`esri_world_imagery`, `osm_standard`, `carto_dark`, `carto_light`).
@@ -20,7 +20,8 @@
 - `tc-render`: `wgpu` 2.5D tile, vector polygon/route, anchor, and text renderer; polar Mercator edge clamping; `REF_VIEWPORT_HEIGHT` scale normalization for WYSIWYG export.
 - `tc-audio`: Symphonia audio decode, waveform peaks, offline WAV mixdown.
 - `tc-export`: Deterministic multi-scene FFmpeg pipe MP4 exporter, Finalize pre-cache phase, hidden FFmpeg console (`CREATE_NO_WINDOW`).
-- `tc-app`: Native dark-mode desktop editor shell (`eframe` / `egui`), live audio playback, interactive multi-track timeline, viewport tools.
+- `tc-app`: Native dark-mode desktop editor shell (`eframe` / `egui`), live audio playback, interactive multi-track timeline, viewport tools, external file auto-reload (~1s poll).
+- `tc-mcp`: Standalone headless stdio JSON-RPC 2.0 MCP server (`terracraft-mcp.exe`) exposing 14 brand-neutral authoring, visual PNG inspection, and MP4 export tools over `.terracraft.json` (zero dependency on `tc-app`).
 
 ## 2. Core Data Format & Invariants
 - Project format: `.terracraft.json` (pretty JSON, `schema_version: 1`).
@@ -40,7 +41,7 @@
 
 ## 4. Build, Test & Run Commands
 - Test workspace: `cargo test --workspace`
-- Build release: `cargo build --release` -> binary at `target/release/terracraft.exe`
+- Build release: `cargo build --release` -> binaries at `target/release/terracraft.exe` and `target/release/terracraft-mcp.exe`
 - Performance/render release test (when needed): `cargo test --release --workspace`
 
 ## 5. Completed Tasks (Compact Log)
@@ -50,28 +51,33 @@
 - `EXP-01` (2026-12-24): Replaced heuristic `rot_factor`/column-major `128`-tile-capped selector in `tc-tiles/src/frustum.rs` with pure-`f64` exact ray-plane `CameraFrustum` projection (1-tile safety pad, center-out ordering, `256`-tile budget with graceful `z` step-down, `parent_tiles` helper); raised `TileManager` LRU cap to `512` tiles and added bounded-concurrency `ensure_tiles_concurrent` (4 parallel tasks, cancel-safe); unified preview (`tc-render/src/tiles_pass.rs::frustum_for_camera` + parent fallback loading when any tile is missing) and MP4 export (`tc-export/src/mp4.rs` Finalize scans every actual frame `0..scene_frames`, includes `z-1`/`z-2` parents sorted low-`z` first). Added 6 unit tests (44/44 debug & release passed).
 
 - `RND-01` (2026-12-24): Added `BackgroundMode` (`Solid`, `Gradient`, `Image`), `MapBackground` (`color_top`, `color_bottom`, `image_path`, `edge_fade`), `ProjectSettings::default_background`, `Scene::background` (`None` inherits project default), and `Scene::effective_background` in `tc-core` with `#[serde(default)]` backward compatibility. Replaced polar Mercator vertical-streak clamping (`my.clamp(0.0005, 0.9995)`) in `tc-render/src/tiles_pass.rs` with custom background rendering (`BackgroundCache` keyed by `(path, modified_time)` for cover-fit bilinear images with `color_top` fallback) and smoothstep `polar_edge_alpha` fading over `[0.0, 1.0]`. Wired `effective_background` identically in `tc-app` preview and `tc-export` MP4 export, and added a compact collapsible `Background` section inside `Map & Search` with `Override for this scene`, mode selector, RGBA color pickers, image pick/clear, `Edge Fade` slider, and discrete undo/redo snapshots. Added 5 unit tests (49/49 debug & release passed).
+- `MCP-01` (2026-12-24): Added `crates/tc-mcp` (`terracraft-mcp.exe`) stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) with 14 brand-neutral tools covering project setup, summary, settings/background, location search, camera keyframes, border/label/pin/route/image/audio layers, update/remove layer, offline/online `render_frame_png` (using `tc-render`'s public CPU passes matching `SceneRenderer::compose_pixmap` without requiring a GPU device), and `export_mp4`. Added non-intrusive ~1s external `.terracraft.json` auto-reload in `tc-app` (`last_disk_mtime`/`last_mtime_check`, skipped during playback/drag/export, silent retry on mid-write errors). Added 3 integration tests in `tc-mcp` (52/52 workspace tests passed).
 
 ## 6. Known Issues & Technical Debt
 - `terracraft.exe` does not yet have a `--version` CLI flag.
-- Pending owner manual verification of `EXP-01` (missing/flickering tiles) and `RND-01` (custom background & polar edge fade) in preview and MP4 export on Windows (Ryzen 5 5600G).
+- Pending owner manual verification of `MCP-01` (connecting `terracraft-mcp.exe` to an MCP client, running tool authoring + `render_frame_png`, and confirming `tc-app` auto-reload status).
 
 ## 7. External Data Sources & Limits
 - Free/open sources only (no paid API keys): Esri World Imagery, OSM Standard, CARTO Dark/Light, Photon (autocomplete, `lang=en`), Nominatim (`polygon_geojson=1`, respect ~1 req/s + local disk cache), Natural Earth 10m offline coastlines.
 
 ## 8. Key Decisions & Trade-offs
 - **Full Rust (`egui` + `wgpu`)** locked as primary stack for low RAM and fast 5600G performance (Tauri + MapLibre remains fallback only if v2.0 3D Globe/Terrain spikes stall).
+- **Single-timeline workflow preferred over multi-scene:** Owner decided multi-scene transitions/management are unnecessary (even for 10-13 min videos, which will be edited locally on 5600G and rendered on Colab). Keep `scenes: Vec<Scene>` (1 scene) in `tc-core` for schema compatibility, and prioritize **timeline horizontal zoom/scroll** instead when editing long videos.
+- **File-based MCP (`tc-mcp`) built right after v1.0:** Owner wants AI agents to author `.terracraft.json` via MCP (`terracraft-mcp.exe`) with brand-neutral tool names (future-proof for app rename) + auto-reload in `tc-app` + `render_frame_png` for AI visual self-checks. Keep `.terracraft.json` extension for now until final app name is chosen.
 - **Google Colab Render Bundle** deferred to v2.0; `.terracraft.json` schema is already compatible and does not block v1.x UI/feature work.
 - **Single `memory.md` hub + fresh-session execution** adopted via `RULES.md`.
 
 ## 9. Active / Next Task
-- **Next up:** Owner manual verification of `RND-01` (Solid/Gradient/Image backgrounds, per-scene override, polar edge fade, WYSIWYG preview vs MP4) and `EXP-01` (9:16 & 16:9 export); then plan Phase 2 (v1.5) priorities.
+- **Next up:** Owner manual check of `MCP-01`, then begin Phase 2 (v1.5) planning (timeline horizontal zoom/scroll or Graph Editor / Style Presets).
 
 ## 10. Roadmap
-- **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix (`passed` by owner check on tiles; custom background requested), `RND-01` Custom Map Background + Polar Edge Fade implemented (`done`), pending owner verification (`next`).
+- **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix (`passed`), `RND-01` Custom Map Background + Polar Edge Fade (`passed`).
+- **Phase 1.5 (AI/MCP Foundation):** `MCP-01` File-Based `tc-mcp` stdio server + `tc-app` auto-reload (`done`, pending owner check).
 - **Phase 2 (v1.5 Creative, History & Automation):** Graph Editor Bezier, Auto-Keyframe, Camera Orbit/Auto-Follow, Historical Borders Browser, Custom Map Styling, Callout templates + Auto-SFX, `.srt` Subtitles, 2D Overlays & Post-FX, Style Presets, Smart Corridor Prefetch, `.kmz`/`.shp` import.
 - **Phase 3 (v2.0 3D & Cloud Render):** 3D Globe Mode, 3D Terrain (Terrarium), `.glb/.gltf` + `standing 3D`, local PMTiles, Google Colab Render Bundle (`.zip` + `.ipynb` + Linux headless runner).
 
 ## 11. Owner Check
 - `UI-01` Option C layout: **passed** (owner reported missing right-side tiles & flickering in MP4 export -> tracked as `EXP-01`).
 - `EXP-01`: missing/flickering tiles resolved per owner check; owner requested custom background to replace polar vertical streak clamping -> tracked as `RND-01`.
-- `RND-01` implemented on 2026-12-24 (`cargo test --workspace` & `--release`: 49 passed; release exe rebuilt). Pending owner check: Solid/Gradient/Image background + polar edge fade, project default vs per-scene override (`+ Scene` inheritance), and WYSIWYG match in 9:16/16:9 MP4 export.
+- `RND-01`: **passed** (2026-12-24).
+- `MCP-01` implemented on 2026-12-24 (`cargo test --workspace`: 52 passed; release exes rebuilt). Pending owner check: stdio MCP client hookup, 14-tool authoring + `render_frame_png`, and `tc-app` external auto-reload.
