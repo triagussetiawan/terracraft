@@ -20,7 +20,9 @@ use tc_core::history::HistoryStack;
 use tc_core::project::{
     sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerGroup,
     LayerKeyframe, LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
+    SubtitleCue,
 };
+use tc_core::srt::parse_srt;
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
 use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
 use tc_geo::formats::{import_geo_file, GeoGeometry};
@@ -67,6 +69,8 @@ pub struct TerraCraftApp {
     pub orbit_duration_s: f64,
     pub orbit_pitch_deg: Option<f64>,
     pub selected_audio_idx: Option<usize>,
+    pub selected_subtitle_idx: Option<usize>,
+    pub subtitle_drag_undo_snapshot: Option<Project>,
     pub pending_autosave_recovery: Option<(PathBuf, PathBuf)>,
     pub playhead_s: f64,
     pub playing: bool,
@@ -170,6 +174,8 @@ impl TerraCraftApp {
             orbit_duration_s: 4.0,
             orbit_pitch_deg: None,
             selected_audio_idx: None,
+            selected_subtitle_idx: None,
+            subtitle_drag_undo_snapshot: None,
             pending_autosave_recovery: None,
             playhead_s: 0.0,
             playing: false,
@@ -236,6 +242,14 @@ impl TerraCraftApp {
     pub fn active_scene_mut(&mut self) -> &mut Scene {
         let idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
         &mut self.project.scenes[idx]
+    }
+
+    pub fn active_scene_start_s(&self) -> f64 {
+        let idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
+        self.project.scenes[..idx]
+            .iter()
+            .map(|s| s.duration_s.max(0.0))
+            .sum()
     }
 
     pub fn current_camera(&self) -> CameraState {
@@ -306,6 +320,7 @@ impl TerraCraftApp {
         }
         self.selected_layer_idx = Some(idx);
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
     }
 
     pub fn clear_cam_kf_interaction(&mut self) {
@@ -320,14 +335,68 @@ impl TerraCraftApp {
     pub fn select_audio(&mut self, idx: usize) {
         self.selected_audio_idx = Some(idx);
         self.selected_layer_idx = None;
+        self.selected_subtitle_idx = None;
         self.selected_cam_kfs.clear();
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
     }
 
+    pub fn select_subtitle(&mut self, idx: usize) {
+        self.selected_subtitle_idx = Some(idx);
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.selected_cam_kfs.clear();
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+    }
+
+    pub fn add_subtitle_cue(&mut self) {
+        let prev = self.project.clone();
+        let scene_start = self.active_scene_start_s();
+        let dur = self.active_scene().duration_s.max(0.5);
+        let local_start = self.playhead_s.clamp(0.0, (dur - 0.1).max(0.0));
+        let local_end = (local_start + 3.0).min(dur.max(local_start + 0.1));
+        self.project.subtitles.push(SubtitleCue::new(
+            scene_start + local_start,
+            scene_start + local_end,
+            "New caption",
+        ));
+        let new_idx = self.project.subtitles.len() - 1;
+        self.select_subtitle(new_idx);
+        self.record_snapshot(prev);
+        self.status_msg = format!("Added subtitle at {local_start:.2}s");
+    }
+
+    pub fn import_srt_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SRT Subtitles", &["srt"])
+            .pick_file()
+        {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let cues = parse_srt(&content);
+                    if cues.is_empty() {
+                        self.status_msg = "No valid cues found in .srt file".into();
+                        return;
+                    }
+                    let count = cues.len();
+                    let prev = self.project.clone();
+                    self.project.subtitles = cues;
+                    self.select_subtitle(0);
+                    self.record_snapshot(prev);
+                    self.status_msg = format!("Imported {count} subtitle cue(s)");
+                }
+                Err(e) => {
+                    self.status_msg = format!("SRT import failed: {e}");
+                }
+            }
+        }
+    }
+
     pub fn select_camera(&mut self) {
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
     }
@@ -337,6 +406,7 @@ impl TerraCraftApp {
         self.selected_cam_kfs.insert(idx);
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
     }
@@ -347,6 +417,7 @@ impl TerraCraftApp {
         }
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
     }
@@ -356,6 +427,7 @@ impl TerraCraftApp {
         self.selected_cam_kfs = (0..len).collect();
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
         if len > 0 {
@@ -415,6 +487,7 @@ impl TerraCraftApp {
             self.selected_cam_kfs = pasted_indices;
             self.selected_layer_idx = None;
             self.selected_audio_idx = None;
+            self.selected_subtitle_idx = None;
             self.active_vertex_idx = None;
             self.dragging_vertex = None;
             self.camera_override = None;
@@ -444,6 +517,7 @@ impl TerraCraftApp {
         self.selected_cam_kfs = inserted;
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
         self.camera_override = None;
@@ -585,6 +659,8 @@ impl TerraCraftApp {
                 self.selected_cam_kfs.clear();
                 self.clear_cam_kf_interaction();
                 self.selected_audio_idx = None;
+                self.selected_subtitle_idx = None;
+                self.subtitle_drag_undo_snapshot = None;
                 self.timeline_zoom = 1.0;
                 self.timeline_scroll_s = 0.0;
                 self.timeline_drag_layer_idx = None;
@@ -1051,6 +1127,7 @@ impl eframe::App for TerraCraftApp {
                 && self.kf_drag_anchor_t.is_none()
                 && self.kf_marquee_start.is_none()
                 && self.graph_drag_undo_snapshot.is_none()
+                && self.subtitle_drag_undo_snapshot.is_none()
                 && !self.export.running
             {
                 if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
@@ -1087,6 +1164,12 @@ impl eframe::App for TerraCraftApp {
                                     None
                                 } else {
                                     self.selected_audio_idx.map(|i| i.min(audio_count - 1))
+                                };
+                                let subtitle_count = self.project.subtitles.len();
+                                self.selected_subtitle_idx = if subtitle_count == 0 {
+                                    None
+                                } else {
+                                    self.selected_subtitle_idx.map(|i| i.min(subtitle_count - 1))
                                 };
                                 let kf_count = self
                                     .project
@@ -1700,6 +1783,11 @@ impl eframe::App for TerraCraftApp {
                     preview_scene_opt = Some(cloned);
                 }
             }
+            let global_subtitle_t: f64 = self.project.scenes[..scene_idx]
+                .iter()
+                .map(|s| s.duration_s.max(0.0))
+                .sum::<f64>()
+                + self.playhead_s;
             let scene = preview_scene_opt
                 .as_ref()
                 .unwrap_or(&self.project.scenes[scene_idx]);
@@ -1715,6 +1803,9 @@ impl eframe::App for TerraCraftApp {
                 Some(rt_handle),
                 bg,
                 map_style,
+                &self.project.subtitles,
+                &self.project.subtitle_style,
+                global_subtitle_t,
                 cfg,
             );
 

@@ -28,20 +28,23 @@ impl Default for AnchorAssets {
     }
 }
 
+pub(crate) fn load_system_font() -> Option<FontArc> {
+    let candidates = [
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ];
+    candidates.iter().find_map(|p| {
+        let bytes = std::fs::read(p).ok()?;
+        FontArc::try_from_vec(bytes).ok()
+    })
+}
+
 impl AnchorAssets {
     pub fn new() -> Self {
-        let candidates = [
-            r"C:\Windows\Fonts\segoeuib.ttf",
-            r"C:\Windows\Fonts\segoeui.ttf",
-            r"C:\Windows\Fonts\arialbd.ttf",
-            r"C:\Windows\Fonts\arial.ttf",
-        ];
-        let font = candidates.iter().find_map(|p| {
-            let bytes = std::fs::read(p).ok()?;
-            FontArc::try_from_vec(bytes).ok()
-        });
         Self {
-            font,
+            font: load_system_font(),
             images: HashMap::new(),
         }
     }
@@ -965,7 +968,7 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.finish()
 }
 
-fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 4]) {
+pub(crate) fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 4]) {
     if let Some(path) = rounded_rect_path(x, y, w, h, r) {
         let mut p = Paint::default();
         p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
@@ -999,7 +1002,7 @@ fn stroke_rounded_rect(
     }
 }
 
-fn measure_text_width(font: Option<&FontArc>, text: &str, font_size: f32) -> f32 {
+pub(crate) fn measure_text_width(font: Option<&FontArc>, text: &str, font_size: f32) -> f32 {
     let Some(font) = font else {
         return text.chars().count() as f32 * font_size * 0.56;
     };

@@ -1204,6 +1204,12 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     );
     render_vector_layers(&mut pixmap, &cam, scene, local_t);
     render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets);
+    tc_render::subtitle_pass::render_subtitles_pass(
+        &mut pixmap,
+        &project.subtitles,
+        &project.subtitle_style,
+        t,
+    );
 
     if let Some(parent) = output_png.parent() {
         if !parent.as_os_str().is_empty() {

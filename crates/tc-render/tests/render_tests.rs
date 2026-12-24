@@ -5,7 +5,7 @@ use tc_anim::camera::CameraState;
 use tc_core::project::{
     Anchor, BackgroundMode, CalloutPreset, CalloutStyle, Layer, LayerGroup, LayerKeyframe,
     LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle, RouteStyle, Scene,
-    TextStyle,
+    SubtitleStyle, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -84,6 +84,9 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &[],
+            &SubtitleStyle::default(),
+            0.0,
             cfg,
         )
         .expect("render rgba");
@@ -120,6 +123,9 @@ fn dim_outside_darkens_background_outside_polygon() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &[],
+            &SubtitleStyle::default(),
+            0.0,
             cfg,
         )
         .expect("base render");
@@ -135,6 +141,9 @@ fn dim_outside_darkens_background_outside_polygon() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &[],
+            &SubtitleStyle::default(),
+            0.0,
             cfg,
         )
         .expect("dim render");

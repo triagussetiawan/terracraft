@@ -107,6 +107,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 app.selected_cam_kfs.clear();
                                 app.clear_cam_kf_interaction();
                                 app.selected_audio_idx = None;
+                                app.selected_subtitle_idx = None;
                                 app.playhead_s = 0.0;
                                 app.camera_override = None;
                             }
@@ -126,6 +127,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     app.selected_cam_kfs.clear();
                     app.clear_cam_kf_interaction();
                     app.selected_audio_idx = None;
+                    app.selected_subtitle_idx = None;
                     app.playhead_s = 0.0;
                     app.camera_override = None;
                     app.status_msg = format!("Added Scene {n}");
@@ -170,6 +172,8 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.selected_cam_kfs.clear();
     app.clear_cam_kf_interaction();
     app.selected_audio_idx = None;
+    app.selected_subtitle_idx = None;
+    app.subtitle_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
@@ -395,6 +399,13 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         });
                         app.status_msg = format!("Added audio '{display}'");
                     }
+                }
+                if ui
+                    .small_button("+ Subtitle")
+                    .on_hover_text("Add a 3.0s caption cue at the playhead")
+                    .clicked()
+                {
+                    app.add_subtitle_cue();
                 }
             });
         });
@@ -1346,11 +1357,14 @@ fn draw_historical_era_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
 fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     let layer_count = app.active_scene().layers.len();
     let audio_count = app.project.audio_tracks.len();
+    let subtitle_count = app.project.subtitles.len();
     let mode = active_properties_mode(
         app.selected_layer_idx,
         layer_count,
         app.selected_audio_idx,
         audio_count,
+        app.selected_subtitle_idx,
+        subtitle_count,
     );
     let cam = app.current_camera();
 
@@ -1988,6 +2002,227 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     app.selected_audio_idx = None;
                     app.record_snapshot(prev);
                     app.status_msg = format!("Deleted audio track '{removed_name}'");
+                } else if wants_camera {
+                    app.select_camera();
+                }
+            }
+            PropertiesMode::Subtitle(idx) => {
+                let mut wants_camera = false;
+                let mut wants_import = false;
+                let mut wants_add = false;
+                let mut wants_delete = false;
+                let mut discrete_style_prev: Option<(bool, bool)> = None;
+                let max_t = app.project.total_duration_s().max(app.active_scene().duration_s);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Effect Controls: Subtitles")
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Camera")
+                            .on_hover_text("Switch to Camera properties")
+                            .clicked()
+                        {
+                            wants_camera = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .small_button("Import .srt")
+                        .on_hover_text("Replace cues with subtitles from an .srt file")
+                        .clicked()
+                    {
+                        wants_import = true;
+                    }
+                    if ui
+                        .small_button("+ Cue")
+                        .on_hover_text("Add a 3.0s caption cue at the playhead")
+                        .clicked()
+                    {
+                        wants_add = true;
+                    }
+                    if ui
+                        .small_button("Delete")
+                        .on_hover_text("Delete the selected subtitle cue")
+                        .clicked()
+                    {
+                        wants_delete = true;
+                    }
+                });
+                ui.add_space(6.0);
+
+                if let Some(cue) = app.project.subtitles.get_mut(idx) {
+                    let cue_id = cue.id.clone();
+                    effect_card(
+                        ui,
+                        ("ec_subtitle_cue", &cue_id),
+                        "Selected Cue",
+                        true,
+                        |ui| {
+                            egui::Grid::new(("ec_subtitle_cue_grid", &cue_id))
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    prop_row(ui, "Timing", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut cue.start_s)
+                                                        .speed(0.05)
+                                                        .range(0.0..=max_t.max(0.1))
+                                                        .fixed_decimals(2)
+                                                        .prefix("Start: ")
+                                                        .suffix("s"),
+                                                )
+                                                .changed()
+                                            {
+                                                if cue.end_s < cue.start_s + 0.1 {
+                                                    cue.end_s = cue.start_s + 0.1;
+                                                }
+                                            }
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut cue.end_s)
+                                                        .speed(0.05)
+                                                        .range((cue.start_s + 0.1)..=max_t.max(cue.start_s + 0.1))
+                                                        .fixed_decimals(2)
+                                                        .prefix("End: ")
+                                                        .suffix("s"),
+                                                )
+                                                .changed()
+                                            {
+                                                cue.end_s = cue.end_s.max(cue.start_s + 0.1);
+                                            }
+                                        });
+                                    });
+                                    prop_row(ui, "Text", |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut cue.text)
+                                                .desired_rows(3)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Caption text"),
+                                        );
+                                    });
+                                });
+                        },
+                    );
+                }
+
+                ui.add_space(6.0);
+                {
+                    let style = &mut app.project.subtitle_style;
+                    let old_enabled = style.enabled;
+                    let old_bg_pill = style.bg_pill;
+                    effect_card(
+                        ui,
+                        "ec_subtitle_style",
+                        "Subtitle Style",
+                        true,
+                        |ui| {
+                            egui::Grid::new("ec_subtitle_style_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    prop_row(ui, "Enabled", |ui| {
+                                        if ui.checkbox(&mut style.enabled, "Show captions").changed()
+                                        {
+                                            discrete_style_prev = Some((old_enabled, old_bg_pill));
+                                        }
+                                    });
+                                    prop_row(ui, "Font Size", |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut style.font_size, 12.0..=72.0)
+                                                .fixed_decimals(1)
+                                                .show_value(true),
+                                        );
+                                    });
+                                    prop_row(ui, "Bottom Margin", |ui| {
+                                        let mut pct = (style.bottom_margin_pct.clamp(0.04, 0.45)
+                                            * 100.0)
+                                            .clamp(4.0, 45.0);
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut pct, 4.0..=45.0)
+                                                    .fixed_decimals(1)
+                                                    .suffix("%")
+                                                    .show_value(true),
+                                            )
+                                            .on_hover_text(
+                                                "Safe-zone distance from bottom edge (higher clears Shorts/Reels UI)",
+                                            )
+                                            .changed()
+                                        {
+                                            style.bottom_margin_pct =
+                                                (pct / 100.0).clamp(0.04, 0.45);
+                                        }
+                                    });
+                                    prop_row(ui, "Text / Outline", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Text");
+                                            ui.color_edit_button_srgba_unmultiplied(
+                                                &mut style.color,
+                                            );
+                                            ui.label("Outline");
+                                            ui.color_edit_button_srgba_unmultiplied(
+                                                &mut style.stroke_color,
+                                            );
+                                        });
+                                    });
+                                    prop_row(ui, "Stroke W", |ui| {
+                                        ui.add(
+                                            egui::Slider::new(&mut style.stroke_width, 0.0..=12.0)
+                                                .fixed_decimals(1)
+                                                .show_value(true),
+                                        );
+                                    });
+                                    prop_row(ui, "BG Pill", |ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.checkbox(&mut style.bg_pill, "Show").changed() {
+                                                discrete_style_prev =
+                                                    Some((old_enabled, old_bg_pill));
+                                            }
+                                            ui.label("BG Color");
+                                            ui.color_edit_button_srgba_unmultiplied(
+                                                &mut style.bg_color,
+                                            );
+                                        });
+                                    });
+                                });
+                        },
+                    );
+                }
+
+                if let Some((old_enabled, old_bg_pill)) = discrete_style_prev {
+                    let mut prev = app.project.clone();
+                    prev.subtitle_style.enabled = old_enabled;
+                    prev.subtitle_style.bg_pill = old_bg_pill;
+                    app.record_snapshot(prev);
+                }
+
+                if wants_import {
+                    app.import_srt_dialog();
+                } else if wants_add {
+                    app.add_subtitle_cue();
+                } else if wants_delete {
+                    let prev = app.project.clone();
+                    if idx < app.project.subtitles.len() {
+                        app.project.subtitles.remove(idx);
+                    }
+                    let remaining = app.project.subtitles.len();
+                    app.selected_subtitle_idx = if remaining == 0 {
+                        None
+                    } else {
+                        Some(idx.min(remaining - 1))
+                    };
+                    app.record_snapshot(prev);
+                    app.status_msg = "Deleted subtitle cue".into();
                 } else if wants_camera {
                     app.select_camera();
                 }

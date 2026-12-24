@@ -179,6 +179,7 @@ pub async fn export_project_mp4(
         .ok_or_else(|| ExportError::FfmpegFailed("missing stdin pipe".into()))?;
 
     let mut global_frame = 0u64;
+    let mut scene_start_s = 0.0_f64;
     let cfg = RenderConfig {
         width: w,
         height: h,
@@ -199,6 +200,7 @@ pub async fn export_project_mp4(
             }
 
             let t = f as f64 / fps as f64;
+            let global_t = scene_start_s + t;
             let cam = evaluate_scene_camera(scene, t);
 
             if settings.fetch_online_tiles {
@@ -212,7 +214,18 @@ pub async fn export_project_mp4(
             let bg = scene.effective_background(&project.settings);
             let map_style = &project.settings.map_style;
             let frame_bytes = renderer.render_rgba_bytes(
-                &ctx, scene, t, &cam, basemap, tiles, bg, map_style, cfg,
+                &ctx,
+                scene,
+                t,
+                &cam,
+                basemap,
+                tiles,
+                bg,
+                map_style,
+                &project.subtitles,
+                &project.subtitle_style,
+                global_t,
+                cfg,
             )?;
             stdin.write_all(&frame_bytes)?;
 
@@ -223,6 +236,7 @@ pub async fn export_project_mp4(
                 scene_name: scene.name.clone(),
             });
         }
+        scene_start_s += scene.duration_s.max(0.0);
     }
 
     drop(stdin);

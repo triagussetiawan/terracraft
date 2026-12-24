@@ -26,6 +26,7 @@ pub enum PropertiesMode {
     Camera,
     Layer(usize),
     Audio(usize),
+    Subtitle(usize),
 }
 
 pub fn build_visuals() -> egui::Visuals {
@@ -101,6 +102,8 @@ pub fn active_properties_mode(
     layer_count: usize,
     selected_audio_idx: Option<usize>,
     audio_count: usize,
+    selected_subtitle_idx: Option<usize>,
+    subtitle_count: usize,
 ) -> PropertiesMode {
     if let Some(idx) = selected_layer_idx {
         if idx < layer_count {
@@ -110,6 +113,11 @@ pub fn active_properties_mode(
     if let Some(idx) = selected_audio_idx {
         if idx < audio_count {
             return PropertiesMode::Audio(idx);
+        }
+    }
+    if let Some(idx) = selected_subtitle_idx {
+        if idx < subtitle_count {
+            return PropertiesMode::Subtitle(idx);
         }
     }
     PropertiesMode::Camera
@@ -226,14 +234,17 @@ mod tests {
 
     #[test]
     fn properties_mode_falls_back_to_camera_when_none_or_out_of_bounds() {
-        assert_eq!(active_properties_mode(None, 3, None, 2), PropertiesMode::Camera);
-        assert_eq!(active_properties_mode(Some(1), 3, None, 2), PropertiesMode::Layer(1));
-        assert_eq!(active_properties_mode(Some(3), 3, None, 2), PropertiesMode::Camera);
-        assert_eq!(active_properties_mode(Some(0), 0, None, 0), PropertiesMode::Camera);
-        assert_eq!(active_properties_mode(None, 3, Some(1), 2), PropertiesMode::Audio(1));
-        assert_eq!(active_properties_mode(None, 3, Some(2), 2), PropertiesMode::Camera);
-        assert_eq!(active_properties_mode(Some(0), 3, Some(1), 2), PropertiesMode::Layer(0));
-        assert_eq!(active_properties_mode(Some(5), 3, Some(0), 2), PropertiesMode::Audio(0));
+        assert_eq!(active_properties_mode(None, 3, None, 2, None, 2), PropertiesMode::Camera);
+        assert_eq!(active_properties_mode(Some(1), 3, None, 2, None, 2), PropertiesMode::Layer(1));
+        assert_eq!(active_properties_mode(Some(3), 3, None, 2, None, 2), PropertiesMode::Camera);
+        assert_eq!(active_properties_mode(Some(0), 0, None, 0, None, 0), PropertiesMode::Camera);
+        assert_eq!(active_properties_mode(None, 3, Some(1), 2, None, 2), PropertiesMode::Audio(1));
+        assert_eq!(active_properties_mode(None, 3, Some(2), 2, None, 2), PropertiesMode::Camera);
+        assert_eq!(active_properties_mode(Some(0), 3, Some(1), 2, None, 2), PropertiesMode::Layer(0));
+        assert_eq!(active_properties_mode(Some(5), 3, Some(0), 2, None, 2), PropertiesMode::Audio(0));
+        assert_eq!(active_properties_mode(None, 3, None, 2, Some(1), 2), PropertiesMode::Subtitle(1));
+        assert_eq!(active_properties_mode(None, 3, None, 2, Some(2), 2), PropertiesMode::Camera);
+        assert_eq!(active_properties_mode(None, 3, Some(0), 2, Some(0), 2), PropertiesMode::Audio(0));
     }
 
     #[test]

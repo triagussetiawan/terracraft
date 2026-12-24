@@ -12,6 +12,10 @@ pub struct Project {
     pub scenes: Vec<Scene>,
     #[serde(default)]
     pub audio_tracks: Vec<AudioTrack>,
+    #[serde(default)]
+    pub subtitles: Vec<SubtitleCue>,
+    #[serde(default)]
+    pub subtitle_style: SubtitleStyle,
 }
 
 impl Project {
@@ -37,6 +41,8 @@ impl Project {
             settings: ProjectSettings::default(),
             scenes: vec![Scene::default_indonesia("Scene 1")],
             audio_tracks: Vec::new(),
+            subtitles: Vec::new(),
+            subtitle_style: SubtitleStyle::default(),
         }
     }
 
@@ -798,4 +804,108 @@ pub struct AudioTrack {
     pub fade_in_s: f64,
     #[serde(default)]
     pub fade_out_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleCue {
+    pub id: String,
+    pub start_s: f64,
+    pub end_s: f64,
+    pub text: String,
+}
+
+impl SubtitleCue {
+    pub fn new(start_s: f64, end_s: f64, text: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            start_s,
+            end_s,
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleStyle {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_subtitle_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_subtitle_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_subtitle_stroke_color")]
+    pub stroke_color: [u8; 4],
+    #[serde(default = "default_subtitle_stroke_width")]
+    pub stroke_width: f32,
+    #[serde(default = "default_subtitle_bg_color")]
+    pub bg_color: [u8; 4],
+    #[serde(default = "default_true")]
+    pub bg_pill: bool,
+    #[serde(default = "default_subtitle_bottom_margin_pct")]
+    pub bottom_margin_pct: f32,
+}
+
+fn default_subtitle_font_size() -> f32 {
+    28.0
+}
+
+fn default_subtitle_color() -> [u8; 4] {
+    [255, 255, 255, 255]
+}
+
+fn default_subtitle_stroke_color() -> [u8; 4] {
+    [0, 0, 0, 230]
+}
+
+fn default_subtitle_stroke_width() -> f32 {
+    3.0
+}
+
+fn default_subtitle_bg_color() -> [u8; 4] {
+    [14, 18, 24, 185]
+}
+
+fn default_subtitle_bottom_margin_pct() -> f32 {
+    0.14
+}
+
+impl Default for SubtitleStyle {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            font_size: default_subtitle_font_size(),
+            color: default_subtitle_color(),
+            stroke_color: default_subtitle_stroke_color(),
+            stroke_width: default_subtitle_stroke_width(),
+            bg_color: default_subtitle_bg_color(),
+            bg_pill: true,
+            bottom_margin_pct: default_subtitle_bottom_margin_pct(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_project_json_without_subtitles_deserializes_with_defaults() {
+        let project = Project::default_portrait("Legacy Test");
+        let mut val = serde_json::to_value(&project).unwrap();
+        let obj = val.as_object_mut().unwrap();
+        obj.remove("subtitles");
+        obj.remove("subtitle_style");
+
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        assert!(parsed.subtitles.is_empty());
+        assert_eq!(parsed.subtitle_style, SubtitleStyle::default());
+        assert!(parsed.subtitle_style.enabled);
+        assert_eq!(parsed.subtitle_style.font_size, 28.0);
+        assert_eq!(parsed.subtitle_style.color, [255, 255, 255, 255]);
+        assert_eq!(parsed.subtitle_style.stroke_color, [0, 0, 0, 230]);
+        assert_eq!(parsed.subtitle_style.stroke_width, 3.0);
+        assert_eq!(parsed.subtitle_style.bg_color, [14, 18, 24, 185]);
+        assert!(parsed.subtitle_style.bg_pill);
+        assert!((parsed.subtitle_style.bottom_margin_pct - 0.14).abs() < 1e-6);
+    }
 }

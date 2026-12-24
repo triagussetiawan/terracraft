@@ -619,12 +619,18 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let layer_count = app.active_scene().layers.len();
                     let group_count = app.active_scene().groups.len();
                     let audio_count = app.project.audio_tracks.len();
+                    let show_subtitles_row = !app.project.subtitles.is_empty()
+                        || app.selected_subtitle_idx.is_some();
                     let effective_middle_h = if layer_count == 0 && group_count == 0 {
                         ROW_H
                     } else {
                         middle_rows_h
                     };
-                    let total_h = RULER_H + ROW_H + effective_middle_h + audio_count as f32 * ROW_H + 6.0;
+                    let total_h = RULER_H
+                        + ROW_H
+                        + effective_middle_h
+                        + (audio_count + usize::from(show_subtitles_row)) as f32 * ROW_H
+                        + 6.0;
 
                     let (area_rect, _) =
                         ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
@@ -2497,6 +2503,262 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 let t = &mut app.project.audio_tracks[a];
                                 t.start_s = (t.start_s + dt).clamp(0.0, dur);
                                 app.select_audio(a);
+                            }
+                        }
+                    }
+
+                    // Vertical Playhead line across all tracks (clipped to track lane)
+                    if show_subtitles_row {
+                        let ry = audio_y0 + audio_count as f32 * ROW_H;
+                        let scene_start_s = app.active_scene_start_s();
+                        let max_t = app.project.total_duration_s().max(dur);
+                        let subs_enabled = app.project.subtitle_style.enabled;
+                        let sub_selected = app.selected_subtitle_idx.is_some();
+                        let sub_count = app.project.subtitles.len();
+
+                        if sub_selected {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(area_rect.left(), ry),
+                                    Vec2::new(total_w, ROW_H),
+                                ),
+                                0.0,
+                                theme::accent_amber_soft(),
+                            );
+                        }
+                        painter.line_segment(
+                            [
+                                Pos2::new(area_rect.left(), ry + ROW_H),
+                                Pos2::new(area_rect.right(), ry + ROW_H),
+                            ],
+                            Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
+                        );
+
+                        // Eye toggle for global subtitle visibility
+                        let sub_vis_rect = Rect::from_center_size(
+                            Pos2::new(area_rect.left() + 14.0, ry + ROW_H * 0.5),
+                            Vec2::new(18.0, 18.0),
+                        );
+                        let sub_vis_resp = ui
+                            .interact(
+                                sub_vis_rect,
+                                ui.make_persistent_id("subtitles_vis_toggle"),
+                                Sense::click(),
+                            )
+                            .on_hover_text(if subs_enabled {
+                                "Hide subtitles"
+                            } else {
+                                "Show subtitles"
+                            });
+                        if sub_vis_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        paint_eye_icon(
+                            &painter,
+                            sub_vis_rect.center(),
+                            subs_enabled,
+                            sub_vis_resp.hovered(),
+                        );
+                        if sub_vis_resp.clicked() {
+                            let prev = app.project.clone();
+                            app.project.subtitle_style.enabled = !subs_enabled;
+                            app.record_snapshot(prev);
+                        }
+
+                        let sub_hdr_rect = Rect::from_min_max(
+                            Pos2::new(area_rect.left() + COL_VIS_END, ry),
+                            Pos2::new(area_rect.left() + HEADER_W - 6.0, ry + ROW_H),
+                        );
+                        let sub_hdr_resp = ui
+                            .interact(
+                                sub_hdr_rect,
+                                ui.make_persistent_id("subtitles_row_header"),
+                                Sense::click(),
+                            )
+                            .on_hover_text("Click to inspect Subtitle cues & style");
+                        if sub_hdr_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if sub_hdr_resp.clicked() && sub_count > 0 {
+                            let target = app
+                                .selected_subtitle_idx
+                                .filter(|&i| i < sub_count)
+                                .unwrap_or(0);
+                            app.select_subtitle(target);
+                        }
+                        let hdr_label = if sub_count > 0 {
+                            format!("Subtitles ({sub_count})")
+                        } else {
+                            "Subtitles".into()
+                        };
+                        painter.text(
+                            Pos2::new(sub_hdr_rect.left() + 6.0, ry + ROW_H * 0.5),
+                            egui::Align2::LEFT_CENTER,
+                            hdr_label,
+                            egui::FontId::proportional(11.5),
+                            if sub_selected {
+                                theme::ACCENT_AMBER
+                            } else if subs_enabled {
+                                Color32::from_rgb(154, 198, 224)
+                            } else {
+                                Color32::from_rgb(115, 122, 134)
+                            },
+                        );
+
+                        let mut any_sub_drag_active = false;
+                        let mut sub_drag_stopped = false;
+                        for ci in 0..sub_count {
+                            let (cue_id, c_start, c_end, c_text) = {
+                                let c = &app.project.subtitles[ci];
+                                (c.id.clone(), c.start_s, c.end_s, c.text.clone())
+                            };
+                            let local_start = c_start - scene_start_s;
+                            let local_end = c_end - scene_start_s;
+                            if local_end < 0.0 || local_start > dur {
+                                continue;
+                            }
+                            let x0 = time_to_x(local_start.clamp(0.0, dur));
+                            let x1 = time_to_x(local_end.clamp(0.0, dur)).max(x0 + 14.0);
+                            let raw_bar = Rect::from_min_max(
+                                Pos2::new(x0, ry + 4.0),
+                                Pos2::new(x1, ry + ROW_H - 4.0),
+                            );
+                            let is_sel = app.selected_subtitle_idx == Some(ci);
+                            let bar_col = if subs_enabled {
+                                Color32::from_rgb(62, 114, 148)
+                            } else {
+                                Color32::from_rgb(64, 68, 76)
+                            };
+                            lane_painter.rect_filled(raw_bar, 3.0, bar_col);
+                            if is_sel {
+                                lane_painter.rect_stroke(
+                                    raw_bar,
+                                    3.0,
+                                    Stroke::new(1.5_f32, theme::ACCENT_AMBER),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let bar_clip = raw_bar.intersect(lane_clip);
+                            if bar_clip.width() > 26.0 {
+                                let single_line = c_text.replace('\n', " ");
+                                let max_chars = ((bar_clip.width() - 12.0) / 6.0).max(2.0) as usize;
+                                let shown = truncate_chars(&single_line, max_chars);
+                                let text_painter = lane_painter.with_clip_rect(bar_clip.shrink2(Vec2::new(4.0, 0.0)));
+                                text_painter.text(
+                                    Pos2::new(raw_bar.left() + 6.0, raw_bar.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    shown,
+                                    egui::FontId::proportional(10.5),
+                                    Color32::from_rgb(236, 240, 246),
+                                );
+                            }
+
+                            if bar_clip.width() > 1.0 {
+                                let left_handle = Rect::from_min_max(
+                                    raw_bar.min,
+                                    Pos2::new(raw_bar.left() + HANDLE_W, raw_bar.bottom()),
+                                )
+                                .intersect(lane_clip);
+                                let right_handle = Rect::from_min_max(
+                                    Pos2::new(raw_bar.right() - HANDLE_W, raw_bar.top()),
+                                    raw_bar.max,
+                                )
+                                .intersect(lane_clip);
+                                let mid_rect = Rect::from_min_max(
+                                    Pos2::new(raw_bar.left() + HANDLE_W, raw_bar.top()),
+                                    Pos2::new(
+                                        (raw_bar.right() - HANDLE_W)
+                                            .max(raw_bar.left() + HANDLE_W),
+                                        raw_bar.bottom(),
+                                    ),
+                                )
+                                .intersect(lane_clip);
+
+                                if left_handle.width() > 1.0 {
+                                    let l_resp = ui.interact(
+                                        left_handle,
+                                        ui.make_persistent_id(("sub_in", &cue_id)),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if l_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    }
+                                    if l_resp.drag_started() {
+                                        app.select_subtitle(ci);
+                                        app.subtitle_drag_undo_snapshot = Some(app.project.clone());
+                                    }
+                                    if l_resp.dragged() {
+                                        any_sub_drag_active = true;
+                                        let dt = (l_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                        let c = &mut app.project.subtitles[ci];
+                                        c.start_s = (c.start_s + dt).clamp(0.0, (c.end_s - 0.1).max(0.0));
+                                    }
+                                    if l_resp.drag_stopped() {
+                                        sub_drag_stopped = true;
+                                    }
+                                }
+                                if right_handle.width() > 1.0 {
+                                    let r_resp = ui.interact(
+                                        right_handle,
+                                        ui.make_persistent_id(("sub_out", &cue_id)),
+                                        Sense::click_and_drag(),
+                                    );
+                                    if r_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                    }
+                                    if r_resp.drag_started() {
+                                        app.select_subtitle(ci);
+                                        app.subtitle_drag_undo_snapshot = Some(app.project.clone());
+                                    }
+                                    if r_resp.dragged() {
+                                        any_sub_drag_active = true;
+                                        let dt = (r_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                        let c = &mut app.project.subtitles[ci];
+                                        c.end_s = (c.end_s + dt).clamp((c.start_s + 0.1).min(max_t), max_t);
+                                    }
+                                    if r_resp.drag_stopped() {
+                                        sub_drag_stopped = true;
+                                    }
+                                }
+                                if mid_rect.width() > 1.0 {
+                                    let m_resp = ui
+                                        .interact(
+                                            mid_rect,
+                                            ui.make_persistent_id(("sub_move", &cue_id)),
+                                            Sense::click_and_drag(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{c_start:.2}s - {c_end:.2}s\n{}",
+                                            c_text
+                                        ));
+                                    if m_resp.clicked() {
+                                        app.select_subtitle(ci);
+                                    }
+                                    if m_resp.drag_started() {
+                                        app.select_subtitle(ci);
+                                        app.subtitle_drag_undo_snapshot = Some(app.project.clone());
+                                    }
+                                    if m_resp.dragged() {
+                                        any_sub_drag_active = true;
+                                        let dt = (m_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                        let c = &mut app.project.subtitles[ci];
+                                        let len_s = (c.end_s - c.start_s).max(0.1);
+                                        let new_start = (c.start_s + dt).clamp(0.0, (max_t - len_s).max(0.0));
+                                        c.start_s = new_start;
+                                        c.end_s = (new_start + len_s).min(max_t);
+                                    }
+                                    if m_resp.drag_stopped() {
+                                        sub_drag_stopped = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if sub_drag_stopped || (!primary_down && !any_sub_drag_active && app.subtitle_drag_undo_snapshot.is_some()) {
+                            if let Some(prev) = app.subtitle_drag_undo_snapshot.take() {
+                                if prev.subtitles != app.project.subtitles {
+                                    app.record_snapshot(prev);
+                                }
                             }
                         }
                     }

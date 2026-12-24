@@ -1,9 +1,10 @@
 use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
 use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
+use crate::subtitle_pass::render_subtitles_pass;
 use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use tc_anim::camera::CameraState;
-use tc_core::project::{MapBackground, MapStyle, Scene};
+use tc_core::project::{MapBackground, MapStyle, Scene, SubtitleCue, SubtitleStyle};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
 use tiny_skia::Pixmap;
@@ -123,6 +124,7 @@ impl SceneRenderer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn compose_pixmap(
         &mut self,
         scene: &Scene,
@@ -133,6 +135,9 @@ impl SceneRenderer {
         rt: Option<&tokio::runtime::Handle>,
         background: &MapBackground,
         map_style: &MapStyle,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
         cfg: RenderConfig,
     ) -> Pixmap {
         let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
@@ -149,6 +154,7 @@ impl SceneRenderer {
         );
         render_vector_layers(&mut pixmap, cam, scene, time_s);
         render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
+        render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
         pixmap
     }
 
@@ -241,6 +247,7 @@ impl SceneRenderer {
         pass.draw(0..3, 0..1);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_rgba_bytes(
         &mut self,
         ctx: &GpuContext,
@@ -251,10 +258,24 @@ impl SceneRenderer {
         tiles: &TileManager,
         background: &MapBackground,
         map_style: &MapStyle,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
         let pixmap = self.compose_pixmap(
-            scene, time_s, cam, basemap, tiles, None, background, map_style, cfg,
+            scene,
+            time_s,
+            cam,
+            basemap,
+            tiles,
+            None,
+            background,
+            map_style,
+            subtitles,
+            subtitle_style,
+            subtitle_time_s,
+            cfg,
         );
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Offscreen Export Texture"),
