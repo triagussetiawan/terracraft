@@ -368,6 +368,7 @@ pub async fn export_project_mp4(
                             atmosphere,
                             terrain,
                             cfg,
+                            Some(t),
                         );
                         sub_frames.push(bytes);
                     }
@@ -390,6 +391,7 @@ pub async fn export_project_mp4(
                         atmosphere,
                         terrain,
                         cfg,
+                        None,
                     )
                 }
             } else {
@@ -410,6 +412,7 @@ pub async fn export_project_mp4(
                     atmosphere,
                     terrain,
                     cfg,
+                    None,
                 )
             };
             stdin.write_all(&frame_bytes)?;

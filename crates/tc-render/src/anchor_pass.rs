@@ -136,6 +136,7 @@ pub fn render_anchor_layers(
     assets: &mut AnchorAssets,
     projection: ProjectionMode,
     elevation: Option<&ElevationField>,
+    counter_time_s: Option<f64>,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
@@ -311,8 +312,7 @@ pub fn render_anchor_layers(
                             1.0
                         };
                         let alpha_mul = eff_opacity * near_fade;
-                        let shadow_rx = (fs * text.chars().count().max(2) as f32 * 0.24)
-                            .clamp(10.0 * rs, 180.0 * rs);
+                        let shadow_rx = text_shadow_radius_px(fs, text.chars().count(), rs);
                         draw_shadow_and_stem(
                             pixmap,
                             gc_ref,
@@ -449,7 +449,12 @@ pub fn render_anchor_layers(
                             h,
                             rs,
                         );
-                        let progress = ((time_s - layer.in_s)
+                        let eff_counter_t = if style.preset == CalloutPreset::Counter {
+                            counter_time_s.unwrap_or(time_s)
+                        } else {
+                            time_s
+                        };
+                        let progress = ((eff_counter_t - layer.in_s)
                             / (layer.out_s - layer.in_s).max(1e-6))
                         .clamp(0.0, 1.0);
                         draw_callout_layer(
@@ -479,6 +484,11 @@ fn standing_pitch_squash(pitch_deg: f64) -> f32 {
     } else {
         0.30 + 0.70 * (p / 25.0).clamp(0.0, 1.0)
     }
+}
+
+/// Computes a compact, proportional ground shadow horizontal radius for text labels.
+pub fn text_shadow_radius_px(fs: f32, char_count: usize, rs: f32) -> f32 {
+    ((fs * 0.65) + (char_count.min(10) as f32) * fs * 0.08).clamp(8.0 * rs, 36.0 * rs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -941,12 +951,13 @@ fn draw_callout_layer(
             let card_y = ey - card_h * 0.5;
 
             if offset_len > 20.0 {
-                let join_x = if side_dir >= 0.0 {
-                    card_x
+                let (join_x, join_y, use_elbow, actual_dir) =
+                    counter_leader_target(ax, ex, ey, card_x, card_y, card_w, card_h, ox, oy);
+                if use_elbow {
+                    draw_elbow_leader(pixmap, ax, ay, join_x, join_y, actual_dir, line_w, accent);
                 } else {
-                    card_x + card_w
-                };
-                draw_elbow_leader(pixmap, ax, ay, join_x, ey, side_dir, line_w, accent);
+                    draw_line_segment(pixmap, ax, ay, join_x, join_y, line_w, accent);
+                }
                 draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
             }
 
@@ -1008,6 +1019,63 @@ fn draw_callout_anchor_dot(
     }
 }
 
+/// Computes the intermediate knee point `(kx, ty)` for an elbow leader from `(ax, ay)` to
+/// `(tx, ty)`, or `None` when a direct segment should be drawn so the knee never overshoots
+/// outside `ax..tx`.
+pub fn elbow_leader_knee(
+    ax: f32,
+    ay: f32,
+    tx: f32,
+    ty: f32,
+    side_dir: f32,
+) -> Option<(f32, f32)> {
+    let dir = if side_dir > 0.0 {
+        1.0
+    } else if side_dir < 0.0 {
+        -1.0
+    } else {
+        return None;
+    };
+    let dx = (tx - ax).abs();
+    let dy = (ty - ay).abs();
+    let knee_run = (dx * 0.35).min(dy.max(18.0));
+    if dir * (tx - ax) <= 0.0 || dx <= knee_run + 6.0 || dy <= 4.0 {
+        return None;
+    }
+    Some((tx - dir * knee_run, ty))
+}
+
+/// Computes the leader attachment target for a `CalloutPreset::Counter` card.
+/// Returns `(tx, ty, use_elbow, actual_dir)`.
+#[allow(clippy::too_many_arguments)]
+pub fn counter_leader_target(
+    ax: f32,
+    ex: f32,
+    ey: f32,
+    card_x: f32,
+    card_y: f32,
+    card_w: f32,
+    card_h: f32,
+    ox: f32,
+    oy: f32,
+) -> (f32, f32, bool, f32) {
+    if oy.abs() >= ox.abs() {
+        let join_y = if oy >= 0.0 { card_y } else { card_y + card_h };
+        let actual_dir = if ex >= ax { 1.0 } else { -1.0 };
+        (ex, join_y, false, actual_dir)
+    } else {
+        let left_x = card_x;
+        let right_x = card_x + card_w;
+        let join_x = if (left_x - ax).abs() <= (right_x - ax).abs() {
+            left_x
+        } else {
+            right_x
+        };
+        let actual_dir = if join_x >= ax { 1.0 } else { -1.0 };
+        (join_x, ey, true, actual_dir)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_elbow_leader(
     pixmap: &mut Pixmap,
@@ -1019,13 +1087,10 @@ fn draw_elbow_leader(
     width: f32,
     color: [u8; 4],
 ) {
-    let dx = (tx - ax).abs();
-    let dy = (ty - ay).abs();
-    let knee_run = (dx * 0.35).min(dy.max(18.0));
     let mut pb = PathBuilder::new();
     pb.move_to(ax, ay);
-    if dx > knee_run + 6.0 && dy > 4.0 {
-        pb.line_to(tx - side_dir * knee_run, ty);
+    if let Some((kx, ky)) = elbow_leader_knee(ax, ay, tx, ty, side_dir) {
+        pb.line_to(kx, ky);
     }
     pb.line_to(tx, ty);
     if let Some(path) = pb.finish() {

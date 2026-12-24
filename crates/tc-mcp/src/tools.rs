@@ -2172,6 +2172,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             mode,
             drape_elev,
+            None,
         );
     } else {
         render_tiles_pass(
@@ -2199,6 +2200,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             pb.from,
             drape_elev,
+            None,
         );
 
         let mut pixmap_to =
@@ -2228,6 +2230,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             pb.to,
             drape_elev,
+            None,
         );
 
         blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);

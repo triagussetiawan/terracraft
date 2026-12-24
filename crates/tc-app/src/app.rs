@@ -2187,6 +2187,7 @@ impl eframe::App for TerraCraftApp {
                 &self.project.settings.terrain,
                 cfg,
                 tile_draft,
+                None,
             );
             let overlay_elev = self.renderer.last_elevation();
             let overlay_drape = is_3d_relief_active(

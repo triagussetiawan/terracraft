@@ -9,7 +9,8 @@ use tc_core::project::{
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
-    format_callout_counter, render_anchor_layers, resolve_parent_delta, AnchorAssets,
+    counter_leader_target, elbow_leader_knee, format_callout_counter, render_anchor_layers,
+    resolve_parent_delta, text_shadow_radius_px, AnchorAssets,
 };
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
@@ -94,6 +95,7 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
             cfg,
+            None,
         )
         .expect("render rgba");
     assert_eq!(bytes.len(), 256 * 256 * 4);
@@ -138,6 +140,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
             cfg,
+            None,
         )
         .expect("base render");
 
@@ -161,6 +164,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
             cfg,
+            None,
         )
         .expect("dim render");
 
@@ -990,11 +994,11 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
     let mut assets = AnchorAssets::new();
 
     let mut zero_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None);
+    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None);
     assert!(zero_pm.data().iter().all(|&b| b == 0));
 
     let mut full_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
+    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
     assert!(full_pm.data().iter().any(|&b| b > 200));
 
     // Compare against no-shadow/no-stem to confirm shadow & stem draw extra pixels.
@@ -1004,7 +1008,7 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
         a.show_stem = false;
     }
     let mut plain_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
+    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
     let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
@@ -1078,14 +1082,14 @@ fn callout_presets_render_pixels_and_respect_fade() {
         scene.layers.push(layer);
 
         let mut faded = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None);
+        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None);
         assert!(
             faded.data().iter().all(|&b| b == 0),
             "expected no pixels at fade-in start for {preset:?}"
         );
 
         let mut visible = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None);
+        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
         let nz = visible.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(
             nz > 100,
@@ -1410,7 +1414,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_anti = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe, None);
+    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe, None, None);
     assert!(
         pm_anti.data().iter().all(|&b| b == 0),
         "antipode pin must be completely culled"
@@ -1437,7 +1441,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_front = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe, None);
+    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe, None, None);
     let fc = px_rgb(&pm_front, w / 2, h / 2);
     assert!(fc[0] > 200 && fc[1] < 80, "front pin must render red at center, got {fc:?}");
 }
@@ -1510,6 +1514,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         &atmo,
         &TerrainSettings::default(),
         cfg,
+        None,
     );
     let pm_globe = renderer.compose_pixmap(
         &scene,
@@ -1529,6 +1534,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         &atmo,
         &TerrainSettings::default(),
         cfg,
+        None,
     );
     let pm_mid = renderer.compose_pixmap(
         &scene,
@@ -1552,6 +1558,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         &atmo,
         &TerrainSettings::default(),
         cfg,
+        None,
     );
 
     // Find a pixel where Flat and Globe differ and verify midpoint is the average of the two.
@@ -1838,8 +1845,8 @@ fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
     for proj in [ProjectionMode::Mercator, ProjectionMode::Globe] {
         let mut pm_flat = Pixmap::new(256, 256).unwrap();
         let mut pm_draped = Pixmap::new(256, 256).unwrap();
-        render_anchor_layers(&mut pm_flat, &cam, &scene, 0.0, &mut assets, proj, None);
-        render_anchor_layers(&mut pm_draped, &cam, &scene, 0.0, &mut assets, proj, Some(&elev));
+        render_anchor_layers(&mut pm_flat, &cam, &scene, 0.0, &mut assets, proj, None, None);
+        render_anchor_layers(&mut pm_draped, &cam, &scene, 0.0, &mut assets, proj, Some(&elev), None);
         let y_flat = centroid_y(&pm_flat);
         let y_draped = centroid_y(&pm_draped);
         assert!(
@@ -1847,4 +1854,322 @@ fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
             "draped anchor over 5000m peak must project higher (smaller sy) for {proj:?}: flat={y_flat}, draped={y_draped}"
         );
     }
+}
+
+#[test]
+fn counter_callout_locks_progress_to_counter_time_s() {
+    let mut scene = Scene::default_indonesia("Counter Lock");
+    scene.layers.push(Layer::new(
+        "Counter",
+        10.0,
+        LayerKind::Callout {
+            title: "Population".into(),
+            subtitle: "".into(),
+            anchor: Anchor {
+                lon: 114.5,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: Some(5.0),
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            style: CalloutStyle {
+                preset: CalloutPreset::Counter,
+                counter_start: 0.0,
+                counter_end: 1000.0,
+                counter_decimals: 0,
+                ..CalloutStyle::default()
+            },
+        },
+    ));
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let mut assets = AnchorAssets::new();
+    let main_t = 2.0;
+    let sub_t = 6.0;
+
+    let mut pm_main = Pixmap::new(480, 320).expect("pixmap");
+    render_anchor_layers(
+        &mut pm_main,
+        &cam,
+        &scene,
+        main_t,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+
+    let mut pm_locked = Pixmap::new(480, 320).expect("pixmap");
+    render_anchor_layers(
+        &mut pm_locked,
+        &cam,
+        &scene,
+        sub_t,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        Some(main_t),
+    );
+
+    let mut pm_unlocked = Pixmap::new(480, 320).expect("pixmap");
+    render_anchor_layers(
+        &mut pm_unlocked,
+        &cam,
+        &scene,
+        sub_t,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+
+    assert_eq!(
+        pm_locked.data(),
+        pm_main.data(),
+        "counter locked to Some(main_t) must match frame rendered at main_t"
+    );
+    assert_ne!(
+        pm_locked.data(),
+        pm_unlocked.data(),
+        "counter locked to Some(main_t) must differ from unlocked sub_t render"
+    );
+}
+
+#[test]
+fn counter_leader_and_elbow_knee_never_overshoot_anchor_segment() {
+    let ax = 200.0_f32;
+    let ay = 200.0_f32;
+    let card_w = 140.0_f32;
+    let card_h = 80.0_f32;
+
+    for (label, ox, oy) in [
+        ("downward", 10.0_f32, 120.0_f32),
+        ("upward", -10.0_f32, -120.0_f32),
+        ("sideways", 80.0_f32, 30.0_f32),
+    ] {
+        let ex = ax + ox;
+        let ey = ay + oy;
+        let card_x = ex - card_w * 0.5;
+        let card_y = ey - card_h * 0.5;
+        let (tx, ty, use_elbow, actual_dir) =
+            counter_leader_target(ax, ex, ey, card_x, card_y, card_w, card_h, ox, oy);
+
+        if label == "downward" {
+            assert!(!use_elbow, "downward offset should attach directly to top edge");
+            assert!((tx - ex).abs() < 1e-4 && (ty - card_y).abs() < 1e-4);
+        } else if label == "upward" {
+            assert!(!use_elbow, "upward offset should attach directly to bottom edge");
+            assert!((tx - ex).abs() < 1e-4 && (ty - (card_y + card_h)).abs() < 1e-4);
+        } else {
+            assert!(use_elbow, "sideways offset should use elbow leader");
+            assert!((tx - card_x).abs() < 1e-4 && (ty - ey).abs() < 1e-4);
+            assert_eq!(actual_dir, 1.0);
+        }
+
+        if let Some((kx, _ky)) = elbow_leader_knee(ax, ay, tx, ty, actual_dir) {
+            let lo = ax.min(tx);
+            let hi = ax.max(tx);
+            assert!(
+                kx > lo && kx < hi,
+                "{label}: knee kx={kx} must lie strictly inside ({lo}, {hi})"
+            );
+        }
+    }
+
+    // Mismatched direction sign must skip the knee instead of folding backward.
+    assert_eq!(elbow_leader_knee(200.0, 200.0, 140.0, 320.0, 1.0), None);
+    assert_eq!(elbow_leader_knee(200.0, 200.0, 260.0, 320.0, -1.0), None);
+    // Sideways card overlapping ax horizontally picks the nearest edge with matching dir.
+    let (tx, _ty, use_elbow, actual_dir) =
+        counter_leader_target(200.0, 240.0, 230.0, 170.0, 190.0, 140.0, 80.0, 40.0, 30.0);
+    assert!(use_elbow);
+    assert_eq!(tx, 170.0);
+    assert_eq!(actual_dir, -1.0);
+    if let Some((kx, _)) = elbow_leader_knee(200.0, 200.0, tx, 230.0, actual_dir) {
+        assert!(kx > 170.0 && kx < 200.0, "overlapping knee kx={kx} must stay in (170, 200)");
+    }
+
+    // Pixel check: downward counter leader must stay on top edge without drawing a sideways triangle left of the card.
+    let mut scene = Scene::default_indonesia("Counter Down");
+    scene.layers.push(Layer::new(
+        "Counter",
+        10.0,
+        LayerKind::Callout {
+            title: "GDP".into(),
+            subtitle: "".into(),
+            anchor: Anchor {
+                lon: 114.5,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: Some(5.0),
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            style: CalloutStyle {
+                preset: CalloutPreset::Counter,
+                offset_px: [10.0, 120.0],
+                accent_color: [255, 40, 40, 255],
+                bg_color: [20, 24, 32, 240],
+                counter_start: 10.0,
+                counter_end: 20.0,
+                ..CalloutStyle::default()
+            },
+        },
+    ));
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let mut assets = AnchorAssets::new();
+    let w = 640u32;
+    let h = 640u32; // REF_VIEWPORT_HEIGHT -> rs = 1.0
+    let mut pm = Pixmap::new(w, h).expect("pixmap");
+    render_anchor_layers(
+        &mut pm,
+        &cam,
+        &scene,
+        5.0,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+    // Between the anchor (320, 320) and the card top (~y = 405), the direct leader stays
+    // strictly near x = 320..330 with zero stray pixels folded left of the anchor.
+    let mut stray_left = 0usize;
+    let mut leader_hits = 0usize;
+    for y in 332..392 {
+        for x in 100..312 {
+            let idx = (y * w as usize + x) * 4;
+            if pm.data()[idx] > 200 && pm.data()[idx + 1] < 80 {
+                stray_left += 1;
+            }
+        }
+        for x in 316..336 {
+            let idx = (y * w as usize + x) * 4;
+            if pm.data()[idx] > 200 && pm.data()[idx + 1] < 80 {
+                leader_hits += 1;
+            }
+        }
+    }
+    assert_eq!(stray_left, 0, "found {stray_left} stray backward leader pixels left of anchor");
+    assert!(leader_hits > 20, "expected direct downward leader pixels, got {leader_hits}");
+}
+
+#[test]
+fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
+    for rs in [1.0_f32, 2.0_f32] {
+        let rx_long = text_shadow_radius_px(48.0 * rs, 30, rs);
+        assert!(
+            rx_long <= 36.0 * rs + 1e-4,
+            "30-char label shadow_rx={rx_long} exceeded cap {} for rs={rs}",
+            36.0 * rs
+        );
+        assert!(rx_long >= 8.0 * rs - 1e-4);
+
+        let rx_huge = text_shadow_radius_px(120.0 * rs, 60, rs);
+        assert!(
+            (rx_huge - 36.0 * rs).abs() < 1e-4,
+            "large label shadow_rx={rx_huge} should clamp to {}",
+            36.0 * rs
+        );
+    }
+
+    // Also verify rendered pixel footprint stays compact at reference height 1080 (rs = 1.0).
+    let long_text = "ArchipelagoOfThirtyCharacters!";
+    assert_eq!(long_text.chars().count(), 30);
+    let make_scene = |show_shadow: bool| {
+        let mut scene = Scene::default_indonesia("Text Shadow");
+        scene.layers.push(Layer::new(
+            "Long Label",
+            10.0,
+            LayerKind::Text {
+                text: long_text.into(),
+                anchor: Anchor {
+                    lon: 114.5,
+                    lat: 0.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Standing3D,
+                    ref_zoom: Some(5.0),
+                    scale_with_zoom: false,
+                    show_shadow,
+                    show_stem: false,
+                },
+                style: TextStyle {
+                    color: [255, 255, 255, 255],
+                    font_size: 48.0,
+                    stroke_color: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                },
+            },
+        ));
+        scene
+    };
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 45.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let mut assets = AnchorAssets::new();
+    let w = 640u32;
+    let h = 640u32; // REF_VIEWPORT_HEIGHT -> rs = 1.0
+    let mut with_shadow = Pixmap::new(w, h).expect("pixmap");
+    let mut without_shadow = Pixmap::new(w, h).expect("pixmap");
+    render_anchor_layers(
+        &mut with_shadow,
+        &cam,
+        &make_scene(true),
+        5.0,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+    render_anchor_layers(
+        &mut without_shadow,
+        &cam,
+        &make_scene(false),
+        5.0,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+    );
+
+    let cx = (w / 2) as i32;
+    let mut max_dx = 0i32;
+    for y in 0..h as i32 {
+        for x in 0..w as i32 {
+            let i = ((y * w as i32 + x) * 4) as usize;
+            if with_shadow.data()[i + 3] != without_shadow.data()[i + 3] {
+                max_dx = max_dx.max((x - cx).abs());
+            }
+        }
+    }
+    assert!(max_dx > 0, "expected shadow pixels to be rendered");
+    assert!(
+        max_dx <= 38,
+        "Standing3D text shadow half-width {max_dx}px exceeded compact 36px cap (+AA)"
+    );
 }

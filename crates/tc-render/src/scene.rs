@@ -118,6 +118,7 @@ impl CpuFrameRenderer {
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
         cfg: RenderConfig,
+        counter_time_s: Option<f64>,
     ) -> Pixmap {
         self.compose_pixmap_tile_draft(
             scene,
@@ -138,6 +139,7 @@ impl CpuFrameRenderer {
             terrain,
             cfg,
             cfg.draft,
+            counter_time_s,
         )
     }
 
@@ -165,6 +167,7 @@ impl CpuFrameRenderer {
         terrain: &TerrainSettings,
         cfg: RenderConfig,
         tile_draft: bool,
+        counter_time_s: Option<f64>,
     ) -> Pixmap {
         let w = cfg.width.max(1);
         let h = cfg.height.max(1);
@@ -234,6 +237,7 @@ impl CpuFrameRenderer {
                 &mut self.assets,
                 mode,
                 drape_elev,
+                counter_time_s,
             );
         } else {
             render_tiles_pass(
@@ -261,6 +265,7 @@ impl CpuFrameRenderer {
                 &mut self.assets,
                 projection.from,
                 drape_elev,
+                counter_time_s,
             );
 
             let mut pixmap_to = self
@@ -300,6 +305,7 @@ impl CpuFrameRenderer {
                 &mut self.assets,
                 projection.to,
                 drape_elev,
+                counter_time_s,
             );
 
             blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
@@ -330,6 +336,7 @@ impl CpuFrameRenderer {
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
         cfg: RenderConfig,
+        counter_time_s: Option<f64>,
     ) -> Vec<u8> {
         let pixmap = self.compose_pixmap(
             scene,
@@ -349,6 +356,7 @@ impl CpuFrameRenderer {
             atmosphere,
             terrain,
             cfg,
+            counter_time_s,
         );
         pixmap.data().to_vec()
     }
@@ -462,6 +470,7 @@ impl SceneRenderer {
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
         cfg: RenderConfig,
+        counter_time_s: Option<f64>,
     ) -> Pixmap {
         self.cpu.compose_pixmap(
             scene,
@@ -481,6 +490,7 @@ impl SceneRenderer {
             atmosphere,
             terrain,
             cfg,
+            counter_time_s,
         )
     }
 
@@ -505,6 +515,7 @@ impl SceneRenderer {
         terrain: &TerrainSettings,
         cfg: RenderConfig,
         tile_draft: bool,
+        counter_time_s: Option<f64>,
     ) -> Pixmap {
         self.cpu.compose_pixmap_tile_draft(
             scene,
@@ -525,6 +536,7 @@ impl SceneRenderer {
             terrain,
             cfg,
             tile_draft,
+            counter_time_s,
         )
     }
 
@@ -637,6 +649,7 @@ impl SceneRenderer {
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
         cfg: RenderConfig,
+        counter_time_s: Option<f64>,
     ) -> Result<Vec<u8>, RenderError> {
         let pixmap = self.compose_pixmap(
             scene,
@@ -656,6 +669,7 @@ impl SceneRenderer {
             atmosphere,
             terrain,
             cfg,
+            counter_time_s,
         );
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Offscreen Export Texture"),
