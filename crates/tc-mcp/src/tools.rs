@@ -5,13 +5,17 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 use tc_anim::camera::evaluate_scene_camera;
+use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
-    Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CameraKeyframe, EasingKind, Layer,
-    LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
+    Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
+    CameraKeyframe, EasingKind, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
+    RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
 };
+use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
 use tc_export::mp4::{export_project_mp4, ExportSettings};
 use tc_geo::formats::GeoGeometry;
+use tc_geo::historical::{HistoricalClient, HistoricalEra, HISTORICAL_ERAS};
 use tc_geo::search::SearchClient;
 use tc_render::anchor_pass::{render_anchor_layers, AnchorAssets};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
@@ -27,6 +31,8 @@ pub struct McpContext {
     pub rt: tokio::runtime::Runtime,
     pub tiles: TileManager,
     pub search_client: SearchClient,
+    pub historical_client: HistoricalClient,
+    pub presets_dir: PathBuf,
 }
 
 impl McpContext {
@@ -38,10 +44,17 @@ impl McpContext {
             DEFAULT_FETCH_PARALLELISM,
         );
         let search_client = SearchClient::new(cache_dir.join("geo"));
+        let historical_client = HistoricalClient::new(cache_dir.join("historical"));
+        let presets_dir = match cache_dir.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join("presets"),
+            _ => PathBuf::from("presets"),
+        };
         Ok(Self {
             rt,
             tiles,
             search_client,
+            historical_client,
+            presets_dir,
         })
     }
 }
@@ -74,7 +87,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "get_project_summary",
-            "description": "Read a .terracraft.json project and return a compact summary of meta, settings, background, camera keyframes, layer metadata (without dumping full polygon coordinates), and audio tracks.",
+            "description": "Read a .terracraft.json project and return a compact summary of meta, settings, background, map style, post-FX, camera follow, subtitles count, camera keyframes, layer metadata (without dumping full polygon coordinates), and audio tracks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -86,13 +99,14 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "set_project_settings",
-            "description": "Update project basemap, scene duration, or default map background settings.",
+            "description": "Update project basemap, scene duration, default map background, map style, post-FX settings, or camera auto-follow layer.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Path to .terracraft.json file." },
                     "basemap_id": { "type": "string", "description": "Basemap identifier." },
                     "duration_s": { "type": "number", "exclusiveMinimum": 0, "description": "Duration in seconds for the active/first scene." },
+                    "camera_follow_layer_id": { "type": ["string", "null"], "description": "Layer ID for camera auto-follow, or null to disable." },
                     "background": {
                         "type": "object",
                         "properties": {
@@ -101,6 +115,34 @@ pub fn tool_definitions() -> Value {
                             "color_bottom": rgba_schema,
                             "image_path": { "type": ["string", "null"] },
                             "edge_fade": { "type": "number", "minimum": 0.0, "maximum": 0.15 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "map_style": {
+                        "type": "object",
+                        "properties": {
+                            "brightness": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                            "contrast": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                            "saturation": { "type": "number", "minimum": 0.0, "maximum": 3.0 },
+                            "sepia": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "tint_color": rgba_schema,
+                            "tint_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "paper_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "post_fx": {
+                        "type": "object",
+                        "properties": {
+                            "vignette": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "film_grain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "motion_blur_enabled": { "type": "boolean" },
+                            "motion_blur_samples": { "type": "integer", "minimum": 1, "maximum": 16 },
+                            "shutter_angle_deg": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
+                            "watermark_path": { "type": ["string", "null"] },
+                            "watermark_corner": { "type": "string", "enum": ["top_left", "top_right", "bottom_left", "bottom_right"] },
+                            "watermark_scale": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
+                            "watermark_opacity": { "type": "number", "minimum": 0.0, "maximum": 1.0 }
                         },
                         "additionalProperties": false
                     }
@@ -169,7 +211,10 @@ pub fn tool_definitions() -> Value {
                         "items": { "type": "number" },
                         "minItems": 2,
                         "maxItems": 2
-                    }
+                    },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "motion_blur": { "type": "boolean" }
                 },
                 "required": ["path", "query"],
                 "additionalProperties": false
@@ -188,9 +233,16 @@ pub fn tool_definitions() -> Value {
                     "height": { "type": "number" },
                     "in_s": { "type": "number", "minimum": 0 },
                     "out_s": { "type": "number", "minimum": 0 },
-                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path"] },
+                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path", "standing_3d"] },
                     "scale_with_zoom": { "type": "boolean" },
                     "ref_zoom": { "type": "number" },
+                    "show_shadow": { "type": "boolean" },
+                    "show_stem": { "type": "boolean" },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 },
+                    "parent_id": { "type": ["string", "null"] },
+                    "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
                     "font_size": { "type": "number", "exclusiveMinimum": 0 },
                     "stroke_color": rgba_schema,
@@ -211,6 +263,14 @@ pub fn tool_definitions() -> Value {
                     "lon": { "type": "number" },
                     "lat": { "type": "number" },
                     "height": { "type": "number" },
+                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path", "standing_3d"] },
+                    "show_shadow": { "type": "boolean" },
+                    "show_stem": { "type": "boolean" },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 },
+                    "parent_id": { "type": ["string", "null"] },
+                    "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
                     "radius_px": { "type": "number", "exclusiveMinimum": 0 },
                     "in_s": { "type": "number", "minimum": 0 },
@@ -250,7 +310,10 @@ pub fn tool_definitions() -> Value {
                         "maxItems": 2
                     },
                     "in_s": { "type": "number", "minimum": 0 },
-                    "out_s": { "type": "number", "minimum": 0 }
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "motion_blur": { "type": "boolean" }
                 },
                 "required": ["path", "points"],
                 "additionalProperties": false
@@ -269,10 +332,17 @@ pub fn tool_definitions() -> Value {
                     "height": { "type": "number" },
                     "width_px": { "type": "number", "exclusiveMinimum": 0 },
                     "height_px": { "type": "number", "exclusiveMinimum": 0 },
-                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path"] },
+                    "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path", "standing_3d"] },
                     "path_layer_id": { "type": "string" },
                     "scale_with_zoom": { "type": "boolean" },
                     "ref_zoom": { "type": "number" },
+                    "show_shadow": { "type": "boolean" },
+                    "show_stem": { "type": "boolean" },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 },
+                    "parent_id": { "type": ["string", "null"] },
+                    "motion_blur": { "type": "boolean" },
                     "in_s": { "type": "number", "minimum": 0 },
                     "out_s": { "type": "number", "minimum": 0 }
                 },
@@ -300,7 +370,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "update_or_remove_layer",
-            "description": "Update common metadata (name, visible, in_s, out_s) and polygon island filters (mainland_only, min_island_ratio) on a layer by layer_id, or remove it when remove=true.",
+            "description": "Update common metadata (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur), anchor flags (show_shadow, show_stem), and polygon island filters (mainland_only, min_island_ratio) on a layer by layer_id, or remove it when remove=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -311,10 +381,132 @@ pub fn tool_definitions() -> Value {
                     "visible": { "type": "boolean" },
                     "in_s": { "type": "number", "minimum": 0 },
                     "out_s": { "type": "number", "minimum": 0 },
+                    "parent_id": { "type": ["string", "null"] },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 },
+                    "motion_blur": { "type": "boolean" },
+                    "show_shadow": { "type": "boolean" },
+                    "show_stem": { "type": "boolean" },
                     "mainland_only": { "type": "boolean", "description": "Polygon only: render only the single largest ring (non-destructive)." },
                     "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." }
                 },
                 "required": ["path", "layer_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_callout_layer",
+            "description": "Append an anchored callout template layer (card, leader_label, era_badge, or counter) to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "title": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "lon": { "type": "number" },
+                    "lat": { "type": "number" },
+                    "height": { "type": "number" },
+                    "preset": { "type": "string", "enum": ["card", "leader_label", "era_badge", "counter"] },
+                    "offset_px": {
+                        "type": "array",
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2
+                    },
+                    "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                    "bg_color": rgba_schema,
+                    "accent_color": rgba_schema,
+                    "text_color": rgba_schema,
+                    "counter_start": { "type": "number" },
+                    "counter_end": { "type": "number" },
+                    "counter_decimals": { "type": "integer", "minimum": 0, "maximum": 6 },
+                    "counter_prefix": { "type": "string" },
+                    "counter_suffix": { "type": "string" },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 },
+                    "parent_id": { "type": ["string", "null"] }
+                },
+                "required": ["path", "title", "lon", "lat"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_historical_border",
+            "description": "Load a historical basemap era (e.g. '1492', '1914', '1945', 'bc500'), match an entity name case-insensitively, and append it as a polygon layer.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "era_id": { "type": "string", "description": "Historical era id or year substring (e.g. 'bc500', '1492', '1914', '1945')." },
+                    "query": { "type": "string", "description": "Entity or empire name to match case-insensitively." },
+                    "name": { "type": "string" },
+                    "mainland_only": { "type": "boolean" },
+                    "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "fill": rgba_schema,
+                    "stroke": rgba_schema,
+                    "stroke_width": { "type": "number", "minimum": 0 },
+                    "glow": { "type": "number", "minimum": 0 },
+                    "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "draw_on_s": {
+                        "type": ["array", "null"],
+                        "items": { "type": "number" },
+                        "minItems": 2,
+                        "maxItems": 2
+                    },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "era_id", "query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "manage_subtitles",
+            "description": "Add a subtitle cue, import an .srt file, clear cues, or update subtitle styling.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "action": { "type": "string", "enum": ["add_cue", "import_srt", "clear", "set_style"] },
+                    "start_s": { "type": "number", "minimum": 0 },
+                    "end_s": { "type": "number", "exclusiveMinimum": 0 },
+                    "text": { "type": "string" },
+                    "srt_path": { "type": "string" },
+                    "style": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                            "bottom_margin_pct": { "type": "number", "minimum": 0.0, "maximum": 0.5 },
+                            "color": rgba_schema,
+                            "stroke_color": rgba_schema,
+                            "stroke_width": { "type": "number", "minimum": 0 },
+                            "bg_pill": { "type": "boolean" },
+                            "bg_color": rgba_schema
+                        },
+                        "additionalProperties": false
+                    }
+                },
+                "required": ["path", "action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "apply_style_preset",
+            "description": "Apply a built-in or disk-saved style preset (basemap, background, map style, post-FX, subtitle style) to the project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "preset_name": { "type": "string", "description": "Name of the style preset to apply." }
+                },
+                "required": ["path", "preset_name"],
                 "additionalProperties": false
             }
         },
@@ -367,6 +559,10 @@ pub fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Value,
         "add_image_layer" => tool_add_image_layer(args),
         "add_audio_track" => tool_add_audio_track(args),
         "update_or_remove_layer" => tool_update_or_remove_layer(args),
+        "add_callout_layer" => tool_add_callout_layer(args),
+        "add_historical_border" => tool_add_historical_border(args, ctx),
+        "manage_subtitles" => tool_manage_subtitles(args),
+        "apply_style_preset" => tool_apply_style_preset(args, ctx),
         "render_frame_png" => tool_render_frame_png(args, ctx),
         "export_mp4" => tool_export_mp4(args, ctx),
         other => Err(format!("Unknown tool: '{other}'")),
@@ -433,6 +629,7 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
                 "id": s.id,
                 "name": s.name,
                 "duration_s": s.duration_s,
+                "camera_follow_layer_id": s.camera_follow_layer_id,
                 "background": s.background,
                 "effective_background": s.effective_background(&project.settings),
                 "camera_keyframes": s.camera_keyframes,
@@ -446,6 +643,11 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
         "schema_version": project.schema_version,
         "meta": project.meta,
         "settings": project.settings,
+        "map_style": project.settings.map_style,
+        "post_fx": project.settings.post_fx,
+        "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
+        "subtitle_count": project.subtitles.len(),
+        "subtitle_style": project.subtitle_style,
         "total_duration_s": project.total_duration_s(),
         "scenes": scenes,
         "audio_tracks": project.audio_tracks
@@ -470,17 +672,40 @@ fn layer_summary(layer: &Layer) -> Value {
         "type": layer_type,
         "visible": layer.visible,
         "locked": layer.locked,
+        "parent_id": layer.parent_id,
         "in_s": layer.in_s,
         "out_s": layer.out_s,
+        "fade_in_s": layer.fade_in_s,
+        "fade_out_s": layer.fade_out_s,
+        "pop_in_s": layer.pop_in_s,
+        "motion_blur": layer.motion_blur,
         "point_count": point_count,
         "keyframe_count": layer.keyframes.len()
     });
     if let Some(rc) = ring_count {
         obj["ring_count"] = json!(rc);
     }
-    if let LayerKind::Polygon { style, .. } = &layer.kind {
-        obj["mainland_only"] = json!(style.mainland_only);
-        obj["min_island_ratio"] = json!(style.min_island_ratio);
+    if let Some(anchor) = layer.anchor() {
+        obj["orientation"] = json!(orientation_to_str(anchor.orientation));
+        obj["show_shadow"] = json!(anchor.show_shadow);
+        obj["show_stem"] = json!(anchor.show_stem);
+    }
+    match &layer.kind {
+        LayerKind::Polygon { style, .. } => {
+            obj["mainland_only"] = json!(style.mainland_only);
+            obj["min_island_ratio"] = json!(style.min_island_ratio);
+        }
+        LayerKind::Callout {
+            title,
+            subtitle,
+            style,
+            ..
+        } => {
+            obj["preset"] = json!(callout_preset_to_str(style.preset));
+            obj["title"] = json!(title);
+            obj["subtitle"] = json!(subtitle);
+        }
+        _ => {}
     }
     obj
 }
@@ -539,6 +764,108 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
             bg.edge_fade = (f as f32).clamp(0.0, 0.15);
         }
     }
+    if let Some(ms_val) = args.get("map_style") {
+        let ms_obj = ms_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'map_style' must be an object".to_string())?;
+        let ms = &mut project.settings.map_style;
+        if let Some(v) = ms_obj.get("brightness") {
+            ms.brightness = parse_finite_f64_value(v, "map_style.brightness")?.clamp(-1.0, 1.0) as f32;
+        }
+        if let Some(v) = ms_obj.get("contrast") {
+            ms.contrast = parse_finite_f64_value(v, "map_style.contrast")?.clamp(0.0, 3.0) as f32;
+        }
+        if let Some(v) = ms_obj.get("saturation") {
+            ms.saturation = parse_finite_f64_value(v, "map_style.saturation")?.clamp(0.0, 3.0) as f32;
+        }
+        if let Some(v) = ms_obj.get("sepia") {
+            ms.sepia = parse_finite_f64_value(v, "map_style.sepia")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = ms_obj.get("tint_color") {
+            ms.tint_color = parse_rgba_value(v, "map_style.tint_color")?;
+        }
+        if let Some(v) = ms_obj.get("tint_strength") {
+            ms.tint_strength =
+                parse_finite_f64_value(v, "map_style.tint_strength")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = ms_obj.get("paper_grain") {
+            ms.paper_grain =
+                parse_finite_f64_value(v, "map_style.paper_grain")?.clamp(0.0, 1.0) as f32;
+        }
+    }
+    if let Some(fx_val) = args.get("post_fx") {
+        let fx_obj = fx_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'post_fx' must be an object".to_string())?;
+        let fx = &mut project.settings.post_fx;
+        if let Some(v) = fx_obj.get("vignette") {
+            fx.vignette = parse_finite_f64_value(v, "post_fx.vignette")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("film_grain") {
+            fx.film_grain = parse_finite_f64_value(v, "post_fx.film_grain")?.clamp(0.0, 1.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("motion_blur_enabled") {
+            fx.motion_blur_enabled = v
+                .as_bool()
+                .ok_or_else(|| "Parameter 'post_fx.motion_blur_enabled' must be a boolean".to_string())?;
+        }
+        if let Some(v) = fx_obj.get("motion_blur_samples") {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "Parameter 'post_fx.motion_blur_samples' must be an integer".to_string())?;
+            fx.motion_blur_samples = n.clamp(1, 16) as u8;
+        }
+        if let Some(v) = fx_obj.get("shutter_angle_deg") {
+            fx.shutter_angle_deg =
+                parse_finite_f64_value(v, "post_fx.shutter_angle_deg")?.clamp(0.0, 360.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("watermark_path") {
+            if v.is_null() {
+                fx.watermark_path = None;
+            } else if let Some(s) = v.as_str() {
+                fx.watermark_path = if s.trim().is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(s))
+                };
+            } else {
+                return Err("Parameter 'post_fx.watermark_path' must be a string or null".into());
+            }
+        }
+        if let Some(v) = fx_obj.get("watermark_corner") {
+            let s = v.as_str().ok_or_else(|| {
+                "Parameter 'post_fx.watermark_corner' must be a string".to_string()
+            })?;
+            fx.watermark_corner = parse_watermark_corner(s)?;
+        }
+        if let Some(v) = fx_obj.get("watermark_scale") {
+            fx.watermark_scale =
+                parse_finite_f64_value(v, "post_fx.watermark_scale")?.clamp(0.01, 1.0) as f32;
+        }
+        if let Some(v) = fx_obj.get("watermark_opacity") {
+            fx.watermark_opacity =
+                parse_finite_f64_value(v, "post_fx.watermark_opacity")?.clamp(0.0, 1.0) as f32;
+        }
+    }
+    if let Some(follow_val) = args.get("camera_follow_layer_id") {
+        let scene = ensure_first_scene_mut(&mut project);
+        if follow_val.is_null() {
+            scene.camera_follow_layer_id = None;
+        } else if let Some(s) = follow_val.as_str() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                scene.camera_follow_layer_id = None;
+            } else if !scene.layers.iter().any(|l| l.id == trimmed) {
+                return Err(format!(
+                    "camera_follow_layer_id '{trimmed}' does not match any layer in scene 0"
+                ));
+            } else {
+                scene.camera_follow_layer_id = Some(trimmed.to_string());
+            }
+        } else {
+            return Err("Parameter 'camera_follow_layer_id' must be a string or null".into());
+        }
+    }
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
@@ -546,7 +873,10 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
         "path": path.to_string_lossy(),
         "basemap_id": project.settings.basemap_id,
         "duration_s": project.scenes.first().map(|s| s.duration_s).unwrap_or(0.0),
-        "default_background": project.settings.default_background
+        "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
+        "default_background": project.settings.default_background,
+        "map_style": project.settings.map_style,
+        "post_fx": project.settings.post_fx
     }))
 }
 
@@ -720,6 +1050,7 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         },
     );
     layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
     let layer_id = layer.id.clone();
     scene.layers.push(layer);
 
@@ -763,6 +1094,9 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
         style.stroke_width = sw.max(0.0) as f32;
     }
 
+    let show_shadow = opt_bool(args, "show_shadow")?.unwrap_or(false);
+    let show_stem = opt_bool(args, "show_stem")?.unwrap_or(false);
+
     let mut project = load_existing(&path)?;
     let scene = ensure_first_scene_mut(&mut project);
     let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
@@ -779,13 +1113,17 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
                 orientation,
                 ref_zoom,
                 scale_with_zoom,
-                show_shadow: false,
-                show_stem: false,
+                show_shadow,
+                show_stem,
             },
             style,
         },
     );
     layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    if let Some(Some(pid)) = parse_optional_parent_id(args, &layer.id, scene)? {
+        layer.parent_id = Some(pid);
+    }
     let layer_id = layer.id.clone();
     scene.layers.push(layer);
 
@@ -803,6 +1141,9 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
     let lon = req_f64(args, "lon")?;
     let lat = req_f64(args, "lat")?;
     let height = opt_f64(args, "height")?.unwrap_or(0.0);
+    let orientation = parse_orientation(opt_str(args, "orientation"))?;
+    let show_shadow = opt_bool(args, "show_shadow")?.unwrap_or(false);
+    let show_stem = opt_bool(args, "show_stem")?.unwrap_or(false);
     let color = match args.get("color") {
         Some(v) => parse_rgba_value(v, "color")?,
         None => [125, 225, 255, 255],
@@ -826,17 +1167,21 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
                 lon,
                 lat,
                 height,
-                orientation: OrientationMode::Billboard,
+                orientation,
                 ref_zoom: None,
                 scale_with_zoom: false,
-                show_shadow: false,
-                show_stem: false,
+                show_shadow,
+                show_stem,
             },
             color,
             radius_px,
         },
     );
     layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    if let Some(Some(pid)) = parse_optional_parent_id(args, &layer.id, scene)? {
+        layer.parent_id = Some(pid);
+    }
     let layer_id = layer.id.clone();
     scene.layers.push(layer);
 
@@ -911,6 +1256,7 @@ fn tool_add_route_layer(args: &Value) -> Result<Value, String> {
         },
     );
     layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
     let layer_id = layer.id.clone();
     scene.layers.push(layer);
 
@@ -953,6 +1299,8 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
     };
     let scale_with_zoom = opt_bool(args, "scale_with_zoom")?.unwrap_or(false);
     let ref_zoom = opt_f64(args, "ref_zoom")?;
+    let show_shadow = opt_bool(args, "show_shadow")?.unwrap_or(false);
+    let show_stem = opt_bool(args, "show_stem")?.unwrap_or(false);
 
     let name = image_path
         .file_stem()
@@ -977,8 +1325,8 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
                 orientation,
                 ref_zoom,
                 scale_with_zoom,
-                show_shadow: false,
-                show_stem: false,
+                show_shadow,
+                show_stem,
             },
             width_px,
             height_px,
@@ -986,17 +1334,16 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
         },
     );
     layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    if let Some(Some(pid)) = parse_optional_parent_id(args, &layer.id, scene)? {
+        layer.parent_id = Some(pid);
+    }
     let layer_id = layer.id.clone();
     scene.layers.push(layer);
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
-    let orientation_str = match orientation {
-        OrientationMode::FlatOnMap => "flat_on_map",
-        OrientationMode::Billboard => "billboard",
-        OrientationMode::FollowPath => "follow_path",
-        OrientationMode::Standing3D => "standing_3d",
-    };
+    let orientation_str = orientation_to_str(orientation);
 
     Ok(json!({
         "layer_id": layer_id,
@@ -1082,8 +1429,11 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
 
     let mainland_arg = opt_bool(args, "mainland_only")?;
     let min_ratio_arg = opt_f64(args, "min_island_ratio")?.map(|r| (r as f32).clamp(0.0, 1.0));
+    let show_shadow_arg = opt_bool(args, "show_shadow")?;
+    let show_stem_arg = opt_bool(args, "show_stem")?;
+    let next_parent_opt = parse_optional_parent_id(args, layer_id, &project.scenes[si])?;
 
-    let (name, visible, in_s, out_s, poly_filter) = {
+    let (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur, poly_filter) = {
         let layer = &mut project.scenes[si].layers[li];
         if let Some(new_name) = opt_str(args, "name") {
             layer.name = new_name.to_string();
@@ -1100,6 +1450,18 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         }
         layer.in_s = next_in;
         layer.out_s = next_out;
+        if let Some(next_parent) = next_parent_opt {
+            layer.parent_id = next_parent;
+        }
+        apply_layer_fx(layer, args)?;
+        if let Some(anchor) = layer.anchor_mut() {
+            if let Some(s) = show_shadow_arg {
+                anchor.show_shadow = s;
+            }
+            if let Some(s) = show_stem_arg {
+                anchor.show_stem = s;
+            }
+        }
         let poly_filter = if let LayerKind::Polygon { style, .. } = &mut layer.kind {
             if let Some(m) = mainland_arg {
                 style.mainland_only = m;
@@ -1116,6 +1478,11 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             layer.visible,
             layer.in_s,
             layer.out_s,
+            layer.parent_id.clone(),
+            layer.fade_in_s,
+            layer.fade_out_s,
+            layer.pop_in_s,
+            layer.motion_blur,
             poly_filter,
         )
     };
@@ -1128,13 +1495,364 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         "name": name,
         "visible": visible,
         "in_s": in_s,
-        "out_s": out_s
+        "out_s": out_s,
+        "parent_id": parent_id,
+        "fade_in_s": fade_in_s,
+        "fade_out_s": fade_out_s,
+        "pop_in_s": pop_in_s,
+        "motion_blur": motion_blur
     });
     if let Some((mainland_only, min_island_ratio)) = poly_filter {
         out["mainland_only"] = json!(mainland_only);
         out["min_island_ratio"] = json!(min_island_ratio);
     }
     Ok(out)
+}
+
+fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let title = req_str(args, "title")?;
+    let subtitle = opt_str(args, "subtitle").unwrap_or("").to_string();
+    let lon = req_f64(args, "lon")?;
+    let lat = req_f64(args, "lat")?;
+    let height = opt_f64(args, "height")?.unwrap_or(0.0);
+
+    let mut style = CalloutStyle::default();
+    if let Some(p) = opt_str(args, "preset") {
+        style.preset = parse_callout_preset(p)?;
+    }
+    if let Some(offset) = opt_f32_pair(args, "offset_px")? {
+        style.offset_px = offset;
+    }
+    if let Some(fs) = opt_f64(args, "font_size")? {
+        if fs <= 0.0 {
+            return Err("Parameter 'font_size' must be > 0".into());
+        }
+        style.font_size = fs as f32;
+    }
+    if let Some(v) = args.get("bg_color") {
+        style.bg_color = parse_rgba_value(v, "bg_color")?;
+    }
+    if let Some(v) = args.get("accent_color") {
+        style.accent_color = parse_rgba_value(v, "accent_color")?;
+    }
+    if let Some(v) = args.get("text_color") {
+        style.text_color = parse_rgba_value(v, "text_color")?;
+    }
+    if let Some(v) = opt_f64(args, "counter_start")? {
+        style.counter_start = v;
+    }
+    if let Some(v) = opt_f64(args, "counter_end")? {
+        style.counter_end = v;
+    }
+    if let Some(v) = args.get("counter_decimals") {
+        let d = v
+            .as_u64()
+            .ok_or_else(|| "Parameter 'counter_decimals' must be an integer 0..=6".to_string())?;
+        style.counter_decimals = d.min(6) as u8;
+    }
+    if let Some(s) = opt_str(args, "counter_prefix") {
+        style.counter_prefix = s.to_string();
+    }
+    if let Some(s) = opt_str(args, "counter_suffix") {
+        style.counter_suffix = s.to_string();
+    }
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+
+    let preset_str = callout_preset_to_str(style.preset);
+    let mut layer = Layer::new(
+        title,
+        out_s,
+        LayerKind::Callout {
+            title: title.to_string(),
+            subtitle,
+            anchor: Anchor {
+                lon,
+                lat,
+                height,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            style,
+        },
+    );
+    layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    if let Some(Some(pid)) = parse_optional_parent_id(args, &layer.id, scene)? {
+        layer.parent_id = Some(pid);
+    }
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "name": title,
+        "preset": preset_str
+    }))
+}
+
+fn tool_add_historical_border(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let era_query = req_str(args, "era_id")?.trim();
+    if era_query.is_empty() {
+        return Err("Parameter 'era_id' cannot be empty".into());
+    }
+    let query = req_str(args, "query")?.trim();
+    if query.is_empty() {
+        return Err("Parameter 'query' cannot be empty".into());
+    }
+
+    let era = resolve_historical_era(era_query).ok_or_else(|| {
+        let available: Vec<String> = HISTORICAL_ERAS
+            .iter()
+            .map(|e| format!("{} ({})", e.id, e.label))
+            .collect();
+        format!(
+            "Historical era '{era_query}' not found. Available eras: {}",
+            available.join(", ")
+        )
+    })?;
+
+    let mut project = load_existing(&path)?;
+    let entities = ctx
+        .rt
+        .block_on(ctx.historical_client.load_era(era))
+        .map_err(|e| format!("Failed to load historical era '{}': {e}", era.label))?;
+
+    let q_lower = query.to_ascii_lowercase();
+    let entity = entities
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(query))
+        .or_else(|| {
+            entities
+                .iter()
+                .filter(|e| e.name.to_ascii_lowercase().contains(&q_lower))
+                .min_by_key(|e| e.name.len())
+        })
+        .ok_or_else(|| {
+            let sample: Vec<&str> = entities.iter().take(20).map(|e| e.name.as_str()).collect();
+            format!(
+                "Entity '{query}' not found in era '{}'. Sample entities ({} total): {}",
+                era.label,
+                entities.len(),
+                sample.join(", ")
+            )
+        })?;
+
+    let mut style = PolygonStyle::default();
+    if let Some(v) = args.get("fill") {
+        style.fill = parse_rgba_value(v, "fill")?;
+    }
+    if let Some(v) = args.get("stroke") {
+        style.stroke = parse_rgba_value(v, "stroke")?;
+    }
+    if let Some(w) = opt_f64(args, "stroke_width")? {
+        style.stroke_width = w.max(0.0) as f32;
+    }
+    if let Some(g) = opt_f64(args, "glow")? {
+        style.glow = g.max(0.0) as f32;
+    }
+    if let Some(d) = opt_f64(args, "dim_outside")? {
+        style.dim_outside = (d as f32).clamp(0.0, 1.0);
+    }
+    if let Some(m) = opt_bool(args, "mainland_only")? {
+        style.mainland_only = m;
+    }
+    if let Some(r) = opt_f64(args, "min_island_ratio")? {
+        style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
+    }
+    let draw_on_s = opt_draw_on(args)?;
+
+    let layer_name = opt_str(args, "name")
+        .map(String::from)
+        .unwrap_or_else(|| format!("{} ({})", entity.name, era.label));
+    let entity_name = entity.name.clone();
+    let ring_count = entity.rings.len();
+    let bbox = entity.bbox;
+    let rings = entity.rings.clone();
+
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+    let mut layer = Layer::new(
+        layer_name,
+        out_s,
+        LayerKind::Polygon {
+            rings,
+            style,
+            draw_on_s,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "entity_name": entity_name,
+        "era": era.label,
+        "ring_count": ring_count,
+        "bbox": bbox
+    }))
+}
+
+fn tool_manage_subtitles(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let action = req_str(args, "action")?;
+    let mut project = load_existing(&path)?;
+
+    let resp = match action {
+        "add_cue" => {
+            let start_s = req_f64(args, "start_s")?;
+            let end_s = req_f64(args, "end_s")?;
+            let text = req_str(args, "text")?.trim();
+            if start_s < 0.0 || end_s <= start_s {
+                return Err(format!(
+                    "Invalid cue timing: start_s={start_s}, end_s={end_s}"
+                ));
+            }
+            if text.is_empty() {
+                return Err("Parameter 'text' cannot be empty".into());
+            }
+            let cue = SubtitleCue::new(start_s, end_s, text);
+            let cue_id = cue.id.clone();
+            project.subtitles.push(cue);
+            project.subtitles.sort_by(|a, b| {
+                a.start_s
+                    .partial_cmp(&b.start_s)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.end_s.partial_cmp(&b.end_s).unwrap_or(std::cmp::Ordering::Equal))
+            });
+            json!({
+                "action": "add_cue",
+                "cue_id": cue_id,
+                "subtitle_count": project.subtitles.len()
+            })
+        }
+        "import_srt" => {
+            let srt_path = req_path(args, "srt_path")?;
+            let content = std::fs::read_to_string(&srt_path)
+                .map_err(|e| format!("Failed to read SRT '{}': {e}", srt_path.display()))?;
+            let cues = parse_srt(&content);
+            if cues.is_empty() {
+                return Err(format!("No valid subtitle cues found in '{}'", srt_path.display()));
+            }
+            let imported_count = cues.len();
+            project.subtitles = cues;
+            json!({
+                "action": "import_srt",
+                "imported_count": imported_count,
+                "subtitle_count": project.subtitles.len()
+            })
+        }
+        "clear" => {
+            let removed_count = project.subtitles.len();
+            project.subtitles.clear();
+            json!({
+                "action": "clear",
+                "removed_count": removed_count,
+                "subtitle_count": 0
+            })
+        }
+        "set_style" => {
+            let st_obj = args
+                .get("style")
+                .and_then(Value::as_object)
+                .ok_or_else(|| "Action 'set_style' requires a 'style' object".to_string())?;
+            let st = &mut project.subtitle_style;
+            if let Some(v) = st_obj.get("enabled") {
+                st.enabled = v
+                    .as_bool()
+                    .ok_or_else(|| "Parameter 'style.enabled' must be a boolean".to_string())?;
+            }
+            if let Some(v) = st_obj.get("font_size") {
+                let fs = parse_finite_f64_value(v, "style.font_size")?;
+                if fs <= 0.0 {
+                    return Err("Parameter 'style.font_size' must be > 0".into());
+                }
+                st.font_size = fs as f32;
+            }
+            if let Some(v) = st_obj.get("bottom_margin_pct") {
+                st.bottom_margin_pct =
+                    parse_finite_f64_value(v, "style.bottom_margin_pct")?.clamp(0.0, 0.5) as f32;
+            }
+            if let Some(v) = st_obj.get("color") {
+                st.color = parse_rgba_value(v, "style.color")?;
+            }
+            if let Some(v) = st_obj.get("stroke_color") {
+                st.stroke_color = parse_rgba_value(v, "style.stroke_color")?;
+            }
+            if let Some(v) = st_obj.get("stroke_width") {
+                let sw = parse_finite_f64_value(v, "style.stroke_width")?;
+                if sw < 0.0 {
+                    return Err("Parameter 'style.stroke_width' must be >= 0".into());
+                }
+                st.stroke_width = sw as f32;
+            }
+            if let Some(v) = st_obj.get("bg_pill") {
+                st.bg_pill = v
+                    .as_bool()
+                    .ok_or_else(|| "Parameter 'style.bg_pill' must be a boolean".to_string())?;
+            }
+            if let Some(v) = st_obj.get("bg_color") {
+                st.bg_color = parse_rgba_value(v, "style.bg_color")?;
+            }
+            json!({
+                "action": "set_style",
+                "subtitle_style": project.subtitle_style,
+                "subtitle_count": project.subtitles.len()
+            })
+        }
+        other => {
+            return Err(format!(
+                "Invalid action '{other}': expected 'add_cue', 'import_srt', 'clear', or 'set_style'"
+            ))
+        }
+    };
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+    Ok(resp)
+}
+
+fn tool_apply_style_preset(args: &Value, ctx: &McpContext) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let preset_name = req_str(args, "preset_name")?.trim();
+    if preset_name.is_empty() {
+        return Err("Parameter 'preset_name' cannot be empty".into());
+    }
+
+    let presets = load_presets_from_dir(&ctx.presets_dir);
+    let available: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+    let preset = presets
+        .iter()
+        .find(|p| p.name == preset_name)
+        .or_else(|| presets.iter().find(|p| p.name.eq_ignore_ascii_case(preset_name)))
+        .ok_or_else(|| {
+            format!(
+                "Style preset '{preset_name}' not found. Available presets: {}",
+                available.join(", ")
+            )
+        })?;
+
+    let mut project = load_existing(&path)?;
+    preset.apply_to(&mut project);
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "applied": preset.name,
+        "available_presets": available
+    }))
 }
 
 fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String> {
@@ -1395,15 +2113,148 @@ fn parse_rgba_value(v: &Value, key: &str) -> Result<[u8; 4], String> {
     Ok(out)
 }
 
+fn parse_finite_f64_value(v: &Value, key: &str) -> Result<f64, String> {
+    v.as_f64()
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("Parameter '{key}' must be a finite number"))
+}
+
+fn opt_f32_pair(args: &Value, key: &str) -> Result<Option<[f32; 2]>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let arr = v
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| format!("Parameter '{key}' must be a [x, y] array"))?;
+            let x = parse_finite_f64_value(&arr[0], &format!("{key}[0]"))? as f32;
+            let y = parse_finite_f64_value(&arr[1], &format!("{key}[1]"))? as f32;
+            Ok(Some([x, y]))
+        }
+    }
+}
+
 fn parse_orientation(s: Option<&str>) -> Result<OrientationMode, String> {
     match s.unwrap_or("billboard") {
         "flat_on_map" => Ok(OrientationMode::FlatOnMap),
         "billboard" => Ok(OrientationMode::Billboard),
         "follow_path" => Ok(OrientationMode::FollowPath),
+        "standing_3d" => Ok(OrientationMode::Standing3D),
         other => Err(format!(
-            "Invalid orientation '{other}': expected 'flat_on_map', 'billboard', or 'follow_path'"
+            "Invalid orientation '{other}': expected 'flat_on_map', 'billboard', 'follow_path', or 'standing_3d'"
         )),
     }
+}
+
+fn orientation_to_str(orientation: OrientationMode) -> &'static str {
+    match orientation {
+        OrientationMode::FlatOnMap => "flat_on_map",
+        OrientationMode::Billboard => "billboard",
+        OrientationMode::FollowPath => "follow_path",
+        OrientationMode::Standing3D => "standing_3d",
+    }
+}
+
+fn parse_callout_preset(s: &str) -> Result<CalloutPreset, String> {
+    match s {
+        "card" => Ok(CalloutPreset::Card),
+        "leader_label" => Ok(CalloutPreset::LeaderLabel),
+        "era_badge" => Ok(CalloutPreset::EraBadge),
+        "counter" => Ok(CalloutPreset::Counter),
+        other => Err(format!(
+            "Invalid callout preset '{other}': expected 'card', 'leader_label', 'era_badge', or 'counter'"
+        )),
+    }
+}
+
+fn callout_preset_to_str(preset: CalloutPreset) -> &'static str {
+    match preset {
+        CalloutPreset::Card => "card",
+        CalloutPreset::LeaderLabel => "leader_label",
+        CalloutPreset::EraBadge => "era_badge",
+        CalloutPreset::Counter => "counter",
+    }
+}
+
+fn parse_watermark_corner(s: &str) -> Result<WatermarkCorner, String> {
+    match s {
+        "top_left" => Ok(WatermarkCorner::TopLeft),
+        "top_right" => Ok(WatermarkCorner::TopRight),
+        "bottom_left" => Ok(WatermarkCorner::BottomLeft),
+        "bottom_right" => Ok(WatermarkCorner::BottomRight),
+        other => Err(format!(
+            "Invalid watermark_corner '{other}': expected 'top_left', 'top_right', 'bottom_left', or 'bottom_right'"
+        )),
+    }
+}
+
+fn apply_layer_fx(layer: &mut Layer, args: &Value) -> Result<(), String> {
+    if let Some(v) = opt_f64(args, "fade_in_s")? {
+        if v < 0.0 {
+            return Err("Parameter 'fade_in_s' must be >= 0".into());
+        }
+        layer.fade_in_s = v;
+    }
+    if let Some(v) = opt_f64(args, "fade_out_s")? {
+        if v < 0.0 {
+            return Err("Parameter 'fade_out_s' must be >= 0".into());
+        }
+        layer.fade_out_s = v;
+    }
+    if let Some(v) = opt_f64(args, "pop_in_s")? {
+        if v < 0.0 {
+            return Err("Parameter 'pop_in_s' must be >= 0".into());
+        }
+        layer.pop_in_s = v;
+    }
+    if let Some(mb) = opt_bool(args, "motion_blur")? {
+        layer.motion_blur = mb;
+    }
+    Ok(())
+}
+
+fn parse_optional_parent_id(
+    args: &Value,
+    layer_id: &str,
+    scene: &Scene,
+) -> Result<Option<Option<String>>, String> {
+    let Some(val) = args.get("parent_id") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(Some(None));
+    }
+    let Some(s) = val.as_str() else {
+        return Err("Parameter 'parent_id' must be a string or null".into());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(Some(None));
+    }
+    if !scene.layers.iter().any(|l| l.id == trimmed) {
+        return Err(format!("Parent layer not found: '{trimmed}'"));
+    }
+    if scene.would_create_parent_cycle(layer_id, trimmed) {
+        return Err(format!(
+            "Setting parent_id='{trimmed}' on layer '{layer_id}' would create a cycle"
+        ));
+    }
+    Ok(Some(Some(trimmed.to_string())))
+}
+
+fn resolve_historical_era(era_query: &str) -> Option<&'static HistoricalEra> {
+    let q = era_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return None;
+    }
+    HISTORICAL_ERAS
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(&q) || e.label.eq_ignore_ascii_case(&q))
+        .or_else(|| {
+            HISTORICAL_ERAS.iter().find(|e| {
+                e.label.to_ascii_lowercase().contains(&q) || e.id.to_ascii_lowercase().contains(&q)
+            })
+        })
 }
 
 fn opt_in_out(args: &Value, default_out: f64) -> Result<(f64, f64), String> {

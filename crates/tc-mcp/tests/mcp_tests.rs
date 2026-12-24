@@ -38,7 +38,7 @@ fn call_tool(ctx: &McpContext, id: u64, name: &str, args: Value) -> (bool, Value
 }
 
 #[test]
-fn initialize_and_tools_list_expose_14_brand_neutral_tools() {
+fn initialize_and_tools_list_expose_18_brand_neutral_tools() {
     let tmp = tempdir().unwrap();
     let ctx = make_ctx(tmp.path());
 
@@ -84,6 +84,10 @@ fn initialize_and_tools_list_expose_14_brand_neutral_tools() {
         "add_image_layer",
         "add_audio_track",
         "update_or_remove_layer",
+        "add_callout_layer",
+        "add_historical_border",
+        "manage_subtitles",
+        "apply_style_preset",
         "render_frame_png",
         "export_mp4",
     ];
@@ -595,4 +599,395 @@ fn add_image_layer_persists_path_layer_id_and_defaults_to_follow_path() {
         }
         other => panic!("expected Image layer, got {other:?}"),
     }
+}
+
+#[test]
+fn phase2_v15_mcp_parity_tools_and_offline_png_render() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("phase2_v15.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+    let png_path = tmp.path().join("out").join("v15_frame.png");
+    let png_str = png_path.to_string_lossy().to_string();
+
+    // Seed offline historical cache for 1492 AD.
+    let hist_dir = tmp.path().join("cache").join("historical");
+    std::fs::create_dir_all(&hist_dir).unwrap();
+    let sample_1492 = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "properties": { "NAME": "Majapahit" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[110.0, -8.5], [115.0, -8.5], [115.0, -6.0], [110.0, -6.0], [110.0, -8.5]]]
+                }
+            },
+            {
+                "type": "Feature",
+                "properties": { "NAME": "Ottoman Empire" },
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[26.0, 38.0], [36.0, 38.0], [36.0, 42.0], [26.0, 42.0], [26.0, 38.0]]]
+                }
+            }
+        ]
+    });
+    std::fs::write(
+        hist_dir.join("world_1492.geojson"),
+        serde_json::to_vec(&sample_1492).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Create project
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({
+            "path": proj_str,
+            "title": "Phase 2 v1.5 MCP Parity",
+            "aspect": "16:9",
+            "duration_s": 10.0
+        }),
+    );
+    assert!(!is_err);
+
+    // 2. Apply built-in style preset
+    let (is_err, preset_res) = call_tool(
+        &ctx,
+        2,
+        "apply_style_preset",
+        json!({
+            "path": proj_str,
+            "preset_name": "History Dark Gold"
+        }),
+    );
+    assert!(!is_err, "apply_style_preset failed: {preset_res}");
+    assert_eq!(preset_res["applied"], "History Dark Gold");
+    assert!(preset_res["available_presets"].as_array().unwrap().len() >= 3);
+
+    // Unknown preset returns clean isError=true listing available presets.
+    let (is_err, bad_preset) = call_tool(
+        &ctx,
+        3,
+        "apply_style_preset",
+        json!({
+            "path": proj_str,
+            "preset_name": "Nonexistent Preset XYZ"
+        }),
+    );
+    assert!(is_err, "unknown preset must set isError=true");
+    let bad_msg = bad_preset.as_str().unwrap_or("");
+    assert!(
+        bad_msg.contains("History Dark Gold") && bad_msg.contains("Vintage Parchment"),
+        "error should list available presets, got: {bad_msg}"
+    );
+
+    // 3. Extend settings with map_style + post_fx
+    let (is_err, settings_res) = call_tool(
+        &ctx,
+        4,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "map_style": {
+                "brightness": -0.05,
+                "contrast": 1.18,
+                "saturation": 0.65,
+                "sepia": 0.15,
+                "tint_color": [220, 175, 110, 255],
+                "tint_strength": 0.1,
+                "paper_grain": 0.04
+            },
+            "post_fx": {
+                "vignette": 0.35,
+                "film_grain": 0.03,
+                "motion_blur_enabled": true,
+                "motion_blur_samples": 6,
+                "shutter_angle_deg": 180.0,
+                "watermark_corner": "bottom_right",
+                "watermark_scale": 0.1,
+                "watermark_opacity": 0.7
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings failed: {settings_res}");
+    assert_eq!(settings_res["post_fx"]["motion_blur_samples"], 6);
+    assert_eq!(settings_res["post_fx"]["watermark_corner"], "bottom_right");
+
+    // 4. Add historical border (matching year substring "1492" and case-insensitive query)
+    let (is_err, hist_res) = call_tool(
+        &ctx,
+        5,
+        "add_historical_border",
+        json!({
+            "path": proj_str,
+            "era_id": "1492",
+            "query": "majapahit",
+            "draw_on_s": [0.5, 3.0],
+            "fade_in_s": 0.3,
+            "fade_out_s": 0.4
+        }),
+    );
+    assert!(!is_err, "add_historical_border failed: {hist_res}");
+    assert_eq!(hist_res["entity_name"], "Majapahit");
+    assert_eq!(hist_res["era"], "1492 AD");
+    assert_eq!(hist_res["ring_count"], 1);
+    assert!(hist_res["bbox"].as_array().unwrap().len() == 4);
+
+    // Unknown historical entity returns clean isError=true with hint
+    let (is_err, hist_miss) = call_tool(
+        &ctx,
+        6,
+        "add_historical_border",
+        json!({
+            "path": proj_str,
+            "era_id": "1492",
+            "query": "Atlantis"
+        }),
+    );
+    assert!(is_err);
+    assert!(hist_miss.as_str().unwrap_or("").contains("Majapahit"));
+
+    // 5. Add 3D Pin + Label + Image + Route with 3D/Fade/Pop/Parenting/Motion Blur
+    let (is_err, pin_res) = call_tool(
+        &ctx,
+        7,
+        "add_pin_layer",
+        json!({
+            "path": proj_str,
+            "label": "Trowulan",
+            "lon": 112.38,
+            "lat": -7.56,
+            "height": 40.0,
+            "orientation": "standing_3d",
+            "show_shadow": true,
+            "show_stem": true,
+            "fade_in_s": 0.25,
+            "fade_out_s": 0.25,
+            "pop_in_s": 0.4,
+            "motion_blur": true
+        }),
+    );
+    assert!(!is_err, "add_pin_layer failed: {pin_res}");
+    let pin_id = pin_res["layer_id"].as_str().unwrap().to_string();
+
+    let (is_err, _lbl_res) = call_tool(
+        &ctx,
+        8,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "Capital",
+            "lon": 112.4,
+            "lat": -7.5,
+            "orientation": "standing_3d",
+            "show_shadow": true,
+            "parent_id": pin_id,
+            "motion_blur": true
+        }),
+    );
+    assert!(!is_err, "add_label_layer failed: {_lbl_res}");
+
+    let (is_err, _route_res) = call_tool(
+        &ctx,
+        9,
+        "add_route_layer",
+        json!({
+            "path": proj_str,
+            "name": "Spice Route",
+            "points": [[112.38, -7.56], [115.0, -8.5]],
+            "fade_in_s": 0.2,
+            "fade_out_s": 0.3,
+            "motion_blur": true
+        }),
+    );
+    assert!(!is_err, "add_route_layer failed: {_route_res}");
+
+    // 6. Add Callout (Counter preset) parented to pin
+    let (is_err, callout_res) = call_tool(
+        &ctx,
+        10,
+        "add_callout_layer",
+        json!({
+            "path": proj_str,
+            "title": "Population",
+            "subtitle": "Estimated peak",
+            "lon": 112.38,
+            "lat": -7.56,
+            "preset": "counter",
+            "offset_px": [100.0, -80.0],
+            "font_size": 26.0,
+            "bg_color": [18, 22, 30, 230],
+            "accent_color": [229, 160, 77, 255],
+            "text_color": [250, 246, 238, 255],
+            "counter_start": 100.0,
+            "counter_end": 500.0,
+            "counter_decimals": 1,
+            "counter_prefix": "~",
+            "counter_suffix": "k",
+            "in_s": 0.0,
+            "out_s": 8.0,
+            "fade_in_s": 0.2,
+            "fade_out_s": 0.3,
+            "pop_in_s": 0.35,
+            "parent_id": pin_id
+        }),
+    );
+    assert!(!is_err, "add_callout_layer failed: {callout_res}");
+    assert_eq!(callout_res["preset"], "counter");
+    let callout_id = callout_res["layer_id"].as_str().unwrap().to_string();
+
+    // Update camera_follow_layer_id to pin
+    let (is_err, follow_res) = call_tool(
+        &ctx,
+        11,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "camera_follow_layer_id": pin_id
+        }),
+    );
+    assert!(!is_err, "set camera_follow_layer_id failed: {follow_res}");
+    assert_eq!(follow_res["camera_follow_layer_id"], pin_id);
+
+    // Reject cyclic parenting on pin -> callout (callout already has parent_id = pin)
+    let (is_err, _) = call_tool(
+        &ctx,
+        12,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": pin_id,
+            "parent_id": callout_id
+        }),
+    );
+    assert!(is_err, "cyclic parenting must return isError=true");
+
+    // Update callout shadow/fade/pop/motion_blur cleanly
+    let (is_err, upd_res) = call_tool(
+        &ctx,
+        13,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": callout_id,
+            "show_shadow": true,
+            "show_stem": true,
+            "fade_in_s": 0.4,
+            "fade_out_s": 0.5,
+            "pop_in_s": 0.3,
+            "motion_blur": true
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer failed: {upd_res}");
+    assert_eq!(upd_res["motion_blur"], true);
+
+    // 7. Manage subtitles (add_cue + set_style)
+    let (is_err, cue_res) = call_tool(
+        &ctx,
+        14,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "add_cue",
+            "start_s": 0.5,
+            "end_s": 4.5,
+            "text": "Majapahit reached its golden age."
+        }),
+    );
+    assert!(!is_err, "manage_subtitles add_cue failed: {cue_res}");
+    assert_eq!(cue_res["subtitle_count"], 1);
+
+    let (is_err, style_res) = call_tool(
+        &ctx,
+        15,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "set_style",
+            "style": {
+                "enabled": true,
+                "font_size": 30.0,
+                "bottom_margin_pct": 0.12,
+                "bg_pill": true
+            }
+        }),
+    );
+    assert!(!is_err, "manage_subtitles set_style failed: {style_res}");
+    assert_eq!(style_res["subtitle_style"]["font_size"], 30.0);
+
+    // 8. Summary exposes Phase 2 v1.5 fields
+    let (is_err, summary) = call_tool(
+        &ctx,
+        16,
+        "get_project_summary",
+        json!({ "path": proj_str }),
+    );
+    assert!(!is_err, "get_project_summary failed: {summary}");
+    assert_eq!(summary["subtitle_count"], 1);
+    assert_eq!(summary["camera_follow_layer_id"], pin_id);
+    assert!(summary["map_style"].is_object());
+    assert!(summary["post_fx"].is_object());
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    let callout_sum = layers.iter().find(|l| l["type"] == "callout").expect("callout summary");
+    assert_eq!(callout_sum["preset"], "counter");
+    assert_eq!(callout_sum["title"], "Population");
+    assert_eq!(callout_sum["parent_id"], pin_id);
+    assert_eq!(callout_sum["show_shadow"], true);
+
+    // 9. Offline render_frame_png produces valid non-empty PNG
+    let (is_err, render) = call_tool(
+        &ctx,
+        17,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 2.0,
+            "output_png": png_str,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("rendered PNG must exist");
+    assert!(png_bytes.len() > 200, "PNG should be non-empty");
+    assert!(
+        png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "file must have valid PNG magic header"
+    );
+
+    // 10. Verify import_srt and clear actions on manage_subtitles
+    let srt_path = tmp.path().join("sample.srt");
+    std::fs::write(
+        &srt_path,
+        "1\n00:00:01,000 --> 00:00:03,000\nFirst line\n\n2\n00:00:04,000 --> 00:00:06,000\nSecond line\n",
+    )
+    .unwrap();
+    let (is_err, srt_res) = call_tool(
+        &ctx,
+        18,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "import_srt",
+            "srt_path": srt_path.to_string_lossy()
+        }),
+    );
+    assert!(!is_err, "import_srt failed: {srt_res}");
+    assert_eq!(srt_res["imported_count"], 2);
+    assert_eq!(srt_res["subtitle_count"], 2);
+
+    let (is_err, clr_res) = call_tool(
+        &ctx,
+        19,
+        "manage_subtitles",
+        json!({
+            "path": proj_str,
+            "action": "clear"
+        }),
+    );
+    assert!(!is_err, "clear failed: {clr_res}");
+    assert_eq!(clr_res["subtitle_count"], 0);
 }
