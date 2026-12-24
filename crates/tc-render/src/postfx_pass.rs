@@ -1,5 +1,6 @@
 use crate::anchor_pass::AnchorAssets;
 use image::RgbaImage;
+use rayon::prelude::*;
 use tc_core::project::{PostFxSettings, WatermarkCorner};
 use tiny_skia::Pixmap;
 
@@ -29,48 +30,51 @@ pub fn render_vignette_and_grain_pass(
     let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
     let grain_amp = grain * 0.28 * 255.0;
     let seed_mix = frame_seed.wrapping_mul(0xC2B2_AE35);
+    let row_bytes = (w * 4) as usize;
     let data = pixmap.data_mut();
 
-    for py in 0..h {
-        let ny = ((py as f32 + 0.5) * inv_h - 0.5) * 2.0;
-        let ny2 = ny * ny;
-        let py_mix = py.wrapping_mul(0x85EB_CA77) ^ seed_mix;
-        let row_start = (py * w * 4) as usize;
+    data.par_chunks_mut(row_bytes)
+        .enumerate()
+        .for_each(|(py_usize, row)| {
+            let py = py_usize as u32;
+            let ny = ((py as f32 + 0.5) * inv_h - 0.5) * 2.0;
+            let ny2 = ny * ny;
+            let py_mix = py.wrapping_mul(0x85EB_CA77) ^ seed_mix;
 
-        for px in 0..w {
-            let vig_mul = if vig > 1e-4 {
-                let nx = ((px as f32 + 0.5) * inv_w - 0.5) * 2.0;
-                let r = (nx * nx + ny2).sqrt() * inv_sqrt2;
-                let edge = ((r - 0.25) / 0.75).clamp(0.0, 1.0);
-                let smooth = edge * edge * (3.0 - 2.0 * edge);
-                1.0 - vig * smooth * 0.85
-            } else {
-                1.0
-            };
+            for px in 0..w {
+                let vig_mul = if vig > 1e-4 {
+                    let nx = ((px as f32 + 0.5) * inv_w - 0.5) * 2.0;
+                    let r = (nx * nx + ny2).sqrt() * inv_sqrt2;
+                    let edge = ((r - 0.25) / 0.75).clamp(0.0, 1.0);
+                    let smooth = edge * edge * (3.0 - 2.0 * edge);
+                    1.0 - vig * smooth * 0.85
+                } else {
+                    1.0
+                };
 
-            let delta = if grain > 1e-4 {
-                let mut hash = px.wrapping_mul(0x9E37_79B1) ^ py_mix;
-                hash ^= hash >> 15;
-                hash = hash.wrapping_mul(0x2C1B_3C6D);
-                hash ^= hash >> 12;
-                let n = (hash & 0xFFFF) as f32 / 32767.5 - 1.0;
-                n * grain_amp
-            } else {
-                0.0
-            };
+                let delta = if grain > 1e-4 {
+                    let mut hash = px.wrapping_mul(0x9E37_79B1) ^ py_mix;
+                    hash ^= hash >> 15;
+                    hash = hash.wrapping_mul(0x2C1B_3C6D);
+                    hash ^= hash >> 12;
+                    let n = (hash & 0xFFFF) as f32 / 32767.5 - 1.0;
+                    n * grain_amp
+                } else {
+                    0.0
+                };
 
-            let idx = row_start + (px * 4) as usize;
-            data[idx] = (data[idx] as f32 * vig_mul + delta)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            data[idx + 1] = (data[idx + 1] as f32 * vig_mul + delta)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            data[idx + 2] = (data[idx + 2] as f32 * vig_mul + delta)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-        }
-    }
+                let idx = (px * 4) as usize;
+                row[idx] = (row[idx] as f32 * vig_mul + delta)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                row[idx + 1] = (row[idx + 1] as f32 * vig_mul + delta)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                row[idx + 2] = (row[idx + 2] as f32 * vig_mul + delta)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+            }
+        });
 }
 
 /// Composite the optional watermark/logo image in the configured corner (runs in both Draft and Final).
@@ -277,5 +281,22 @@ mod tests {
         assert_eq!(pm.data()[tr_idx], 0, "top-right should stay untouched");
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn parallel_postfx_pass_is_deterministic_across_runs_and_odd_dims() {
+        let fx = PostFxSettings {
+            vignette: 0.65,
+            film_grain: 0.14,
+            ..Default::default()
+        };
+        let mut assets = AnchorAssets::new();
+        let mut pm_a = solid_gray_pixmap(131, 97, 160);
+        let mut pm_b = solid_gray_pixmap(131, 97, 160);
+        render_postfx_pass(&mut pm_a, &fx, 42, false, &mut assets);
+        render_postfx_pass(&mut pm_b, &fx, 42, false, &mut assets);
+        assert_eq!(pm_a.data(), pm_b.data());
+        // Corner pixel should be darkened by vignette relative to center neighborhood.
+        assert!(pm_a.data()[0] < 140);
     }
 }

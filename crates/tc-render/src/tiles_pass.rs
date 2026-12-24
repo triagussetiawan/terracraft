@@ -1,5 +1,6 @@
-use glam::{Mat4, Vec4};
+use glam::Vec4;
 use image::RgbaImage;
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -321,73 +322,116 @@ pub fn render_tiles_pass(
 
     let stride = if draft { 2u32 } else { 1u32 };
     let apply_style = !map_style.is_identity();
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let col0 = inv_vp.col(0);
+    let col1 = inv_vp.col(1);
+    let col2 = inv_vp.col(2);
+    let col3 = inv_vp.col(3);
+    let n_target = (1u32 << z_target) as f64;
+    let w_f32 = w as f32;
+    let h_f32 = h as f32;
+    let edge_fade = background.edge_fade;
+    let row_bytes = (w * 4) as usize;
+    let strip_bytes = row_bytes * stride as usize;
     let data = pixmap.data_mut();
 
-    for py in (0..h).step_by(stride as usize) {
-        let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / h as f32);
-        for px in (0..w).step_by(stride as usize) {
-            let ndc_x = 2.0 * ((px as f32 + 0.5) / w as f32) - 1.0;
-            let Some((wx, wy)) = intersect_plane_z0(inv_vp, ndc_x, ndc_y) else {
-                continue;
-            };
+    data.par_chunks_mut(strip_bytes)
+        .enumerate()
+        .for_each(|(strip_idx, strip)| {
+            let py = strip_idx as u32 * stride;
+            let strip_h = (strip.len() / row_bytes) as u32;
+            let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / h_f32);
+            let near_row = col1 * ndc_y + col3;
+            let far_row = near_row + col2;
 
-            let mx = (cam_mx + wx as f64 / world_px).rem_euclid(1.0);
-            let raw_my = cam_my - wy as f64 / world_px;
-            if !(0.0..=1.0).contains(&raw_my) {
-                continue;
-            }
-            let alpha = polar_edge_alpha(raw_my, background.edge_fade);
-            if alpha <= 0.0 {
-                continue;
-            }
-            let my = raw_my.clamp(0.0, 0.999_999);
+            let mut last_key: Option<(u8, u32, u32)> = None;
+            let mut last_img: Option<&RgbaImage> = None;
+            let mut last_n: f64 = 1.0;
+            let mut last_tx: u32 = 0;
+            let mut last_ty: u32 = 0;
 
-            let Some(rgba) = sample_loaded_tile(&loaded, z_target, mx, my) else {
-                continue;
-            };
-            let rgb = if apply_style {
-                apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
-            } else {
-                [rgba[0], rgba[1], rgba[2]]
-            };
+            for px in (0..w).step_by(stride as usize) {
+                let ndc_x = 2.0 * ((px as f32 + 0.5) / w_f32) - 1.0;
+                let Some((wx, wy)) = intersect_plane_z0_row(col0, near_row, far_row, ndc_x) else {
+                    continue;
+                };
 
-            let inv_alpha = 1.0 - alpha;
-            for dy in 0..stride {
-                let yy = py + dy;
-                if yy >= h {
-                    break;
+                let mx = (cam_mx + wx as f64 / world_px).rem_euclid(1.0);
+                let raw_my = cam_my - wy as f64 / world_px;
+                if !(0.0..=1.0).contains(&raw_my) {
+                    continue;
                 }
-                for dx in 0..stride {
-                    let xx = px + dx;
-                    if xx >= w {
-                        break;
+                let alpha = polar_edge_alpha(raw_my, edge_fade);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let my = raw_my.clamp(0.0, 0.999_999);
+
+                let tx_t = (mx * n_target).floor().clamp(0.0, n_target - 1.0) as u32;
+                let ty_t = (my * n_target).floor().clamp(0.0, n_target - 1.0) as u32;
+                let target_key = (z_target, tx_t, ty_t);
+                if last_key != Some(target_key) {
+                    last_key = Some(target_key);
+                    last_img = None;
+                    for z in (0..=z_target).rev() {
+                        let n = (1u32 << z) as f64;
+                        let tx = (mx * n).floor().clamp(0.0, n - 1.0) as u32;
+                        let ty = (my * n).floor().clamp(0.0, n - 1.0) as u32;
+                        if let Some(img) = loaded.get(&TileCoord { z, x: tx, y: ty }) {
+                            last_img = Some(img.as_ref());
+                            last_n = n;
+                            last_tx = tx;
+                            last_ty = ty;
+                            break;
+                        }
                     }
-                    let idx = ((yy * w + xx) * 4) as usize;
-                    if alpha >= 0.999 {
-                        data[idx] = rgb[0];
-                        data[idx + 1] = rgb[1];
-                        data[idx + 2] = rgb[2];
-                    } else {
-                        data[idx] = (data[idx] as f64 * inv_alpha + rgb[0] as f64 * alpha)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        data[idx + 1] = (data[idx + 1] as f64 * inv_alpha + rgb[1] as f64 * alpha)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
-                        data[idx + 2] = (data[idx + 2] as f64 * inv_alpha + rgb[2] as f64 * alpha)
-                            .round()
-                            .clamp(0.0, 255.0) as u8;
+                }
+                let Some(img) = last_img else {
+                    continue;
+                };
+                let rgba = sample_tile_bilinear(img, last_n, last_tx, last_ty, mx, my);
+                let rgb = if apply_style {
+                    apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
+                } else {
+                    [rgba[0], rgba[1], rgba[2]]
+                };
+
+                let inv_alpha = 1.0 - alpha;
+                let max_dx = (w - px).min(stride);
+                for dy in 0..strip_h {
+                    let row_offset = dy as usize * row_bytes;
+                    for dx in 0..max_dx {
+                        let idx = row_offset + ((px + dx) * 4) as usize;
+                        if alpha >= 0.999 {
+                            strip[idx] = rgb[0];
+                            strip[idx + 1] = rgb[1];
+                            strip[idx + 2] = rgb[2];
+                        } else {
+                            strip[idx] = (strip[idx] as f64 * inv_alpha + rgb[0] as f64 * alpha)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            strip[idx + 1] = (strip[idx + 1] as f64 * inv_alpha + rgb[1] as f64 * alpha)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                            strip[idx + 2] = (strip[idx + 2] as f64 * inv_alpha + rgb[2] as f64 * alpha)
+                                .round()
+                                .clamp(0.0, 255.0) as u8;
+                        }
+                        strip[idx + 3] = 255;
                     }
-                    data[idx + 3] = 255;
                 }
             }
-        }
-    }
+        });
 }
 
-fn intersect_plane_z0(inv_vp: Mat4, ndc_x: f32, ndc_y: f32) -> Option<(f32, f32)> {
-    let p_near = inv_vp * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
-    let p_far = inv_vp * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+#[inline]
+fn intersect_plane_z0_row(col0: Vec4, near_row: Vec4, far_row: Vec4, ndc_x: f32) -> Option<(f32, f32)> {
+    let dx = col0 * ndc_x;
+    let p_near = dx + near_row;
+    let p_far = dx + far_row;
     if p_near.w.abs() < 1e-6 || p_far.w.abs() < 1e-6 {
         return None;
     }
@@ -409,43 +453,38 @@ fn intersect_plane_z0(inv_vp: Mat4, ndc_x: f32, ndc_y: f32) -> Option<(f32, f32)
     }
 }
 
-fn sample_loaded_tile(
-    loaded: &HashMap<TileCoord, Arc<RgbaImage>>,
-    z_target: u8,
-    mx: f64,
-    my: f64,
-) -> Option<[u8; 4]> {
-    for z in (0..=z_target).rev() {
-        let n = (1u32 << z) as f64;
-        let tx = (mx * n).floor().clamp(0.0, n - 1.0) as u32;
-        let ty = (my * n).floor().clamp(0.0, n - 1.0) as u32;
-        if let Some(img) = loaded.get(&TileCoord { z, x: tx, y: ty }) {
-            let iw = img.width() as f64;
-            let ih = img.height() as f64;
-            let u = ((mx * n) - tx as f64).clamp(0.0, 0.99999) * (iw - 1.0);
-            let v = ((my * n) - ty as f64).clamp(0.0, 0.99999) * (ih - 1.0);
-            let x0 = u.floor() as u32;
-            let y0 = v.floor() as u32;
-            let x1 = (x0 + 1).min(img.width() - 1);
-            let y1 = (y0 + 1).min(img.height() - 1);
-            let fx = (u - x0 as f64) as f32;
-            let fy = (v - y0 as f64) as f32;
-
-            let p00 = img.get_pixel(x0, y0).0;
-            let p10 = img.get_pixel(x1, y0).0;
-            let p01 = img.get_pixel(x0, y1).0;
-            let p11 = img.get_pixel(x1, y1).0;
-
-            let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-            let mut out = [0u8; 4];
-            for c in 0..3 {
-                let top = lerp(p00[c] as f32, p10[c] as f32, fx);
-                let bot = lerp(p01[c] as f32, p11[c] as f32, fx);
-                out[c] = lerp(top, bot, fy).clamp(0.0, 255.0) as u8;
-            }
-            out[3] = 255;
-            return Some(out);
-        }
+#[inline]
+fn sample_tile_bilinear(img: &RgbaImage, n: f64, tx: u32, ty: u32, mx: f64, my: f64) -> [u8; 4] {
+    let iw_u = img.width();
+    let ih_u = img.height();
+    if iw_u == 0 || ih_u == 0 {
+        return [0, 0, 0, 255];
     }
-    None
+    let iw = iw_u as f64;
+    let ih = ih_u as f64;
+    let u = ((mx * n) - tx as f64).clamp(0.0, 0.99999) * (iw - 1.0);
+    let v = ((my * n) - ty as f64).clamp(0.0, 0.99999) * (ih - 1.0);
+    let x0 = u.floor() as u32;
+    let y0 = v.floor() as u32;
+    let x1 = (x0 + 1).min(iw_u - 1);
+    let y1 = (y0 + 1).min(ih_u - 1);
+    let fx = (u - x0 as f64) as f32;
+    let fy = (v - y0 as f64) as f32;
+
+    let raw = img.as_raw();
+    let row_stride = iw_u as usize * 4;
+    let i00 = y0 as usize * row_stride + x0 as usize * 4;
+    let i10 = y0 as usize * row_stride + x1 as usize * 4;
+    let i01 = y1 as usize * row_stride + x0 as usize * 4;
+    let i11 = y1 as usize * row_stride + x1 as usize * 4;
+
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let mut out = [0u8; 4];
+    for c in 0..3 {
+        let top = lerp(raw[i00 + c] as f32, raw[i10 + c] as f32, fx);
+        let bot = lerp(raw[i01 + c] as f32, raw[i11 + c] as f32, fx);
+        out[c] = lerp(top, bot, fy).clamp(0.0, 255.0) as u8;
+    }
+    out[3] = 255;
+    out
 }

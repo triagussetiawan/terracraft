@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 use tc_core::storage::load_project;
 use tc_export::mp4::{export_project_mp4, ExportSettings};
 use tc_tiles::cache::DiskTileCache;
@@ -102,6 +103,31 @@ fn print_usage() {
     );
 }
 
+fn is_finalizing_phase(scene_name: &str) -> bool {
+    scene_name.starts_with("Finalizing tiles")
+}
+
+fn format_progress_line(
+    current_frame: u64,
+    total_frames: u64,
+    scene_name: &str,
+    elapsed_s: Option<f64>,
+) -> String {
+    match elapsed_s {
+        Some(secs) if secs > 0.001 && current_frame > 0 => {
+            let fps = current_frame as f64 / secs;
+            let remaining = total_frames.saturating_sub(current_frame) as f64;
+            let eta_s = if fps > 0.001 {
+                (remaining / fps).round() as u64
+            } else {
+                0
+            };
+            format!("[{current_frame}/{total_frames}] {scene_name} ({fps:.1} fps, ETA {eta_s}s)")
+        }
+        _ => format!("[{current_frame}/{total_frames}] {scene_name}"),
+    }
+}
+
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let args = match parse_args(raw_args) {
@@ -151,21 +177,48 @@ fn main() -> ExitCode {
     };
 
     let cancel = Arc::new(AtomicBool::new(false));
+    let mut last_finalizing: Option<bool> = None;
     let mut last_scene = String::new();
+    let mut render_start: Option<Instant> = None;
     let res = rt.block_on(export_project_mp4(
         &project,
         &tiles,
         &settings,
         cancel,
         |p| {
-            let should_print = p.current_frame == 1
-                || p.current_frame == p.total_frames
-                || p.current_frame % 30 == 0
-                || p.scene_name != last_scene;
+            let finalizing = is_finalizing_phase(&p.scene_name);
+            let phase_changed = last_finalizing != Some(finalizing);
+            let scene_changed = !finalizing && p.scene_name != last_scene;
+            let should_print = if finalizing {
+                phase_changed
+                    || p.current_frame == 1
+                    || p.current_frame == p.total_frames
+                    || p.current_frame % 25 == 0
+            } else {
+                phase_changed
+                    || scene_changed
+                    || p.current_frame == 1
+                    || p.current_frame == p.total_frames
+                    || p.current_frame % 10 == 0
+            };
+            if !finalizing && render_start.is_none() {
+                render_start = Some(Instant::now());
+            }
             if should_print {
-                println!("[{}/{}] {}", p.current_frame, p.total_frames, p.scene_name);
+                let elapsed_s = if finalizing {
+                    None
+                } else {
+                    render_start.map(|t| t.elapsed().as_secs_f64())
+                };
+                println!(
+                    "{}",
+                    format_progress_line(p.current_frame, p.total_frames, &p.scene_name, elapsed_s)
+                );
                 let _ = io::stdout().flush();
-                last_scene = p.scene_name;
+                last_finalizing = Some(finalizing);
+                if !finalizing {
+                    last_scene = p.scene_name;
+                }
             }
         },
     ));
@@ -173,6 +226,7 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => {
             println!("Done: {}", args.output.to_string_lossy());
+            let _ = io::stdout().flush();
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -248,5 +302,19 @@ mod tests {
             "99",
         ]))
         .is_err());
+    }
+
+    #[test]
+    fn format_progress_line_includes_fps_and_eta_when_elapsed_provided() {
+        assert_eq!(
+            format_progress_line(90, 900, "Scene 1", Some(5.0)),
+            "[90/900] Scene 1 (18.0 fps, ETA 45s)"
+        );
+        assert_eq!(
+            format_progress_line(1, 50, "Finalizing tiles (1/50)", None),
+            "[1/50] Finalizing tiles (1/50)"
+        );
+        assert!(is_finalizing_phase("Finalizing tiles (12/100)"));
+        assert!(!is_finalizing_phase("Scene 1"));
     }
 }

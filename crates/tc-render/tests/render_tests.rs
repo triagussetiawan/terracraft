@@ -1043,3 +1043,195 @@ fn callout_presets_render_pixels_and_respect_fade() {
         );
     }
 }
+
+#[test]
+fn parallel_scanline_tiles_pass_is_pixel_exact_across_full_draft_and_odd_dims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 10 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.5,
+        zoom: 5.5,
+        pitch: 22.0,
+        bearing: -15.0,
+        roll: 6.0,
+        fov: 45.0,
+    };
+    let w = 131u32;
+    let h = 97u32;
+    let frustum = frustum_for_camera(&cam, w, h, bm.max_zoom);
+    let coords = visible_tiles_for_frustum(&frustum);
+    assert!(coords.len() >= 3);
+
+    // Seed parent tiles in green, first half of target tiles with textured RGB, leave one missing.
+    let green = make_solid_png([25, 195, 65, 255]);
+    let mut grad_img = RgbaImage::new(8, 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            grad_img.put_pixel(x, y, Rgba([(x * 30) as u8, (y * 30) as u8, 200, 255]));
+        }
+    }
+    let mut grad_png = Vec::new();
+    grad_img
+        .write_to(&mut std::io::Cursor::new(&mut grad_png), ImageFormat::Png)
+        .expect("encode grad png");
+
+    for (i, &c) in coords.iter().enumerate() {
+        if i % 2 == 0 {
+            cache.put(bm.id, c, &grad_png).expect("seed target");
+        } else if i == 1 {
+            // Leave both target and parent missing to exercise scanline miss-caching.
+            continue;
+        } else if let Some(p) = parent_tile(c) {
+            cache.put(bm.id, p, &green).expect("seed parent");
+        }
+    }
+
+    let tiles = TileManager::new(cache, 1);
+    let bg = MapBackground {
+        mode: BackgroundMode::Solid,
+        color_top: [10, 20, 35, 255],
+        color_bottom: [10, 20, 35, 255],
+        image_path: None,
+        edge_fade: 0.04,
+    };
+    let style = MapStyle {
+        contrast: 1.15,
+        saturation: 0.85,
+        paper_grain: 0.08,
+        ..MapStyle::default()
+    };
+
+    for draft in [false, true] {
+        let mut bg_cache = BackgroundCache::default();
+        let mut pm1 = Pixmap::new(w, h).expect("pixmap");
+        let mut pm2 = Pixmap::new(w, h).expect("pixmap");
+        render_tiles_pass(&mut pm1, &cam, bm, &tiles, None, draft, &bg, &style, &mut bg_cache);
+        render_tiles_pass(&mut pm2, &cam, bm, &tiles, None, draft, &bg, &style, &mut bg_cache);
+        assert_eq!(pm1.data(), pm2.data(), "render_tiles_pass must be deterministic (draft={draft})");
+
+        // Build pure sequential reference using the exact pre-PERF-01 formula.
+        let mut expected = Pixmap::new(w, h).expect("pixmap");
+        for px in expected.data_mut().chunks_exact_mut(4) {
+            px[0] = bg.color_top[0];
+            px[1] = bg.color_top[1];
+            px[2] = bg.color_top[2];
+            px[3] = 255;
+        }
+        let mut loaded = std::collections::HashMap::new();
+        for &c in &coords {
+            match tiles.lookup_cached_or_fallback(bm, c) {
+                tc_tiles::fetcher::TileLookup::Ready(img) => {
+                    loaded.insert(c, img);
+                }
+                tc_tiles::fetcher::TileLookup::Fallback { image, tile } => {
+                    loaded.entry(tile).or_insert(image);
+                }
+                tc_tiles::fetcher::TileLookup::Pending => {}
+            }
+        }
+        let z_target = coords.iter().map(|c| c.z).max().unwrap_or(0);
+        let vp = camera_view_proj(&cam, w as f32, h as f32);
+        let inv_vp = vp.inverse();
+        let res_scale = viewport_scale(h as f64);
+        let world_px = world_pixels(cam.zoom) * res_scale;
+        let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
+        let stride = if draft { 2u32 } else { 1u32 };
+        let edata = expected.data_mut();
+        for py in (0..h).step_by(stride as usize) {
+            let ndc_y = 1.0 - 2.0 * ((py as f32 + 0.5) / h as f32);
+            for px in (0..w).step_by(stride as usize) {
+                let ndc_x = 2.0 * ((px as f32 + 0.5) / w as f32) - 1.0;
+                let p_near = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+                let p_far = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                if p_near.w.abs() < 1e-6 || p_far.w.abs() < 1e-6 {
+                    continue;
+                }
+                let a = p_near.truncate() / p_near.w;
+                let b = p_far.truncate() / p_far.w;
+                let dz = b.z - a.z;
+                if dz.abs() < 1e-6 {
+                    continue;
+                }
+                let t = -a.z / dz;
+                if t < 0.0 {
+                    continue;
+                }
+                let hit = a + (b - a) * t;
+                if !hit.x.is_finite() || !hit.y.is_finite() {
+                    continue;
+                }
+                let mx = (cam_mx + hit.x as f64 / world_px).rem_euclid(1.0);
+                let raw_my = cam_my - hit.y as f64 / world_px;
+                if !(0.0..=1.0).contains(&raw_my) {
+                    continue;
+                }
+                let alpha = tc_render::tiles_pass::polar_edge_alpha(raw_my, bg.edge_fade);
+                if alpha <= 0.0 {
+                    continue;
+                }
+                let my = raw_my.clamp(0.0, 0.999_999);
+                let mut sampled = None;
+                for z in (0..=z_target).rev() {
+                    let n = (1u32 << z) as f64;
+                    let tx = (mx * n).floor().clamp(0.0, n - 1.0) as u32;
+                    let ty = (my * n).floor().clamp(0.0, n - 1.0) as u32;
+                    if let Some(img) = loaded.get(&tc_tiles::frustum::TileCoord { z, x: tx, y: ty }) {
+                        let iw = img.width() as f64;
+                        let ih = img.height() as f64;
+                        let u = ((mx * n) - tx as f64).clamp(0.0, 0.99999) * (iw - 1.0);
+                        let v = ((my * n) - ty as f64).clamp(0.0, 0.99999) * (ih - 1.0);
+                        let x0 = u.floor() as u32;
+                        let y0 = v.floor() as u32;
+                        let x1 = (x0 + 1).min(img.width() - 1);
+                        let y1 = (y0 + 1).min(img.height() - 1);
+                        let fx = (u - x0 as f64) as f32;
+                        let fy = (v - y0 as f64) as f32;
+                        let p00 = img.get_pixel(x0, y0).0;
+                        let p10 = img.get_pixel(x1, y0).0;
+                        let p01 = img.get_pixel(x0, y1).0;
+                        let p11 = img.get_pixel(x1, y1).0;
+                        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                        let mut out = [0u8; 3];
+                        for c in 0..3 {
+                            let top = lerp(p00[c] as f32, p10[c] as f32, fx);
+                            let bot = lerp(p01[c] as f32, p11[c] as f32, fx);
+                            out[c] = lerp(top, bot, fy).clamp(0.0, 255.0) as u8;
+                        }
+                        sampled = Some(out);
+                        break;
+                    }
+                }
+                let Some(raw_rgb) = sampled else {
+                    continue;
+                };
+                let rgb = tc_render::tiles_pass::apply_map_style_rgb(raw_rgb, &style, px, py);
+                for dy in 0..stride {
+                    let yy = py + dy;
+                    if yy >= h {
+                        break;
+                    }
+                    for dx in 0..stride {
+                        let xx = px + dx;
+                        if xx >= w {
+                            break;
+                        }
+                        let idx = ((yy * w + xx) * 4) as usize;
+                        edata[idx] = rgb[0];
+                        edata[idx + 1] = rgb[1];
+                        edata[idx + 2] = rgb[2];
+                        edata[idx + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        // Verify exact pixel-for-pixel match with sequential reference.
+        assert_eq!(
+            pm1.data(),
+            expected.data(),
+            "parallel scanline tiles pass must match sequential reference (draft={draft})"
+        );
+    }
+}

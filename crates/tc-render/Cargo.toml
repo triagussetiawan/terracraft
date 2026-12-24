@@ -9,6 +9,7 @@ bytemuck = { version = "1", features = ["derive"] }
 glam = "0.29"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 pollster = "0.4"
+rayon = "1"
 resvg = "0.45"
 tc-anim = { path = "../tc-anim" }
 tc-core = { path = "../tc-core" }
