@@ -133,7 +133,7 @@ pub async fn export_project_mp4(
         }
     }
 
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = hidden_command("ffmpeg");
     cmd.args([
         "-y",
         "-hide_banner",
@@ -166,7 +166,9 @@ pub async fn export_project_mp4(
         "+faststart",
         &settings.output_path.to_string_lossy(),
     ]);
-    cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
     let mut stdin = child
@@ -238,4 +240,17 @@ pub async fn export_project_mp4(
     }
 
     Ok(())
+}
+
+/// Spawn a subprocess without popping up a console window on Windows.
+fn hidden_command(program: &str) -> Command {
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
