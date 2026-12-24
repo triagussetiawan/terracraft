@@ -1,9 +1,9 @@
 use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
 use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
-use crate::tiles_pass::render_tiles_pass;
+use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use tc_anim::camera::CameraState;
-use tc_core::project::Scene;
+use tc_core::project::{MapBackground, Scene};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
 use tiny_skia::Pixmap;
@@ -42,6 +42,7 @@ pub struct SceneRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     assets: AnchorAssets,
+    bg_cache: BackgroundCache,
     upload_tex: Option<(wgpu::Texture, u32, u32)>,
 }
 
@@ -117,6 +118,7 @@ impl SceneRenderer {
             bind_group_layout,
             sampler,
             assets: AnchorAssets::new(),
+            bg_cache: BackgroundCache::default(),
             upload_tex: None,
         }
     }
@@ -129,10 +131,20 @@ impl SceneRenderer {
         basemap: &'static BasemapSpec,
         tiles: &TileManager,
         rt: Option<&tokio::runtime::Handle>,
+        background: &MapBackground,
         cfg: RenderConfig,
     ) -> Pixmap {
         let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
-        render_tiles_pass(&mut pixmap, cam, basemap, tiles, rt, cfg.draft);
+        render_tiles_pass(
+            &mut pixmap,
+            cam,
+            basemap,
+            tiles,
+            rt,
+            cfg.draft,
+            background,
+            &mut self.bg_cache,
+        );
         render_vector_layers(&mut pixmap, cam, &scene.layers, time_s);
         render_anchor_layers(&mut pixmap, cam, &scene.layers, time_s, &mut self.assets);
         pixmap
@@ -235,9 +247,10 @@ impl SceneRenderer {
         cam: &CameraState,
         basemap: &'static BasemapSpec,
         tiles: &TileManager,
+        background: &MapBackground,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
-        let pixmap = self.compose_pixmap(scene, time_s, cam, basemap, tiles, None, cfg);
+        let pixmap = self.compose_pixmap(scene, time_s, cam, basemap, tiles, None, background, cfg);
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Offscreen Export Texture"),
             size: wgpu::Extent3d {

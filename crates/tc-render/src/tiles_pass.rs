@@ -1,14 +1,174 @@
 use glam::{Mat4, Vec4};
 use image::RgbaImage;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
+use tc_core::project::{BackgroundMode, MapBackground};
 use tc_geo::projection::lonlat_to_mercator;
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, CameraFrustum, TileCoord};
 use tiny_skia::Pixmap;
+
+/// Single-entry cache for the decoded custom background image, keyed by `(path, modified_time)`
+/// so preview stays responsive without re-reading disk every frame.
+#[derive(Default)]
+pub struct BackgroundCache {
+    entry: Option<(PathBuf, Option<SystemTime>, Arc<RgbaImage>)>,
+}
+
+impl BackgroundCache {
+    pub fn load(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                if self.entry.as_ref().is_some_and(|(p, _, _)| p == path) {
+                    self.entry = None;
+                }
+                return None;
+            }
+        };
+        let modified = meta.modified().ok();
+        if let Some((cached_path, cached_mtime, img)) = &self.entry {
+            if cached_path == path && cached_mtime.is_some() && *cached_mtime == modified {
+                return Some(img.clone());
+            }
+        }
+        let decoded = image::open(path).ok()?.to_rgba8();
+        let arc = Arc::new(decoded);
+        self.entry = Some((path.to_path_buf(), modified, arc.clone()));
+        Some(arc)
+    }
+}
+
+/// Smoothstep alpha factor for Mercator Y inside `[0.0, 1.0]`, fading smoothly to `0.0` at
+/// the polar edges over the normalized band width `edge_fade` (`0.0..=0.15`).
+pub fn polar_edge_alpha(raw_my: f64, edge_fade: f32) -> f64 {
+    if !(0.0..=1.0).contains(&raw_my) {
+        return 0.0;
+    }
+    let fade = (edge_fade as f64).clamp(0.0, 0.15);
+    if fade <= 0.0 {
+        return 1.0;
+    }
+    let dist_edge = raw_my.min(1.0 - raw_my);
+    let t = (dist_edge / fade).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn fill_solid(data: &mut [u8], color: [u8; 4]) {
+    for px in data.chunks_exact_mut(4) {
+        px[0] = color[0];
+        px[1] = color[1];
+        px[2] = color[2];
+        px[3] = 255;
+    }
+}
+
+fn fill_background(pixmap: &mut Pixmap, bg: &MapBackground, bg_cache: &mut BackgroundCache) {
+    let w = pixmap.width();
+    let h = pixmap.height();
+    let data = pixmap.data_mut();
+
+    match bg.mode {
+        BackgroundMode::Solid => {
+            fill_solid(data, bg.color_top);
+        }
+        BackgroundMode::Gradient => {
+            let denom = h.saturating_sub(1).max(1) as f32;
+            let top = bg.color_top;
+            let bot = bg.color_bottom;
+            for py in 0..h {
+                let t = if h <= 1 { 0.0 } else { py as f32 / denom };
+                let r = (top[0] as f32 + (bot[0] as f32 - top[0] as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let g = (top[1] as f32 + (bot[1] as f32 - top[1] as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let b = (top[2] as f32 + (bot[2] as f32 - top[2] as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8;
+                let row_start = (py * w * 4) as usize;
+                let row_end = row_start + (w * 4) as usize;
+                for px in data[row_start..row_end].chunks_exact_mut(4) {
+                    px[0] = r;
+                    px[1] = g;
+                    px[2] = b;
+                    px[3] = 255;
+                }
+            }
+        }
+        BackgroundMode::Image => {
+            let img = bg.image_path.as_deref().and_then(|p| bg_cache.load(p));
+            let Some(img) = img else {
+                fill_solid(data, bg.color_top);
+                return;
+            };
+            if img.width() == 0 || img.height() == 0 || w == 0 || h == 0 {
+                fill_solid(data, bg.color_top);
+                return;
+            }
+            let iw = img.width() as f64;
+            let ih = img.height() as f64;
+            let dst_w = w as f64;
+            let dst_h = h as f64;
+            let src_aspect = iw / ih;
+            let dst_aspect = dst_w / dst_h;
+            let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+                let cw = ih * dst_aspect;
+                ((iw - cw) * 0.5, 0.0, cw, ih)
+            } else {
+                let ch = iw / dst_aspect;
+                (0.0, (ih - ch) * 0.5, iw, ch)
+            };
+            let max_x = img.width() - 1;
+            let max_y = img.height() - 1;
+            let fallback = bg.color_top;
+
+            for py in 0..h {
+                let sy = (crop_y + ((py as f64 + 0.5) / dst_h) * crop_h - 0.5)
+                    .clamp(0.0, max_y as f64);
+                let y0 = sy.floor() as u32;
+                let y1 = (y0 + 1).min(max_y);
+                let fy = (sy - y0 as f64) as f32;
+
+                for px in 0..w {
+                    let sx = (crop_x + ((px as f64 + 0.5) / dst_w) * crop_w - 0.5)
+                        .clamp(0.0, max_x as f64);
+                    let x0 = sx.floor() as u32;
+                    let x1 = (x0 + 1).min(max_x);
+                    let fx = (sx - x0 as f64) as f32;
+
+                    let p00 = img.get_pixel(x0, y0).0;
+                    let p10 = img.get_pixel(x1, y0).0;
+                    let p01 = img.get_pixel(x0, y1).0;
+                    let p11 = img.get_pixel(x1, y1).0;
+
+                    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                    let mut s = [0.0f32; 4];
+                    for c in 0..4 {
+                        let top = lerp(p00[c] as f32, p10[c] as f32, fx);
+                        let bot = lerp(p01[c] as f32, p11[c] as f32, fx);
+                        s[c] = lerp(top, bot, fy);
+                    }
+                    let a = (s[3] / 255.0).clamp(0.0, 1.0);
+                    let inv = 1.0 - a;
+                    let idx = ((py * w + px) * 4) as usize;
+                    data[idx] = (fallback[0] as f32 * inv + s[0] * a).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 1] =
+                        (fallback[1] as f32 * inv + s[1] * a).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 2] =
+                        (fallback[2] as f32 * inv + s[2] * a).round().clamp(0.0, 255.0) as u8;
+                    data[idx + 3] = 255;
+                }
+            }
+        }
+    }
+}
 
 /// Build the exact `CameraFrustum` shared by preview rendering and MP4 export so both
 /// agree 100% on which basemap tiles are needed for every camera state and resolution.
@@ -42,16 +202,12 @@ pub fn render_tiles_pass(
     tiles: &TileManager,
     rt: Option<&tokio::runtime::Handle>,
     draft: bool,
+    background: &MapBackground,
+    bg_cache: &mut BackgroundCache,
 ) {
     let w = pixmap.width();
     let h = pixmap.height();
-    // Deep ocean background so missing/horizon tiles look clean.
-    let bg = match basemap.id {
-        "carto_dark" => tiny_skia::Color::from_rgba8(18, 22, 28, 255),
-        "carto_light" => tiny_skia::Color::from_rgba8(224, 232, 240, 255),
-        _ => tiny_skia::Color::from_rgba8(20, 42, 68, 255),
-    };
-    pixmap.fill(bg);
+    fill_background(pixmap, background, bg_cache);
 
     let res_scale = viewport_scale(h as f64);
     let frustum = frustum_for_camera(cam, w, h, basemap.max_zoom);
@@ -113,13 +269,21 @@ pub fn render_tiles_pass(
             };
 
             let mx = (cam_mx + wx as f64 / world_px).rem_euclid(1.0);
-            // Clamp at polar Mercator edge (±85.05°) instead of cutting off sharply into flat background
-            let my = (cam_my - wy as f64 / world_px).clamp(0.0005, 0.9995);
+            let raw_my = cam_my - wy as f64 / world_px;
+            if !(0.0..=1.0).contains(&raw_my) {
+                continue;
+            }
+            let alpha = polar_edge_alpha(raw_my, background.edge_fade);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let my = raw_my.clamp(0.0, 0.999_999);
 
             let Some(rgba) = sample_loaded_tile(&loaded, z_target, mx, my) else {
                 continue;
             };
 
+            let inv_alpha = 1.0 - alpha;
             for dy in 0..stride {
                 let yy = py + dy;
                 if yy >= h {
@@ -131,9 +295,21 @@ pub fn render_tiles_pass(
                         break;
                     }
                     let idx = ((yy * w + xx) * 4) as usize;
-                    data[idx] = rgba[0];
-                    data[idx + 1] = rgba[1];
-                    data[idx + 2] = rgba[2];
+                    if alpha >= 0.999 {
+                        data[idx] = rgba[0];
+                        data[idx + 1] = rgba[1];
+                        data[idx + 2] = rgba[2];
+                    } else {
+                        data[idx] = (data[idx] as f64 * inv_alpha + rgba[0] as f64 * alpha)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        data[idx + 1] = (data[idx + 1] as f64 * inv_alpha + rgba[1] as f64 * alpha)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                        data[idx + 2] = (data[idx + 2] as f64 * inv_alpha + rgba[2] as f64 * alpha)
+                            .round()
+                            .clamp(0.0, 255.0) as u8;
+                    }
                     data[idx + 3] = 255;
                 }
             }

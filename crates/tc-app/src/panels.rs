@@ -7,8 +7,8 @@ use crate::viewport::DrawTool;
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, Layer, LayerKind, OrientationMode, PolygonStyle, Project,
-    RouteStyle, Scene, TextStyle,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, Layer, LayerKind, OrientationMode,
+    PolygonStyle, Project, RouteStyle, Scene, TextStyle,
 };
 use tc_tiles::basemap::BASEMAPS;
 use uuid::Uuid;
@@ -573,6 +573,197 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
             });
     } else {
         app.set_hover_preview(None);
+    }
+
+    ui.add_space(4.0);
+    draw_background_controls(app, ui);
+}
+
+fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let scene_idx = app
+        .active_scene_idx
+        .min(app.project.scenes.len().saturating_sub(1));
+    let was_override = app.project.scenes[scene_idx].background.is_some();
+    let mut is_override = was_override;
+    let mut bg = app.project.scenes[scene_idx]
+        .effective_background(&app.project.settings)
+        .clone();
+
+    let mut override_changed = false;
+    let mut discrete_changed = false;
+    let mut value_changed = false;
+    let mut status_update: Option<String> = None;
+
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Background")
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("map_background_header")
+    .default_open(false)
+    .show(ui, |ui| {
+        if ui
+            .checkbox(&mut is_override, "Override for this scene")
+            .on_hover_text("When unchecked, changes apply to all scenes inheriting the project default")
+            .changed()
+        {
+            override_changed = true;
+            discrete_changed = true;
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Mode:").small().color(theme::TEXT_MUTED));
+            let prev_mode = bg.mode;
+            ui.selectable_value(&mut bg.mode, BackgroundMode::Solid, "Solid");
+            ui.selectable_value(&mut bg.mode, BackgroundMode::Gradient, "Gradient");
+            ui.selectable_value(&mut bg.mode, BackgroundMode::Image, "Image");
+            if bg.mode != prev_mode {
+                discrete_changed = true;
+                value_changed = true;
+            }
+        });
+
+        match bg.mode {
+            BackgroundMode::Solid => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Color:").small().color(theme::TEXT_MUTED));
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut bg.color_top)
+                        .changed()
+                    {
+                        value_changed = true;
+                    }
+                });
+            }
+            BackgroundMode::Gradient => {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Top:").small().color(theme::TEXT_MUTED));
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut bg.color_top)
+                        .changed()
+                    {
+                        value_changed = true;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new("Bottom:").small().color(theme::TEXT_MUTED));
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut bg.color_bottom)
+                        .changed()
+                    {
+                        value_changed = true;
+                    }
+                });
+            }
+            BackgroundMode::Image => {
+                ui.horizontal(|ui| {
+                    if ui
+                        .small_button("Pick Image...")
+                        .on_hover_text("Choose a PNG, JPG, or WebP background image (cover-fit)")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                            .pick_file()
+                        {
+                            let fname = p
+                                .file_name()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "image".into());
+                            bg.image_path = Some(p);
+                            discrete_changed = true;
+                            value_changed = true;
+                            status_update = Some(format!("Background image set: {fname}"));
+                        }
+                    }
+                    let has_image = bg.image_path.is_some();
+                    if ui
+                        .add_enabled(has_image, egui::Button::new("Clear").small())
+                        .on_hover_text("Remove custom background image")
+                        .clicked()
+                    {
+                        bg.image_path = None;
+                        discrete_changed = true;
+                        value_changed = true;
+                        status_update = Some("Cleared background image".into());
+                    }
+                });
+                if let Some(ref path) = bg.image_path {
+                    let exists = path.exists();
+                    let label_text = path
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.to_string_lossy().to_string());
+                    let short = truncate_chars(&label_text, 28);
+                    let color = if exists {
+                        theme::TEXT_MUTED
+                    } else {
+                        theme::ACCENT_AMBER
+                    };
+                    let shown = if exists {
+                        short
+                    } else {
+                        format!("Missing: {short}")
+                    };
+                    ui.label(egui::RichText::new(shown).small().color(color))
+                        .on_hover_text(path.to_string_lossy().to_string());
+                } else {
+                    ui.label(
+                        egui::RichText::new("No image selected (using fallback color)")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            }
+        }
+
+        if ui
+            .add(
+                egui::Slider::new(&mut bg.edge_fade, 0.0..=0.15)
+                    .fixed_decimals(3)
+                    .text("Edge Fade"),
+            )
+            .on_hover_text("Smooth blend width at polar map edges (0 = crisp edge)")
+            .changed()
+        {
+            value_changed = true;
+        }
+    });
+
+    if !override_changed && !value_changed {
+        return;
+    }
+
+    let prev = if discrete_changed {
+        Some(app.project.clone())
+    } else {
+        None
+    };
+
+    if override_changed {
+        if is_override {
+            let slot = &mut app.project.scenes[scene_idx].background;
+            if slot.is_none() {
+                *slot = Some(app.project.settings.default_background.clone());
+            }
+            if value_changed {
+                *slot = Some(bg);
+            }
+        } else {
+            app.project.scenes[scene_idx].background = None;
+        }
+    } else if is_override {
+        app.project.scenes[scene_idx].background = Some(bg);
+    } else {
+        app.project.settings.default_background = bg;
+        app.project.scenes[scene_idx].background = None;
+    }
+
+    if let Some(prev_proj) = prev {
+        app.record_snapshot(prev_proj);
+    }
+    if let Some(msg) = status_update {
+        app.status_msg = msg;
     }
 }
 

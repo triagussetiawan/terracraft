@@ -708,6 +708,7 @@ impl eframe::App for TerraCraftApp {
             let scene = preview_scene_opt
                 .as_ref()
                 .unwrap_or(&self.project.scenes[scene_idx]);
+            let bg = scene.effective_background(&self.project.settings);
             let rt_handle = self.rt.handle();
             let pixmap = self.renderer.compose_pixmap(
                 scene,
@@ -716,6 +717,7 @@ impl eframe::App for TerraCraftApp {
                 basemap,
                 &self.tiles,
                 Some(rt_handle),
+                bg,
                 cfg,
             );
 

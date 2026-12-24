@@ -1,7 +1,7 @@
 use std::fs;
 use std::time::{Duration, SystemTime};
 use tc_core::history::HistoryStack;
-use tc_core::project::{AspectRatio, Project};
+use tc_core::project::{AspectRatio, BackgroundMode, MapBackground, Project, Scene};
 use tc_core::storage::{
     autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
     StorageError,
@@ -91,4 +91,70 @@ fn autosave_recovery_detects_newer_backup_file() {
 
     let found = detect_newer_autosave(&path).expect("should detect autosave");
     assert_eq!(found, backup);
+}
+
+#[test]
+fn legacy_project_json_without_background_fields_deserializes_with_defaults() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "meta": { "title": "Legacy", "aspect": "9:16", "width": 1080, "height": 1920, "fps": 30 },
+        "settings": { "basemap_id": "esri_world_imagery", "cache_limit_mb": 2048, "draft_preview": false },
+        "scenes": [
+            {
+                "id": "s1",
+                "name": "Scene 1",
+                "duration_s": 8.0,
+                "camera_keyframes": [],
+                "layers": []
+            }
+        ],
+        "audio_tracks": []
+    }"#;
+
+    let project: Project = serde_json::from_str(legacy_json).expect("legacy project should load");
+    assert_eq!(project.settings.default_background, MapBackground::default());
+    assert_eq!(project.settings.default_background.mode, BackgroundMode::Solid);
+    assert_eq!(project.settings.default_background.color_top, [20, 42, 68, 255]);
+    assert_eq!(project.settings.default_background.color_bottom, [9, 16, 28, 255]);
+    assert_eq!(project.settings.default_background.image_path, None);
+    assert!((project.settings.default_background.edge_fade - 0.035).abs() < 1e-6);
+    assert_eq!(project.scenes[0].background, None);
+}
+
+#[test]
+fn scene_effective_background_inherits_default_and_respects_override() {
+    let mut project = Project::default_portrait("BG Test");
+    project.settings.default_background = MapBackground {
+        mode: BackgroundMode::Gradient,
+        color_top: [10, 20, 30, 255],
+        color_bottom: [2, 4, 8, 255],
+        image_path: None,
+        edge_fade: 0.05,
+    };
+
+    assert_eq!(project.scenes[0].background, None);
+    assert_eq!(
+        project.scenes[0].effective_background(&project.settings),
+        &project.settings.default_background
+    );
+
+    let new_scene = Scene::default_indonesia("Scene 2");
+    assert_eq!(new_scene.background, None);
+    assert_eq!(
+        new_scene.effective_background(&project.settings),
+        &project.settings.default_background
+    );
+
+    let custom = MapBackground {
+        mode: BackgroundMode::Solid,
+        color_top: [200, 100, 50, 255],
+        color_bottom: [10, 10, 10, 255],
+        image_path: None,
+        edge_fade: 0.0,
+    };
+    project.scenes[0].background = Some(custom.clone());
+    assert_eq!(
+        project.scenes[0].effective_background(&project.settings),
+        &custom
+    );
 }

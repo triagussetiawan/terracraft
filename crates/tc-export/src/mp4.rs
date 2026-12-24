@@ -209,7 +209,8 @@ pub async fn export_project_mp4(
                     .await;
             }
 
-            let frame_bytes = renderer.render_rgba_bytes(&ctx, scene, t, &cam, basemap, tiles, cfg)?;
+            let bg = scene.effective_background(&project.settings);
+            let frame_bytes = renderer.render_rgba_bytes(&ctx, scene, t, &cam, basemap, tiles, bg, cfg)?;
             stdin.write_all(&frame_bytes)?;
 
             global_frame += 1;

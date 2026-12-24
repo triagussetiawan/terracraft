@@ -49,9 +49,11 @@
 - `UI-01` (2026-12-24): Option C After Effects / GEOlayers Dock overhaul in `tc-app` (`theme.rs`, `panels.rs`, `app.rs`, `timeline.rs`, `main.rs`) with dark cartographic visuals, compact top menu bar, horizontal tool strip, removed left panel, 2-section right dock (Map & Search top, Contextual Properties bottom with `Roll` and `Reset View`), and 250px timeline with clickable Camera row header.
 - `EXP-01` (2026-12-24): Replaced heuristic `rot_factor`/column-major `128`-tile-capped selector in `tc-tiles/src/frustum.rs` with pure-`f64` exact ray-plane `CameraFrustum` projection (1-tile safety pad, center-out ordering, `256`-tile budget with graceful `z` step-down, `parent_tiles` helper); raised `TileManager` LRU cap to `512` tiles and added bounded-concurrency `ensure_tiles_concurrent` (4 parallel tasks, cancel-safe); unified preview (`tc-render/src/tiles_pass.rs::frustum_for_camera` + parent fallback loading when any tile is missing) and MP4 export (`tc-export/src/mp4.rs` Finalize scans every actual frame `0..scene_frames`, includes `z-1`/`z-2` parents sorted low-`z` first). Added 6 unit tests (44/44 debug & release passed).
 
+- `RND-01` (2026-12-24): Added `BackgroundMode` (`Solid`, `Gradient`, `Image`), `MapBackground` (`color_top`, `color_bottom`, `image_path`, `edge_fade`), `ProjectSettings::default_background`, `Scene::background` (`None` inherits project default), and `Scene::effective_background` in `tc-core` with `#[serde(default)]` backward compatibility. Replaced polar Mercator vertical-streak clamping (`my.clamp(0.0005, 0.9995)`) in `tc-render/src/tiles_pass.rs` with custom background rendering (`BackgroundCache` keyed by `(path, modified_time)` for cover-fit bilinear images with `color_top` fallback) and smoothstep `polar_edge_alpha` fading over `[0.0, 1.0]`. Wired `effective_background` identically in `tc-app` preview and `tc-export` MP4 export, and added a compact collapsible `Background` section inside `Map & Search` with `Override for this scene`, mode selector, RGBA color pickers, image pick/clear, `Edge Fade` slider, and discrete undo/redo snapshots. Added 5 unit tests (49/49 debug & release passed).
+
 ## 6. Known Issues & Technical Debt
 - `terracraft.exe` does not yet have a `--version` CLI flag.
-- Pending owner manual verification of `EXP-01` 9:16/16:9 MP4 export (no right-side cutoff, no tile flickering) on Windows (Ryzen 5 5600G).
+- Pending owner manual verification of `EXP-01` (missing/flickering tiles) and `RND-01` (custom background & polar edge fade) in preview and MP4 export on Windows (Ryzen 5 5600G).
 
 ## 7. External Data Sources & Limits
 - Free/open sources only (no paid API keys): Esri World Imagery, OSM Standard, CARTO Dark/Light, Photon (autocomplete, `lang=en`), Nominatim (`polygon_geojson=1`, respect ~1 req/s + local disk cache), Natural Earth 10m offline coastlines.
@@ -62,13 +64,14 @@
 - **Single `memory.md` hub + fresh-session execution** adopted via `RULES.md`.
 
 ## 9. Active / Next Task
-- **Next up:** Owner manual verification of `EXP-01` (9:16 & 16:9 MP4 export with pitch/bearing) and remaining v1.0 end-to-end checks; then plan Phase 2 (v1.5) priorities.
+- **Next up:** Owner manual verification of `RND-01` (Solid/Gradient/Image backgrounds, per-scene override, polar edge fade, WYSIWYG preview vs MP4) and `EXP-01` (9:16 & 16:9 export); then plan Phase 2 (v1.5) priorities.
 
 ## 10. Roadmap
-- **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix implemented (`done`), pending owner export verification (`next`).
+- **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix (`passed` by owner check on tiles; custom background requested), `RND-01` Custom Map Background + Polar Edge Fade implemented (`done`), pending owner verification (`next`).
 - **Phase 2 (v1.5 Creative, History & Automation):** Graph Editor Bezier, Auto-Keyframe, Camera Orbit/Auto-Follow, Historical Borders Browser, Custom Map Styling, Callout templates + Auto-SFX, `.srt` Subtitles, 2D Overlays & Post-FX, Style Presets, Smart Corridor Prefetch, `.kmz`/`.shp` import.
 - **Phase 3 (v2.0 3D & Cloud Render):** 3D Globe Mode, 3D Terrain (Terrarium), `.glb/.gltf` + `standing 3D`, local PMTiles, Google Colab Render Bundle (`.zip` + `.ipynb` + Linux headless runner).
 
 ## 11. Owner Check
 - `UI-01` Option C layout: **passed** (owner reported missing right-side tiles & flickering in MP4 export -> tracked as `EXP-01`).
-- `EXP-01` implemented on 2026-12-24 (`cargo test --workspace` & `--release`: 44 passed; release exe rebuilt). Pending owner check: 9:16 (`1080x1920`) and 16:9 (`1920x1080`) MP4 export with pitch/bearing for full tile coverage, smooth rotation across 1° bearing, no flickering, and fast Finalize pre-cache.
+- `EXP-01`: missing/flickering tiles resolved per owner check; owner requested custom background to replace polar vertical streak clamping -> tracked as `RND-01`.
+- `RND-01` implemented on 2026-12-24 (`cargo test --workspace` & `--release`: 49 passed; release exe rebuilt). Pending owner check: Solid/Gradient/Image background + polar edge fade, project default vs per-scene override (`+ Scene` inheritance), and WYSIWYG match in 9:16/16:9 MP4 export.

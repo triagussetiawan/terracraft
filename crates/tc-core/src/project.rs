@@ -71,11 +71,60 @@ pub struct ProjectMeta {
     pub fps: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundMode {
+    #[default]
+    Solid,
+    Gradient,
+    Image,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapBackground {
+    #[serde(default)]
+    pub mode: BackgroundMode,
+    #[serde(default = "default_bg_top")]
+    pub color_top: [u8; 4],
+    #[serde(default = "default_bg_bottom")]
+    pub color_bottom: [u8; 4],
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+    #[serde(default = "default_edge_fade")]
+    pub edge_fade: f32,
+}
+
+fn default_bg_top() -> [u8; 4] {
+    [20, 42, 68, 255]
+}
+
+fn default_bg_bottom() -> [u8; 4] {
+    [9, 16, 28, 255]
+}
+
+fn default_edge_fade() -> f32 {
+    0.035
+}
+
+impl Default for MapBackground {
+    fn default() -> Self {
+        Self {
+            mode: BackgroundMode::Solid,
+            color_top: default_bg_top(),
+            color_bottom: default_bg_bottom(),
+            image_path: None,
+            edge_fade: default_edge_fade(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
     pub cache_limit_mb: u64,
     pub draft_preview: bool,
+    #[serde(default)]
+    pub default_background: MapBackground,
 }
 
 impl Default for ProjectSettings {
@@ -84,6 +133,7 @@ impl Default for ProjectSettings {
             basemap_id: "esri_world_imagery".into(),
             cache_limit_mb: 2048,
             draft_preview: false,
+            default_background: MapBackground::default(),
         }
     }
 }
@@ -95,6 +145,8 @@ pub struct Scene {
     pub duration_s: f64,
     #[serde(default)]
     pub transition_out: SceneTransition,
+    #[serde(default)]
+    pub background: Option<MapBackground>,
     #[serde(default)]
     pub camera_keyframes: Vec<CameraKeyframe>,
     #[serde(default)]
@@ -108,6 +160,7 @@ impl Scene {
             name: name.into(),
             duration_s: 10.0,
             transition_out: SceneTransition::default(),
+            background: None,
             camera_keyframes: vec![
                 CameraKeyframe {
                     t: 0.0,
@@ -134,6 +187,12 @@ impl Scene {
             ],
             layers: Vec::new(),
         }
+    }
+
+    pub fn effective_background<'a>(&'a self, settings: &'a ProjectSettings) -> &'a MapBackground {
+        self.background
+            .as_ref()
+            .unwrap_or(&settings.default_background)
     }
 }
 
