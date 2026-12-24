@@ -1192,8 +1192,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         background,
         &mut bg_cache,
     );
-    render_vector_layers(&mut pixmap, &cam, &scene.layers, local_t);
-    render_anchor_layers(&mut pixmap, &cam, &scene.layers, local_t, &mut assets);
+    render_vector_layers(&mut pixmap, &cam, scene, local_t);
+    render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets);
 
     if let Some(parent) = output_png.parent() {
         if !parent.as_os_str().is_empty() {

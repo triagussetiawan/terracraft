@@ -18,17 +18,20 @@ use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
 use tc_anim::camera::{evaluate_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerKeyframe,
-    LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
+    sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerGroup,
+    LayerKeyframe, LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
 };
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
 use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
 use tc_geo::formats::{import_geo_file, GeoGeometry};
+use tc_geo::projection::wrap_lon;
 use tc_geo::search::{SearchClient, SearchResult};
+use tc_render::anchor_pass::resolve_parent_delta;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::TileManager;
+use uuid::Uuid;
 
 pub struct ExportState {
     pub open_dialog: bool,
@@ -87,6 +90,9 @@ pub struct TerraCraftApp {
     pub hover_preview_query: Option<String>,
     pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
     pub dragging_layer_idx: Option<usize>,
+    pub timeline_zoom: f32,
+    pub timeline_scroll_s: f64,
+    pub timeline_drag_layer_idx: Option<usize>,
     pub cached_tile_mb: f64,
     pub last_cache_check: Instant,
     pub last_disk_mtime: Option<SystemTime>,
@@ -174,6 +180,9 @@ impl TerraCraftApp {
             hover_preview_query: None,
             hover_preview_rings: Arc::new(Mutex::new(None)),
             dragging_layer_idx: None,
+            timeline_zoom: 1.0,
+            timeline_scroll_s: 0.0,
+            timeline_drag_layer_idx: None,
             cached_tile_mb,
             last_cache_check: Instant::now(),
             last_disk_mtime: None,
@@ -376,6 +385,101 @@ impl TerraCraftApp {
         }
     }
 
+    pub fn duplicate_selected_layer(&mut self) {
+        let Some(idx) = self.selected_layer_idx else {
+            return;
+        };
+        if idx >= self.active_scene().layers.len() {
+            return;
+        }
+        let prev = self.project.clone();
+        let mut cloned = self.active_scene().layers[idx].clone();
+        cloned.id = Uuid::new_v4().to_string();
+        cloned.name = format!("{} (copy)", cloned.name);
+        let cloned_name = cloned.name.clone();
+        let insert_idx = idx + 1;
+        self.active_scene_mut().layers.insert(insert_idx, cloned);
+        self.select_layer(insert_idx);
+        self.record_snapshot(prev);
+        self.status_msg = format!("Duplicated '{cloned_name}'");
+    }
+
+    pub fn create_layer_group(&mut self) {
+        let prev = self.project.clone();
+        let mut n = self.active_scene().groups.len() + 1;
+        while self
+            .active_scene()
+            .groups
+            .iter()
+            .any(|g| g.name == format!("Group {n}"))
+        {
+            n += 1;
+        }
+        let group = LayerGroup::new(format!("Group {n}"));
+        let gid = group.id.clone();
+        let gname = group.name.clone();
+        let sel_idx = self.selected_layer_idx;
+        let scene = self.active_scene_mut();
+        scene.groups.push(group);
+        if let Some(idx) = sel_idx {
+            if let Some(layer) = scene.layers.get_mut(idx) {
+                layer.group_id = Some(gid);
+            }
+        }
+        self.record_snapshot(prev);
+        self.status_msg = format!("Created '{gname}'");
+    }
+
+    pub fn delete_layer_group(&mut self, group_id: &str) {
+        let Some(pos) = self
+            .active_scene()
+            .groups
+            .iter()
+            .position(|g| g.id == group_id)
+        else {
+            return;
+        };
+        let prev = self.project.clone();
+        let removed = self.active_scene_mut().groups.remove(pos);
+        for layer in &mut self.active_scene_mut().layers {
+            if layer.group_id.as_deref() == Some(group_id) {
+                layer.group_id = None;
+            }
+        }
+        self.record_snapshot(prev);
+        self.status_msg = format!("Ungrouped '{}'", removed.name);
+    }
+
+    pub fn move_layer(&mut self, from_idx: usize, insert_before_idx: usize, new_group_id: Option<Option<String>>) {
+        let prev = self.project.clone();
+        let (moved, final_idx) = move_layer_to_slot(
+            &mut self.active_scene_mut().layers,
+            from_idx,
+            insert_before_idx,
+        );
+        let mut group_changed = false;
+        if let Some(gid_opt) = new_group_id {
+            if let Some(layer) = self.active_scene_mut().layers.get_mut(final_idx) {
+                if layer.group_id != gid_opt {
+                    layer.group_id = gid_opt;
+                    group_changed = true;
+                }
+            }
+        }
+        if moved || group_changed {
+            if self.selected_layer_idx == Some(from_idx) {
+                self.selected_layer_idx = Some(final_idx);
+            } else if let Some(sel) = self.selected_layer_idx {
+                if from_idx < sel && final_idx >= sel {
+                    self.selected_layer_idx = Some(sel.saturating_sub(1));
+                } else if from_idx > sel && final_idx <= sel {
+                    self.selected_layer_idx = Some(sel + 1);
+                }
+            }
+            self.record_snapshot(prev);
+        }
+    }
+
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
         match load_project(source_path) {
             Ok(p) => {
@@ -390,6 +494,9 @@ impl TerraCraftApp {
                 self.selected_cam_kfs.clear();
                 self.clear_cam_kf_interaction();
                 self.selected_audio_idx = None;
+                self.timeline_zoom = 1.0;
+                self.timeline_scroll_s = 0.0;
+                self.timeline_drag_layer_idx = None;
                 self.playhead_s = 0.0;
                 self.playing = false;
                 self.audio.stop();
@@ -789,6 +896,7 @@ impl eframe::App for TerraCraftApp {
         if let Some(ref p) = self.project_path {
             if !self.playing
                 && self.dragging_layer_idx.is_none()
+                && self.timeline_drag_layer_idx.is_none()
                 && self.dragging_vertex.is_none()
                 && self.pen_dragging_node.is_none()
                 && self.pen_drag_target.is_none()
@@ -910,6 +1018,11 @@ impl eframe::App for TerraCraftApp {
                 if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
                     self.select_all_camera_kfs();
                 }
+                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::D))
+                    && self.selected_layer_idx.is_some()
+                {
+                    self.duplicate_selected_layer();
+                }
                 if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C))
                     && !self.selected_cam_kfs.is_empty()
                 {
@@ -994,8 +1107,11 @@ impl eframe::App for TerraCraftApp {
                     let scene_idx = self
                         .active_scene_idx
                         .min(self.project.scenes.len().saturating_sub(1));
-                    let layer = self.project.scenes[scene_idx].layers.get(idx)?;
-                    if !layer.visible || layer.locked {
+                    let scene = &self.project.scenes[scene_idx];
+                    let layer = scene.layers.get(idx)?;
+                    if !scene.is_layer_effectively_visible(layer)
+                        || scene.is_layer_effectively_locked(layer)
+                    {
                         return None;
                     }
                     let (nodes, closed) = layer_display_nodes(&layer.kind)?;
@@ -1023,8 +1139,8 @@ impl eframe::App for TerraCraftApp {
                 let scene = &app.project.scenes[scene_idx];
                 let mut hit: Option<(usize, f32)> = None;
                 for (i, layer) in scene.layers.iter().enumerate() {
-                    if !layer.visible
-                        || layer.locked
+                    if !scene.is_layer_effectively_visible(layer)
+                        || scene.is_layer_effectively_locked(layer)
                         || app.playhead_s < layer.in_s
                         || app.playhead_s > layer.out_s
                     {
@@ -1033,7 +1149,7 @@ impl eframe::App for TerraCraftApp {
                     let Some(base_anchor) = layer.anchor() else {
                         continue;
                     };
-                    let eff = if let Some(kf) =
+                    let mut eff = if let Some(kf) =
                         evaluate_layer_keyframe(&layer.keyframes, app.playhead_s)
                     {
                         Anchor {
@@ -1047,6 +1163,10 @@ impl eframe::App for TerraCraftApp {
                     } else {
                         *base_anchor
                     };
+                    let delta = resolve_parent_delta(layer, &scene.layers, app.playhead_s);
+                    eff.lon = wrap_lon(eff.lon + delta.0);
+                    eff.lat += delta.1;
+                    eff.height += delta.2;
                     if let Some(tx) = project_anchor(cam, &eff, None, vw, vh) {
                         let sp = egui::pos2(
                             rect.left() + tx.screen_pos.x,
@@ -1212,18 +1332,28 @@ impl eframe::App for TerraCraftApp {
                                     self.record_snapshot(prev);
                                 }
                                 let t = self.playhead_s;
+                                let delta = {
+                                    let scene = self.active_scene();
+                                    scene
+                                        .layers
+                                        .get(idx)
+                                        .map(|l| resolve_parent_delta(l, &scene.layers, t))
+                                        .unwrap_or((0.0, 0.0, 0.0))
+                                };
+                                let local_lon = wrap_lon(lon - delta.0);
+                                let local_lat = lat - delta.1;
                                 if let Some(layer) =
                                     self.active_scene_mut().layers.get_mut(idx)
                                 {
                                     if let Some(anchor) = layer.anchor_mut() {
-                                        anchor.lon = lon;
-                                        anchor.lat = lat;
+                                        anchor.lon = local_lon;
+                                        anchor.lat = local_lat;
                                     }
                                     if let Some(kf) =
                                         layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08)
                                     {
-                                        kf.lon = lon;
-                                        kf.lat = lat;
+                                        kf.lon = local_lon;
+                                        kf.lat = local_lat;
                                     }
                                 }
                             }
@@ -1456,9 +1586,10 @@ impl eframe::App for TerraCraftApp {
                     // Draw subtle highlight ring for hovered or actively dragged anchored element
                     let highlight_idx = self.dragging_layer_idx.or(hovered_anchor_idx);
                     if let Some(idx) = highlight_idx {
-                        if let Some(layer) = self.active_scene().layers.get(idx) {
+                        let scene = self.active_scene();
+                        if let Some(layer) = scene.layers.get(idx) {
                             if let Some(base_anchor) = layer.anchor() {
-                                let eff = if let Some(kf) =
+                                let mut eff = if let Some(kf) =
                                     evaluate_layer_keyframe(&layer.keyframes, self.playhead_s)
                                 {
                                     Anchor {
@@ -1472,6 +1603,10 @@ impl eframe::App for TerraCraftApp {
                                 } else {
                                     *base_anchor
                                 };
+                                let delta = resolve_parent_delta(layer, &scene.layers, self.playhead_s);
+                                eff.lon = wrap_lon(eff.lon + delta.0);
+                                eff.lat += delta.1;
+                                eff.height += delta.2;
                                 if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
                                     let sp = egui::pos2(
                                         rect.left() + tx.screen_pos.x,
@@ -1676,6 +1811,29 @@ pub fn sort_camera_kfs_preserving_selection(
         }
     }
     new_selected
+}
+
+pub fn move_layer_to_slot(
+    layers: &mut Vec<Layer>,
+    from_idx: usize,
+    insert_before_idx: usize,
+) -> (bool, usize) {
+    let len = layers.len();
+    if from_idx >= len {
+        return (false, from_idx);
+    }
+    let clamped_insert = insert_before_idx.min(len);
+    let target_idx = if from_idx < clamped_insert {
+        clamped_insert - 1
+    } else {
+        clamped_insert
+    };
+    if target_idx == from_idx {
+        return (false, from_idx);
+    }
+    let layer = layers.remove(from_idx);
+    layers.insert(target_idx, layer);
+    (true, target_idx)
 }
 
 #[cfg(test)]
@@ -1895,5 +2053,47 @@ mod tests {
         assert_eq!(kfs[1].lon, 102.0);
         assert_eq!(kfs[2].lon, 100.0);
         assert_eq!(new_sel, BTreeSet::from([1, 2]));
+    }
+
+    #[test]
+    fn move_layer_to_slot_reorders_up_down_and_handles_noop() {
+        let mk = |name: &str| {
+            Layer::new(
+                name,
+                5.0,
+                LayerKind::Text {
+                    text: name.into(),
+                    anchor: Anchor {
+                        lon: 100.0,
+                        lat: 0.0,
+                        height: 0.0,
+                        orientation: OrientationMode::Billboard,
+                        ref_zoom: None,
+                        scale_with_zoom: false,
+                    },
+                    style: tc_core::project::TextStyle::default(),
+                },
+            )
+        };
+        let mut layers = vec![mk("A"), mk("B"), mk("C"), mk("D")];
+
+        // Move A down to end (insert before 4 -> final index 3)
+        let (moved, idx) = move_layer_to_slot(&mut layers, 0, 4);
+        assert!(moved);
+        assert_eq!(idx, 3);
+        let names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["B", "C", "D", "A"]);
+
+        // Move A back to index 1
+        let (moved, idx) = move_layer_to_slot(&mut layers, 3, 1);
+        assert!(moved);
+        assert_eq!(idx, 1);
+        let names: Vec<&str> = layers.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["B", "A", "C", "D"]);
+
+        // No-op moves return false
+        assert_eq!(move_layer_to_slot(&mut layers, 1, 1), (false, 1));
+        assert_eq!(move_layer_to_slot(&mut layers, 1, 2), (false, 1));
+        assert_eq!(move_layer_to_slot(&mut layers, 9, 0), (false, 9));
     }
 }

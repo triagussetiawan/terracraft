@@ -5,10 +5,77 @@ use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::BTreeSet;
 use tc_core::project::{EasingKind, LayerKind};
 
-const HEADER_W: f32 = 228.0;
+const HEADER_W: f32 = 248.0;
 const RULER_H: f32 = 24.0;
 const ROW_H: f32 = 26.0;
 const HANDLE_W: f32 = 7.0;
+const SCROLLBAR_H: f32 = 12.0;
+
+pub const MIN_TIMELINE_ZOOM: f32 = 1.0;
+pub const MAX_TIMELINE_ZOOM: f32 = 20.0;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TimelineView {
+    pub duration_s: f64,
+    pub zoom: f32,
+    pub scroll_s: f64,
+    pub track_x0: f32,
+    pub track_w: f32,
+}
+
+impl TimelineView {
+    pub fn new(duration_s: f64, zoom: f32, scroll_s: f64, track_x0: f32, track_w: f32) -> Self {
+        let dur = duration_s.max(0.5);
+        let z = zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+        let vis = dur / z as f64;
+        let max_scroll = (dur - vis).max(0.0);
+        Self {
+            duration_s: dur,
+            zoom: z,
+            scroll_s: scroll_s.clamp(0.0, max_scroll),
+            track_x0,
+            track_w: track_w.max(1.0),
+        }
+    }
+
+    pub fn visible_duration_s(&self) -> f64 {
+        self.duration_s / self.zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM) as f64
+    }
+
+    pub fn max_scroll_s(&self) -> f64 {
+        (self.duration_s - self.visible_duration_s()).max(0.0)
+    }
+
+    pub fn time_to_x(&self, t: f64) -> f32 {
+        let vis = self.visible_duration_s().max(1e-6);
+        self.track_x0 + (((t - self.scroll_s) / vis) as f32) * self.track_w
+    }
+
+    pub fn x_to_time(&self, x: f32) -> f64 {
+        let vis = self.visible_duration_s();
+        let frac = ((x - self.track_x0) / self.track_w.max(1.0)) as f64;
+        (self.scroll_s + frac * vis).clamp(0.0, self.duration_s)
+    }
+
+    pub fn zoom_anchored_at(&self, new_zoom: f32, anchor_x: f32) -> (f32, f64) {
+        let z = new_zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+        let frac = ((anchor_x - self.track_x0) / self.track_w.max(1.0)).clamp(0.0, 1.0) as f64;
+        let anchor_t = self.scroll_s + frac * self.visible_duration_s();
+        let new_vis = self.duration_s / z as f64;
+        let max_scroll = (self.duration_s - new_vis).max(0.0);
+        let new_scroll = (anchor_t - frac * new_vis).clamp(0.0, max_scroll);
+        (z, new_scroll)
+    }
+
+    pub fn scroll_by(&self, delta_s: f64) -> f64 {
+        (self.scroll_s + delta_s).clamp(0.0, self.max_scroll_s())
+    }
+}
+
+enum TimelineRow {
+    Group(usize),
+    Layer { idx: usize, indented: bool },
+}
 
 pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
     let default_h = 250.0;
@@ -24,6 +91,9 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
         )
         .show(ctx, |ui| {
             let dur = app.active_scene().duration_s.max(0.5);
+            app.timeline_zoom = app.timeline_zoom.clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+            let max_scroll_init = (dur - dur / app.timeline_zoom as f64).max(0.0);
+            app.timeline_scroll_s = app.timeline_scroll_s.clamp(0.0, max_scroll_init);
 
             // Top transport bar
             ui.horizontal(|ui| {
@@ -50,10 +120,21 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.selected_layer_idx.is_some(),
                         egui::Button::new("+ Layer KF"),
                     )
-                    .on_hover_text("Add position/height/scale keyframe for the selected Pin, Text, or Image")
+                    .on_hover_text(
+                        "Add position/height/scale keyframe for the selected Pin, Text, or Image",
+                    )
                     .clicked()
                 {
                     app.add_layer_keyframe();
+                }
+                if ui
+                    .button("+ Group")
+                    .on_hover_text(
+                        "Create a collapsible layer group (assigns selected layer if any)",
+                    )
+                    .clicked()
+                {
+                    app.create_layer_group();
                 }
                 if ui
                     .add_enabled(
@@ -90,39 +171,192 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     app.active_scene_mut().duration_s = scene_dur;
                     app.playhead_s = app.playhead_s.clamp(0.0, scene_dur);
                 }
-                ui.separator();
-                ui.label(
-                    egui::RichText::new(
-                        "Drag ruler to scrub | Drag empty lane to box-select | Shift+Click multi-select | Drag KF to move (right-click to delete)",
-                    )
-                    .small()
-                    .weak(),
-                );
+
+                // Right-aligned compact zoom controls
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if ui
+                        .small_button("Fit")
+                        .on_hover_text("Reset timeline zoom to 100% (show full duration)")
+                        .clicked()
+                    {
+                        app.timeline_zoom = 1.0;
+                        app.timeline_scroll_s = 0.0;
+                    }
+                    let apply_center_zoom = |app: &mut TerraCraftApp, new_z: f32| {
+                        let tmp = TimelineView::new(dur, app.timeline_zoom, app.timeline_scroll_s, 0.0, 100.0);
+                        let anchor_x = if app.playhead_s >= tmp.scroll_s
+                            && app.playhead_s <= tmp.scroll_s + tmp.visible_duration_s()
+                        {
+                            tmp.time_to_x(app.playhead_s)
+                        } else {
+                            50.0
+                        };
+                        let (z, s) = tmp.zoom_anchored_at(new_z, anchor_x);
+                        app.timeline_zoom = z;
+                        app.timeline_scroll_s = s;
+                    };
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("Zoom timeline in (Ctrl+Scroll)")
+                        .clicked()
+                    {
+                        let target = (app.timeline_zoom * 1.25).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+                        apply_center_zoom(app, target);
+                    }
+                    let mut z_edit = app.timeline_zoom;
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut z_edit, MIN_TIMELINE_ZOOM..=MAX_TIMELINE_ZOOM)
+                                .logarithmic(true)
+                                .show_value(true)
+                                .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                .text(""),
+                        )
+                        .on_hover_text("Timeline horizontal zoom (Ctrl+Scroll)")
+                        .changed()
+                    {
+                        apply_center_zoom(app, z_edit);
+                    }
+                    if ui
+                        .small_button("-")
+                        .on_hover_text("Zoom timeline out (Ctrl+Scroll)")
+                        .clicked()
+                    {
+                        let target = (app.timeline_zoom / 1.25).clamp(MIN_TIMELINE_ZOOM, MAX_TIMELINE_ZOOM);
+                        apply_center_zoom(app, target);
+                    }
+                    ui.label(
+                        egui::RichText::new("Zoom")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                });
             });
 
             ui.separator();
 
             let dur = app.active_scene().duration_s.max(0.5);
+            let show_h_scroll = app.timeline_zoom > 1.001;
+            let reserve_sb_h = if show_h_scroll { SCROLLBAR_H + 4.0 } else { 0.0 };
+
+            // Build visible display row order: groups (with expanded members indented), then ungrouped layers.
+            let display_rows: Vec<TimelineRow> = {
+                let scene = app.active_scene();
+                let mut rows = Vec::with_capacity(scene.groups.len() + scene.layers.len());
+                for (gi, group) in scene.groups.iter().enumerate() {
+                    rows.push(TimelineRow::Group(gi));
+                    if !group.collapsed {
+                        for (li, layer) in scene.layers.iter().enumerate() {
+                            if layer.group_id.as_deref() == Some(group.id.as_str()) {
+                                rows.push(TimelineRow::Layer {
+                                    idx: li,
+                                    indented: true,
+                                });
+                            }
+                        }
+                    }
+                }
+                for (li, layer) in scene.layers.iter().enumerate() {
+                    let has_valid_group = layer
+                        .group_id
+                        .as_deref()
+                        .map(|gid| scene.groups.iter().any(|g| g.id == gid))
+                        .unwrap_or(false);
+                    if !has_valid_group {
+                        rows.push(TimelineRow::Layer {
+                            idx: li,
+                            indented: false,
+                        });
+                    }
+                }
+                rows
+            };
+
+            let scroll_max_h = (ui.available_height() - reserve_sb_h).max(80.0);
+            let mut sb_track_x0 = 0.0_f32;
+            let mut sb_track_w = 160.0_f32;
+
             egui::ScrollArea::vertical()
+                .max_height(scroll_max_h)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let total_w = ui.available_width().max(HEADER_W + 200.0);
                     let track_w = (total_w - HEADER_W - 8.0).max(160.0);
                     let layer_count = app.active_scene().layers.len();
+                    let group_count = app.active_scene().groups.len();
                     let audio_count = app.project.audio_tracks.len();
-                    let rows_after_cam = layer_count.max(1) + audio_count;
-                    let total_h = RULER_H + (1 + rows_after_cam) as f32 * ROW_H + 6.0;
+                    let middle_row_count = display_rows.len().max(if layer_count == 0 && group_count == 0 { 1 } else { 0 });
+                    let total_h = RULER_H + (1 + middle_row_count + audio_count) as f32 * ROW_H + 6.0;
 
                     let (area_rect, _) =
                         ui.allocate_exact_size(Vec2::new(total_w, total_h), Sense::hover());
-                    let painter = ui.painter_at(area_rect);
                     let track_x0 = area_rect.left() + HEADER_W;
-                    let time_to_x = |t: f64| -> f32 {
-                        track_x0 + ((t / dur).clamp(0.0, 1.0) as f32) * track_w
-                    };
-                    let x_to_time = |x: f32| -> f64 {
-                        (((x - track_x0) / track_w).clamp(0.0, 1.0) as f64) * dur
-                    };
+                    sb_track_x0 = track_x0;
+                    sb_track_w = track_w;
+
+                    let view = TimelineView::new(
+                        dur,
+                        app.timeline_zoom,
+                        app.timeline_scroll_s,
+                        track_x0,
+                        track_w,
+                    );
+                    app.timeline_zoom = view.zoom;
+                    app.timeline_scroll_s = view.scroll_s;
+
+                    // Handle Ctrl+Wheel zoom and Shift+Wheel / horizontal scroll over timeline area
+                    let pointer_in_area = ui.input(|i| {
+                        i.pointer
+                            .hover_pos()
+                            .map(|p| area_rect.contains(p))
+                            .unwrap_or(false)
+                    });
+                    if pointer_in_area {
+                        let (ctrl_held, shift_held, scroll_delta, hover_x) = ui.input(|i| {
+                            (
+                                i.modifiers.ctrl,
+                                i.modifiers.shift,
+                                i.raw_scroll_delta,
+                                i.pointer.hover_pos().map(|p| p.x).unwrap_or(track_x0),
+                            )
+                        });
+                        if ctrl_held && scroll_delta.y.abs() > 0.01 {
+                            let factor = 1.15_f32.powf(scroll_delta.y / 30.0);
+                            let (new_z, new_s) = view.zoom_anchored_at(view.zoom * factor, hover_x);
+                            app.timeline_zoom = new_z;
+                            app.timeline_scroll_s = new_s;
+                        } else if shift_held && scroll_delta.y.abs() > 0.01 {
+                            let dt_s = -(scroll_delta.y as f64 / track_w as f64)
+                                * view.visible_duration_s()
+                                * 1.6;
+                            app.timeline_scroll_s = view.scroll_by(dt_s);
+                        } else if scroll_delta.x.abs() > 0.01 {
+                            let dt_s = -(scroll_delta.x as f64 / track_w as f64)
+                                * view.visible_duration_s()
+                                * 1.6;
+                            app.timeline_scroll_s = view.scroll_by(dt_s);
+                        }
+                    }
+
+                    // Recompute view after wheel adjustments so drawing reflects latest zoom/scroll
+                    let view = TimelineView::new(
+                        dur,
+                        app.timeline_zoom,
+                        app.timeline_scroll_s,
+                        track_x0,
+                        track_w,
+                    );
+                    let time_to_x = |t: f64| view.time_to_x(t);
+                    let x_to_time = |x: f32| view.x_to_time(x);
+                    let vis_dur = view.visible_duration_s();
+
+                    let painter = ui.painter_at(area_rect);
+                    let lane_clip = Rect::from_min_max(
+                        Pos2::new(track_x0, area_rect.top()),
+                        Pos2::new(track_x0 + track_w, area_rect.bottom()),
+                    );
+                    let lane_painter = ui.painter_at(lane_clip);
 
                     // Backgrounds
                     painter.rect_filled(area_rect, 0.0, Color32::from_rgb(24, 26, 30));
@@ -132,7 +366,10 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     );
                     painter.rect_filled(header_bg, 0.0, Color32::from_rgb(30, 33, 38));
                     painter.line_segment(
-                        [Pos2::new(track_x0, area_rect.top()), Pos2::new(track_x0, area_rect.bottom())],
+                        [
+                            Pos2::new(track_x0, area_rect.top()),
+                            Pos2::new(track_x0, area_rect.bottom()),
+                        ],
                         Stroke::new(1.0_f32, Color32::from_rgb(55, 60, 70)),
                     );
 
@@ -150,24 +387,31 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         Color32::from_rgb(170, 178, 192),
                     );
 
-                    let tick_step = choose_tick_step(dur, track_w);
-                    let mut tick_t = 0.0;
-                    while tick_t <= dur + 0.001 {
+                    let tick_step = choose_tick_step(vis_dur, track_w);
+                    let first_tick = (view.scroll_s / tick_step).floor() * tick_step;
+                    let last_tick = (view.scroll_s + vis_dur).min(dur) + tick_step * 0.5;
+                    let mut tick_t = first_tick.max(0.0);
+                    while tick_t <= last_tick && tick_t <= dur + 0.001 {
                         let tx = time_to_x(tick_t);
-                        painter.line_segment(
-                            [Pos2::new(tx, ruler_rect.top() + 10.0), Pos2::new(tx, ruler_rect.bottom())],
+                        lane_painter.line_segment(
+                            [
+                                Pos2::new(tx, ruler_rect.top() + 10.0),
+                                Pos2::new(tx, ruler_rect.bottom()),
+                            ],
                             Stroke::new(1.0_f32, Color32::from_rgb(100, 108, 122)),
                         );
-                        painter.text(
+                        lane_painter.text(
                             Pos2::new(tx + 3.0, ruler_rect.top() + 3.0),
                             egui::Align2::LEFT_TOP,
-                            format_tick(tick_t),
+                            format_tick(tick_t, tick_step),
                             egui::FontId::monospace(10.0),
                             Color32::from_rgb(190, 198, 212),
                         );
-                        // Faint vertical guide line across tracks
-                        painter.line_segment(
-                            [Pos2::new(tx, ruler_rect.bottom()), Pos2::new(tx, area_rect.bottom())],
+                        lane_painter.line_segment(
+                            [
+                                Pos2::new(tx, ruler_rect.bottom()),
+                                Pos2::new(tx, area_rect.bottom()),
+                            ],
                             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 10)),
                         );
                         tick_t += tick_step;
@@ -219,7 +463,10 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.select_camera();
                     }
                     painter.line_segment(
-                        [Pos2::new(area_rect.left(), cam_y + ROW_H), Pos2::new(area_rect.right(), cam_y + ROW_H)],
+                        [
+                            Pos2::new(area_rect.left(), cam_y + ROW_H),
+                            Pos2::new(area_rect.right(), cam_y + ROW_H),
+                        ],
                         Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
                     );
                     painter.text(
@@ -248,17 +495,17 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     }
 
                     // Camera lane background interaction (marquee box-select / click to clear)
-                    // Registered before keyframe icons so individual keyframes take priority.
                     let cam_row_resp = ui.interact(
                         cam_row_rect,
                         ui.make_persistent_id("cam_kf_lane_bg"),
                         Sense::click_and_drag(),
                     );
-                    let (shift_held, primary_down, press_origin) = ctx.input(|i| {
+                    let (shift_held, primary_down, press_origin, hover_pos) = ctx.input(|i| {
                         (
                             i.modifiers.shift,
                             i.pointer.primary_down(),
                             i.pointer.press_origin(),
+                            i.pointer.hover_pos(),
                         )
                     });
                     if cam_row_resp.drag_started() {
@@ -279,8 +526,14 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         if let (Some(start), Some(cur)) =
                             (app.kf_marquee_start, cam_row_resp.interact_pointer_pos())
                         {
-                            let x_min = start.x.min(cur.x).clamp(cam_row_rect.left(), cam_row_rect.right());
-                            let x_max = start.x.max(cur.x).clamp(cam_row_rect.left(), cam_row_rect.right());
+                            let x_min = start
+                                .x
+                                .min(cur.x)
+                                .clamp(cam_row_rect.left(), cam_row_rect.right());
+                            let x_max = start
+                                .x
+                                .max(cur.x)
+                                .clamp(cam_row_rect.left(), cam_row_rect.right());
                             let mrect = Rect::from_min_max(
                                 Pos2::new(x_min, cam_row_rect.top() + 2.0),
                                 Pos2::new(x_max, cam_row_rect.bottom() - 2.0),
@@ -324,19 +577,23 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             (kf.t, kf.ease)
                         };
                         let kx = time_to_x(kf_t);
+                        let is_dragging_this =
+                            app.kf_drag_anchor_t.is_some() && app.selected_cam_kfs.contains(&i);
+                        if !is_dragging_this
+                            && (kx < lane_clip.left() - 10.0 || kx > lane_clip.right() + 10.0)
+                        {
+                            continue;
+                        }
                         let ky = cam_y + ROW_H * 0.5;
-                        let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(16.0, 20.0));
+                        let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(16.0, 20.0))
+                            .intersect(lane_clip);
                         let resp = ui
                             .interact(
                                 hit,
                                 ui.make_persistent_id(("cam_kf", i)),
                                 Sense::click_and_drag(),
                             )
-                            .on_hover_text(format!(
-                                "t = {:.2}s · {}",
-                                kf_t,
-                                easing_label(kf_ease)
-                            ));
+                            .on_hover_text(format!("t = {:.2}s · {}", kf_t, easing_label(kf_ease)));
 
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);
@@ -419,7 +676,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
 
                         let selected = app.selected_cam_kfs.contains(&i);
                         paint_camera_kf_icon(
-                            &painter,
+                            &lane_painter,
                             Pos2::new(kx, ky),
                             kf_ease,
                             selected,
@@ -427,12 +684,12 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         );
                     }
                     if let Some(mrect) = active_marquee_rect {
-                        painter.rect_filled(
+                        lane_painter.rect_filled(
                             mrect,
                             1.0,
                             Color32::from_rgba_unmultiplied(229, 160, 77, 45),
                         );
-                        painter.rect_stroke(
+                        lane_painter.rect_stroke(
                             mrect,
                             1.0,
                             Stroke::new(1.0_f32, theme::ACCENT_AMBER),
@@ -470,15 +727,25 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         }
                         app.kf_drag_initial_ts.clear();
                         app.kf_drag_anchor_t = None;
-                    } else if !primary_down && !any_kf_drag_active && app.kf_drag_anchor_t.is_some() {
+                    } else if !primary_down && !any_kf_drag_active && app.kf_drag_anchor_t.is_some()
+                    {
                         app.kf_drag_initial_ts.clear();
                         app.kf_drag_anchor_t = None;
                         app.kf_drag_undo_snapshot = None;
                     }
 
-                    // --- LAYER ROWS ---
+                    // --- GROUP & LAYER ROWS ---
                     let layers_y0 = cam_y + ROW_H;
-                    if layer_count == 0 {
+                    let mut group_to_delete: Option<String> = None;
+                    let mut layer_to_delete: Option<usize> = None;
+                    let mut group_toggle_vis: Option<usize> = None;
+                    let mut group_toggle_lock: Option<usize> = None;
+                    let mut layer_toggle_vis: Option<usize> = None;
+                    let mut layer_toggle_lock: Option<usize> = None;
+                    let mut drop_indicator_y: Option<f32> = None;
+                    let mut drop_action: Option<(usize, usize, Option<Option<String>>)> = None;
+
+                    if layer_count == 0 && group_count == 0 {
                         let row_rect = Rect::from_min_size(
                             Pos2::new(track_x0, layers_y0),
                             Vec2::new(track_w, ROW_H),
@@ -491,332 +758,793 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             Color32::from_rgb(130, 138, 152),
                         );
                     } else {
-                        let mut to_delete: Option<usize> = None;
-                        let mut swap_pair: Option<(usize, usize)> = None;
-                        for i in 0..layer_count {
-                            let ry = layers_y0 + i as f32 * ROW_H;
-                            let is_sel = app.selected_layer_idx == Some(i);
-                            if is_sel {
-                                painter.rect_filled(
-                                    Rect::from_min_size(
-                                        Pos2::new(area_rect.left(), ry),
-                                        Vec2::new(total_w, ROW_H),
-                                    ),
-                                    0.0,
-                                    theme::accent_amber_soft(),
-                                );
-                            }
-                            painter.line_segment(
-                                [Pos2::new(area_rect.left(), ry + ROW_H), Pos2::new(area_rect.right(), ry + ROW_H)],
-                                Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
-                            );
+                        let dragging_from = app.timeline_drag_layer_idx;
+                        let mut best_drop: Option<(f32, f32, usize, Option<Option<String>>)> = None;
+                        // Tuple: (abs_dist_y, indicator_y, insert_before_idx, new_group_id_opt)
 
-                            let (name, in_s, out_s, visible, bar_color, draw_on) = {
-                                let l = &app.active_scene().layers[i];
-                                let (col, d_on) = match &l.kind {
-                                    LayerKind::Polygon { draw_on_s, .. } => {
-                                        (Color32::from_rgb(205, 86, 98), *draw_on_s)
-                                    }
-                                    LayerKind::Route { draw_on_s, .. } => {
-                                        (Color32::from_rgb(205, 168, 56), *draw_on_s)
-                                    }
-                                    LayerKind::Pin { .. } => (Color32::from_rgb(76, 158, 202), None),
-                                    LayerKind::Text { .. } => (Color32::from_rgb(84, 174, 148), None),
-                                    LayerKind::Image { .. } => (Color32::from_rgb(138, 118, 206), None),
-                                };
-                                (l.name.clone(), l.in_s, l.out_s, l.visible, col, d_on)
-                            };
-
-                            // Integrated After Effects-style left header: [Eye] [Name] [^] [v] [X]
+                        for (row_pos, row) in display_rows.iter().enumerate() {
+                            let ry = layers_y0 + row_pos as f32 * ROW_H;
                             let hdr_rect = Rect::from_min_size(
                                 Pos2::new(area_rect.left(), ry),
                                 Vec2::new(HEADER_W, ROW_H),
                             );
-                            let vis_rect = Rect::from_center_size(
-                                Pos2::new(hdr_rect.left() + 14.0, hdr_rect.center().y),
-                                Vec2::new(16.0, 16.0),
-                            );
-                            let vis_resp = ui.interact(
-                                vis_rect,
-                                ui.make_persistent_id(("layer_vis", i)),
-                                Sense::click(),
-                            );
-                            if vis_resp.clicked() {
-                                app.active_scene_mut().layers[i].visible = !visible;
-                            }
-                            painter.rect_filled(
-                                vis_rect,
-                                2.0,
-                                if visible {
-                                    bar_color
-                                } else {
-                                    Color32::from_rgb(52, 56, 64)
-                                },
-                            );
-                            if visible {
-                                painter.text(
-                                    vis_rect.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "v",
-                                    egui::FontId::monospace(10.0),
-                                    Color32::from_rgb(16, 18, 22),
-                                );
-                            }
+                            match *row {
+                                TimelineRow::Group(gi) => {
+                                    let (gid, gname, gvis, glock, gcol, member_span, member_count) = {
+                                        let scene = app.active_scene();
+                                        let g = &scene.groups[gi];
+                                        let mut min_in = f64::INFINITY;
+                                        let mut max_out = f64::NEG_INFINITY;
+                                        let mut cnt = 0usize;
+                                        for l in &scene.layers {
+                                            if l.group_id.as_deref() == Some(g.id.as_str()) {
+                                                min_in = min_in.min(l.in_s);
+                                                max_out = max_out.max(l.out_s);
+                                                cnt += 1;
+                                            }
+                                        }
+                                        let span = if cnt > 0 {
+                                            Some((min_in, max_out))
+                                        } else {
+                                            None
+                                        };
+                                        (
+                                            g.id.clone(),
+                                            g.name.clone(),
+                                            g.visible,
+                                            g.locked,
+                                            g.collapsed,
+                                            span,
+                                            cnt,
+                                        )
+                                    };
 
-                            // Up / Down / Delete mini buttons on right edge of header
-                            let del_rect = Rect::from_center_size(
-                                Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
-                                Vec2::new(18.0, 18.0),
-                            );
-                            let dn_rect = Rect::from_center_size(
-                                Pos2::new(hdr_rect.right() - 33.0, hdr_rect.center().y),
-                                Vec2::new(18.0, 18.0),
-                            );
-                            let up_rect = Rect::from_center_size(
-                                Pos2::new(hdr_rect.right() - 53.0, hdr_rect.center().y),
-                                Vec2::new(18.0, 18.0),
-                            );
-                            let draw_btn = |r: Rect, label: &str, enabled: bool, id_tag: (&str, usize)| -> bool {
-                                let resp = ui.interact(
-                                    r,
-                                    ui.make_persistent_id(id_tag),
-                                    Sense::click(),
-                                );
-                                let bg = if enabled && resp.hovered() {
-                                    Color32::from_rgb(72, 78, 92)
-                                } else {
-                                    Color32::from_rgb(40, 44, 52)
-                                };
-                                painter.rect_filled(r, 2.0, bg);
-                                painter.text(
-                                    r.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    label,
-                                    egui::FontId::monospace(10.5),
-                                    if enabled {
-                                        Color32::from_rgb(220, 226, 236)
-                                    } else {
-                                        Color32::from_rgb(90, 96, 108)
-                                    },
-                                );
-                                enabled && resp.clicked()
-                            };
-
-                            if draw_btn(up_rect, "^", i > 0, ("layer_up", i)) {
-                                swap_pair = Some((i, i - 1));
-                            }
-                            if draw_btn(dn_rect, "v", i + 1 < layer_count, ("layer_dn", i)) {
-                                swap_pair = Some((i, i + 1));
-                            }
-                            if draw_btn(del_rect, "X", true, ("layer_del", i)) {
-                                to_delete = Some(i);
-                            }
-
-                            // Clickable layer name between checkbox and action buttons
-                            let name_rect = Rect::from_min_max(
-                                Pos2::new(hdr_rect.left() + 28.0, hdr_rect.top()),
-                                Pos2::new(up_rect.left() - 4.0, hdr_rect.bottom()),
-                            );
-                            let name_resp = ui.interact(
-                                name_rect,
-                                ui.make_persistent_id(("layer_hdr", i)),
-                                Sense::click(),
-                            );
-                            if name_resp.clicked() {
-                                app.select_layer(i);
-                            }
-                            let label_col = if visible {
-                                Color32::from_rgb(220, 226, 236)
-                            } else {
-                                Color32::from_rgb(115, 122, 134)
-                            };
-                            painter.text(
-                                Pos2::new(name_rect.left(), name_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                truncate_chars(&name, 16),
-                                egui::FontId::proportional(12.0),
-                                label_col,
-                            );
-
-                            // Clip bar [in_s .. out_s]
-                            let x0 = time_to_x(in_s);
-                            let x1 = time_to_x(out_s).max(x0 + 16.0);
-                            let bar_rect = Rect::from_min_max(
-                                Pos2::new(x0, ry + 4.0),
-                                Pos2::new(x1, ry + ROW_H - 4.0),
-                            );
-                            let draw_col = if visible {
-                                bar_color
-                            } else {
-                                Color32::from_rgb(70, 74, 82)
-                            };
-                            painter.rect_filled(bar_rect, 3.0, draw_col);
-
-                            // Draw-on progress stripe inside polygon/route bar
-                            if let Some((ds, de)) = draw_on {
-                                let dx0 = time_to_x(ds).max(x0);
-                                let dx1 = time_to_x(de).min(x1);
-                                if dx1 > dx0 + 2.0 {
                                     painter.rect_filled(
-                                        Rect::from_min_max(
-                                            Pos2::new(dx0, bar_rect.bottom() - 4.0),
-                                            Pos2::new(dx1, bar_rect.bottom()),
+                                        Rect::from_min_size(
+                                            Pos2::new(area_rect.left(), ry),
+                                            Vec2::new(total_w, ROW_H),
                                         ),
                                         0.0,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+                                        Color32::from_rgb(35, 39, 48),
                                     );
-                                }
-                            }
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(area_rect.left(), ry + ROW_H),
+                                            Pos2::new(area_rect.right(), ry + ROW_H),
+                                        ],
+                                        Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                    );
 
-                            if is_sel {
-                                painter.rect_stroke(
-                                    bar_rect,
-                                    3.0,
-                                    Stroke::new(1.5_f32, theme::ACCENT_AMBER),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            painter.text(
-                                Pos2::new(bar_rect.left() + 8.0, bar_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                format!("{:.1}s - {:.1}s", in_s, out_s),
-                                egui::FontId::monospace(10.0),
-                                Color32::from_rgb(20, 22, 26),
-                            );
+                                    // Collapse triangle
+                                    let tri_rect = Rect::from_center_size(
+                                        Pos2::new(hdr_rect.left() + 12.0, hdr_rect.center().y),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let tri_resp = ui
+                                        .interact(
+                                            tri_rect,
+                                            ui.make_persistent_id(("grp_col", &gid)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if gcol {
+                                            "Expand group"
+                                        } else {
+                                            "Collapse group"
+                                        });
+                                    if tri_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_collapse_triangle(
+                                        &painter,
+                                        tri_rect.center(),
+                                        gcol,
+                                        if tri_resp.hovered() {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        },
+                                    );
+                                    if tri_resp.clicked() {
+                                        app.active_scene_mut().groups[gi].collapsed = !gcol;
+                                    }
 
-                            // Interactive trim handles (left = in_s, right = out_s, middle = slide)
-                            let left_handle = Rect::from_min_max(
-                                bar_rect.min,
-                                Pos2::new(bar_rect.left() + HANDLE_W, bar_rect.bottom()),
-                            );
-                            let right_handle = Rect::from_min_max(
-                                Pos2::new(bar_rect.right() - HANDLE_W, bar_rect.top()),
-                                bar_rect.max,
-                            );
-                            let mid_rect = Rect::from_min_max(
-                                Pos2::new(left_handle.right(), bar_rect.top()),
-                                Pos2::new(right_handle.left().max(left_handle.right()), bar_rect.bottom()),
-                            );
+                                    // Eye icon
+                                    let vis_rect = Rect::from_center_size(
+                                        Pos2::new(hdr_rect.left() + 30.0, hdr_rect.center().y),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let vis_resp = ui
+                                        .interact(
+                                            vis_rect,
+                                            ui.make_persistent_id(("grp_vis", &gid)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if gvis {
+                                            "Hide group"
+                                        } else {
+                                            "Show group"
+                                        });
+                                    if vis_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_eye_icon(&painter, vis_rect.center(), gvis, vis_resp.hovered());
+                                    if vis_resp.clicked() {
+                                        group_toggle_vis = Some(gi);
+                                    }
 
-                            let l_resp = ui.interact(
-                                left_handle,
-                                ui.make_persistent_id(("layer_in", i)),
-                                Sense::click_and_drag(),
-                            );
-                            let r_resp = ui.interact(
-                                right_handle,
-                                ui.make_persistent_id(("layer_out", i)),
-                                Sense::click_and_drag(),
-                            );
-                            let m_resp = ui.interact(
-                                mid_rect,
-                                ui.make_persistent_id(("layer_move", i)),
-                                Sense::click_and_drag(),
-                            );
+                                    // Lock icon
+                                    let lock_rect = Rect::from_center_size(
+                                        Pos2::new(hdr_rect.left() + 48.0, hdr_rect.center().y),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let lock_resp = ui
+                                        .interact(
+                                            lock_rect,
+                                            ui.make_persistent_id(("grp_lock", &gid)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if glock {
+                                            "Unlock group"
+                                        } else {
+                                            "Lock group"
+                                        });
+                                    if lock_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_lock_icon(
+                                        &painter,
+                                        lock_rect.center(),
+                                        glock,
+                                        lock_resp.hovered(),
+                                    );
+                                    if lock_resp.clicked() {
+                                        group_toggle_lock = Some(gi);
+                                    }
 
-                            if l_resp.hovered() || r_resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                            }
-                            if l_resp.dragged() {
-                                let dt = (l_resp.drag_delta().x as f64 / track_w as f64) * dur;
-                                let l = &mut app.active_scene_mut().layers[i];
-                                l.in_s = (l.in_s + dt).clamp(0.0, (l.out_s - 0.1).max(0.0));
-                                app.select_layer(i);
-                            }
-                            if r_resp.dragged() {
-                                let dt = (r_resp.drag_delta().x as f64 / track_w as f64) * dur;
-                                let l = &mut app.active_scene_mut().layers[i];
-                                l.out_s = (l.out_s + dt).clamp((l.in_s + 0.1).min(dur), dur);
-                                app.select_layer(i);
-                            }
-                            if m_resp.clicked() {
-                                app.select_layer(i);
-                            }
-                            if m_resp.dragged() {
-                                let dt = (m_resp.drag_delta().x as f64 / track_w as f64) * dur;
-                                let l = &mut app.active_scene_mut().layers[i];
-                                let len_s = (l.out_s - l.in_s).max(0.1);
-                                let new_in = (l.in_s + dt).clamp(0.0, (dur - len_s).max(0.0));
-                                l.in_s = new_in;
-                                l.out_s = (new_in + len_s).min(dur);
-                                app.select_layer(i);
-                            }
+                                    // Ungroup / Delete button
+                                    let del_rect = Rect::from_center_size(
+                                        Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let del_resp = ui
+                                        .interact(
+                                            del_rect,
+                                            ui.make_persistent_id(("grp_del", &gid)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(
+                                            "Remove group (keeps member layers ungrouped)",
+                                        );
+                                    painter.rect_filled(
+                                        del_rect,
+                                        2.0,
+                                        if del_resp.hovered() {
+                                            Color32::from_rgb(76, 82, 96)
+                                        } else {
+                                            Color32::from_rgb(44, 48, 58)
+                                        },
+                                    );
+                                    painter.text(
+                                        del_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "X",
+                                        egui::FontId::monospace(10.5),
+                                        theme::TEXT_PRIMARY,
+                                    );
+                                    if del_resp.clicked() {
+                                        group_to_delete = Some(gid.clone());
+                                    }
 
-                            // Draw & drag layer keyframe diamonds (cyan)
-                            let lkf_len = app.active_scene().layers[i].keyframes.len();
-                            let mut lkf_del = None;
-                            let mut lkf_sort = false;
-                            for k in 0..lkf_len {
-                                let kt = app.active_scene().layers[i].keyframes[k].t;
-                                let kx = time_to_x(kt);
-                                let ky = ry + ROW_H * 0.5;
-                                let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(12.0, 16.0));
-                                let kresp = ui.interact(
-                                    hit,
-                                    ui.make_persistent_id(("layer_kf", i, k)),
-                                    Sense::click_and_drag(),
-                                );
-                                if kresp.clicked() {
-                                    app.select_layer(i);
-                                    app.playhead_s = kt;
-                                    app.camera_override = None;
-                                }
-                                if kresp.secondary_clicked() {
-                                    lkf_del = Some(k);
-                                }
-                                if kresp.dragged() {
-                                    if let Some(pos) = kresp.interact_pointer_pos() {
-                                        let new_t = x_to_time(pos.x);
-                                        app.active_scene_mut().layers[i].keyframes[k].t = new_t;
-                                        app.playhead_s = new_t;
-                                        app.camera_override = None;
+                                    // Group name (clicking also toggles collapse)
+                                    let name_rect = Rect::from_min_max(
+                                        Pos2::new(hdr_rect.left() + 62.0, hdr_rect.top()),
+                                        Pos2::new(del_rect.left() - 4.0, hdr_rect.bottom()),
+                                    );
+                                    let name_resp = ui
+                                        .interact(
+                                            name_rect,
+                                            ui.make_persistent_id(("grp_name", &gid)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{gname} ({member_count} layer(s))\nClick to {}",
+                                            if gcol { "expand" } else { "collapse" }
+                                        ));
+                                    if name_resp.clicked() {
+                                        app.active_scene_mut().groups[gi].collapsed = !gcol;
+                                    }
+                                    painter.text(
+                                        Pos2::new(name_rect.left(), name_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_chars(&format!("{gname} ({member_count})"), 20),
+                                        egui::FontId::proportional(12.0),
+                                        if gvis {
+                                            theme::TEXT_PRIMARY
+                                        } else {
+                                            theme::TEXT_MUTED
+                                        },
+                                    );
+
+                                    // Subtle group span bracket inside track lane
+                                    if let Some((min_in, max_out)) = member_span {
+                                        let gx0 = time_to_x(min_in);
+                                        let gx1 = time_to_x(max_out).max(gx0 + 6.0);
+                                        let span_rect = Rect::from_min_max(
+                                            Pos2::new(gx0, ry + 8.0),
+                                            Pos2::new(gx1, ry + ROW_H - 8.0),
+                                        );
+                                        lane_painter.rect_filled(
+                                            span_rect,
+                                            2.0,
+                                            if gvis {
+                                                Color32::from_rgba_unmultiplied(154, 165, 181, 60)
+                                            } else {
+                                                Color32::from_rgba_unmultiplied(90, 96, 108, 35)
+                                            },
+                                        );
+                                    }
+
+                                    // Drag target: dropping onto a group header assigns the dragged layer into this group
+                                    if let (Some(from_i), Some(hp)) = (dragging_from, hover_pos) {
+                                        if hp.y >= ry && hp.y <= ry + ROW_H {
+                                            let dist = (hp.y - (ry + ROW_H)).abs();
+                                            let insert_idx = app
+                                                .active_scene()
+                                                .layers
+                                                .iter()
+                                                .position(|l| {
+                                                    l.group_id.as_deref() == Some(gid.as_str())
+                                                })
+                                                .unwrap_or(from_i);
+                                            if best_drop
+                                                .as_ref()
+                                                .map(|(bd, _, _, _)| dist < *bd)
+                                                .unwrap_or(true)
+                                            {
+                                                best_drop = Some((
+                                                    dist,
+                                                    ry + ROW_H,
+                                                    insert_idx,
+                                                    Some(Some(gid.clone())),
+                                                ));
+                                            }
+                                        }
                                     }
                                 }
-                                if kresp.drag_stopped() {
-                                    lkf_sort = true;
+                                TimelineRow::Layer { idx: i, indented } => {
+                                    let is_sel = app.selected_layer_idx == Some(i);
+                                    let is_being_dragged = dragging_from == Some(i);
+                                    if is_sel {
+                                        painter.rect_filled(
+                                            Rect::from_min_size(
+                                                Pos2::new(area_rect.left(), ry),
+                                                Vec2::new(total_w, ROW_H),
+                                            ),
+                                            0.0,
+                                            theme::accent_amber_soft(),
+                                        );
+                                    } else if is_being_dragged {
+                                        painter.rect_filled(
+                                            Rect::from_min_size(
+                                                Pos2::new(area_rect.left(), ry),
+                                                Vec2::new(total_w, ROW_H),
+                                            ),
+                                            0.0,
+                                            Color32::from_rgba_unmultiplied(229, 160, 77, 18),
+                                        );
+                                    }
+                                    painter.line_segment(
+                                        [
+                                            Pos2::new(area_rect.left(), ry + ROW_H),
+                                            Pos2::new(area_rect.right(), ry + ROW_H),
+                                        ],
+                                        Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
+                                    );
+
+                                    let (
+                                        name,
+                                        in_s,
+                                        out_s,
+                                        eff_visible,
+                                        eff_locked,
+                                        own_visible,
+                                        own_locked,
+                                        bar_color,
+                                        draw_on,
+                                        parent_name,
+                                        group_id_copy,
+                                    ) = {
+                                        let scene = app.active_scene();
+                                        let l = &scene.layers[i];
+                                        let (col, d_on) = match &l.kind {
+                                            LayerKind::Polygon { draw_on_s, .. } => {
+                                                (Color32::from_rgb(205, 86, 98), *draw_on_s)
+                                            }
+                                            LayerKind::Route { draw_on_s, .. } => {
+                                                (Color32::from_rgb(205, 168, 56), *draw_on_s)
+                                            }
+                                            LayerKind::Pin { .. } => {
+                                                (Color32::from_rgb(76, 158, 202), None)
+                                            }
+                                            LayerKind::Text { .. } => {
+                                                (Color32::from_rgb(84, 174, 148), None)
+                                            }
+                                            LayerKind::Image { .. } => {
+                                                (Color32::from_rgb(138, 118, 206), None)
+                                            }
+                                        };
+                                        let p_name = l.parent_id.as_deref().and_then(|pid| {
+                                            scene
+                                                .layers
+                                                .iter()
+                                                .find(|cand| cand.id == pid)
+                                                .map(|cand| cand.name.clone())
+                                        });
+                                        (
+                                            l.name.clone(),
+                                            l.in_s,
+                                            l.out_s,
+                                            scene.is_layer_effectively_visible(l),
+                                            scene.is_layer_effectively_locked(l),
+                                            l.visible,
+                                            l.locked,
+                                            col,
+                                            d_on,
+                                            p_name,
+                                            l.group_id.clone(),
+                                        )
+                                    };
+
+                                    let indent_px = if indented { 14.0 } else { 0.0 };
+                                    if indented {
+                                        painter.line_segment(
+                                            [
+                                                Pos2::new(hdr_rect.left() + 8.0, ry),
+                                                Pos2::new(hdr_rect.left() + 8.0, ry + ROW_H),
+                                            ],
+                                            Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                                        );
+                                    }
+
+                                    // Vector Eye icon
+                                    let vis_rect = Rect::from_center_size(
+                                        Pos2::new(
+                                            hdr_rect.left() + 14.0 + indent_px,
+                                            hdr_rect.center().y,
+                                        ),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let vis_resp = ui
+                                        .interact(
+                                            vis_rect,
+                                            ui.make_persistent_id(("layer_vis", i)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if own_visible {
+                                            "Hide layer"
+                                        } else {
+                                            "Show layer"
+                                        });
+                                    if vis_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_eye_icon(
+                                        &painter,
+                                        vis_rect.center(),
+                                        eff_visible,
+                                        vis_resp.hovered(),
+                                    );
+                                    if vis_resp.clicked() {
+                                        layer_toggle_vis = Some(i);
+                                    }
+
+                                    // Vector Lock icon
+                                    let lock_rect = Rect::from_center_size(
+                                        Pos2::new(
+                                            hdr_rect.left() + 33.0 + indent_px,
+                                            hdr_rect.center().y,
+                                        ),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let lock_resp = ui
+                                        .interact(
+                                            lock_rect,
+                                            ui.make_persistent_id(("layer_lock", i)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if own_locked {
+                                            "Unlock layer"
+                                        } else {
+                                            "Lock layer"
+                                        });
+                                    if lock_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    paint_lock_icon(
+                                        &painter,
+                                        lock_rect.center(),
+                                        eff_locked,
+                                        lock_resp.hovered(),
+                                    );
+                                    if lock_resp.clicked() {
+                                        layer_toggle_lock = Some(i);
+                                    }
+
+                                    // Delete button
+                                    let del_rect = Rect::from_center_size(
+                                        Pos2::new(hdr_rect.right() - 13.0, hdr_rect.center().y),
+                                        Vec2::new(18.0, 18.0),
+                                    );
+                                    let del_resp = ui
+                                        .interact(
+                                            del_rect,
+                                            ui.make_persistent_id(("layer_del", i)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text("Delete layer");
+                                    painter.rect_filled(
+                                        del_rect,
+                                        2.0,
+                                        if !eff_locked && del_resp.hovered() {
+                                            Color32::from_rgb(72, 78, 92)
+                                        } else {
+                                            Color32::from_rgb(40, 44, 52)
+                                        },
+                                    );
+                                    painter.text(
+                                        del_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "X",
+                                        egui::FontId::monospace(10.5),
+                                        if !eff_locked {
+                                            Color32::from_rgb(220, 226, 236)
+                                        } else {
+                                            Color32::from_rgb(90, 96, 108)
+                                        },
+                                    );
+                                    if !eff_locked && del_resp.clicked() {
+                                        layer_to_delete = Some(i);
+                                    }
+
+                                    // Layer name (click to select, drag vertically to reorder)
+                                    let name_x = hdr_rect.left() + 47.0 + indent_px;
+                                    let name_rect = Rect::from_min_max(
+                                        Pos2::new(name_x, hdr_rect.top()),
+                                        Pos2::new(del_rect.left() - 4.0, hdr_rect.bottom()),
+                                    );
+                                    let mut tooltip = name.clone();
+                                    if let Some(ref pn) = parent_name {
+                                        tooltip.push_str(&format!("\nParent -> {pn}"));
+                                    }
+                                    if eff_locked {
+                                        tooltip.push_str("\n(Locked)");
+                                    } else {
+                                        tooltip.push_str("\nDrag vertically to reorder");
+                                    }
+                                    let name_resp = ui
+                                        .interact(
+                                            name_rect,
+                                            ui.make_persistent_id(("layer_hdr", i)),
+                                            Sense::click_and_drag(),
+                                        )
+                                        .on_hover_text(tooltip);
+                                    if name_resp.hovered() && !eff_locked {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                    }
+                                    if name_resp.clicked() {
+                                        app.select_layer(i);
+                                    }
+                                    if name_resp.drag_started() && !eff_locked {
+                                        app.select_layer(i);
+                                        app.timeline_drag_layer_idx = Some(i);
+                                    }
+                                    if is_being_dragged {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                                    }
+
+                                    let max_name_chars = if indented { 19 } else { 21 };
+                                    let label_col = if eff_visible {
+                                        Color32::from_rgb(220, 226, 236)
+                                    } else {
+                                        Color32::from_rgb(115, 122, 134)
+                                    };
+                                    painter.text(
+                                        Pos2::new(name_rect.left(), name_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        truncate_chars(&name, max_name_chars),
+                                        egui::FontId::proportional(12.0),
+                                        label_col,
+                                    );
+
+                                    // Reorder drop target calculation (top half = before i, bottom half = after i)
+                                    if let (Some(_from_i), Some(hp)) = (dragging_from, hover_pos) {
+                                        if hp.y >= ry && hp.y <= ry + ROW_H {
+                                            let mid_y = ry + ROW_H * 0.5;
+                                            let (ind_y, ins_idx) = if hp.y < mid_y {
+                                                (ry, i)
+                                            } else {
+                                                (ry + ROW_H, i + 1)
+                                            };
+                                            let dist = (hp.y - ind_y).abs();
+                                            if best_drop
+                                                .as_ref()
+                                                .map(|(bd, _, _, _)| dist < *bd)
+                                                .unwrap_or(true)
+                                            {
+                                                best_drop = Some((
+                                                    dist,
+                                                    ind_y,
+                                                    ins_idx,
+                                                    Some(group_id_copy.clone()),
+                                                ));
+                                            }
+                                        }
+                                    }
+
+                                    // Clip bar [in_s .. out_s]
+                                    let x0 = time_to_x(in_s);
+                                    let x1 = time_to_x(out_s).max(x0 + 16.0);
+                                    let raw_bar_rect = Rect::from_min_max(
+                                        Pos2::new(x0, ry + 4.0),
+                                        Pos2::new(x1, ry + ROW_H - 4.0),
+                                    );
+                                    let draw_col = if eff_visible {
+                                        bar_color
+                                    } else {
+                                        Color32::from_rgb(70, 74, 82)
+                                    };
+                                    lane_painter.rect_filled(raw_bar_rect, 3.0, draw_col);
+
+                                    if let Some((ds, de)) = draw_on {
+                                        let dx0 = time_to_x(ds).max(x0);
+                                        let dx1 = time_to_x(de).min(x1);
+                                        if dx1 > dx0 + 2.0 {
+                                            lane_painter.rect_filled(
+                                                Rect::from_min_max(
+                                                    Pos2::new(dx0, raw_bar_rect.bottom() - 4.0),
+                                                    Pos2::new(dx1, raw_bar_rect.bottom()),
+                                                ),
+                                                0.0,
+                                                Color32::from_rgba_unmultiplied(255, 255, 255, 165),
+                                            );
+                                        }
+                                    }
+
+                                    if is_sel {
+                                        lane_painter.rect_stroke(
+                                            raw_bar_rect,
+                                            3.0,
+                                            Stroke::new(1.5_f32, theme::ACCENT_AMBER),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                    }
+                                    lane_painter.text(
+                                        Pos2::new(raw_bar_rect.left() + 8.0, raw_bar_rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        format!("{:.1}s - {:.1}s", in_s, out_s),
+                                        egui::FontId::monospace(10.0),
+                                        Color32::from_rgb(20, 22, 26),
+                                    );
+
+                                    // Interactive trim handles clipped to visible lane
+                                    let bar_visible = raw_bar_rect.intersect(lane_clip);
+                                    if bar_visible.width() > 1.0 && !eff_locked {
+                                        let left_handle = Rect::from_min_max(
+                                            raw_bar_rect.min,
+                                            Pos2::new(raw_bar_rect.left() + HANDLE_W, raw_bar_rect.bottom()),
+                                        )
+                                        .intersect(lane_clip);
+                                        let right_handle = Rect::from_min_max(
+                                            Pos2::new(raw_bar_rect.right() - HANDLE_W, raw_bar_rect.top()),
+                                            raw_bar_rect.max,
+                                        )
+                                        .intersect(lane_clip);
+                                        let mid_rect = Rect::from_min_max(
+                                            Pos2::new(raw_bar_rect.left() + HANDLE_W, raw_bar_rect.top()),
+                                            Pos2::new(
+                                                (raw_bar_rect.right() - HANDLE_W)
+                                                    .max(raw_bar_rect.left() + HANDLE_W),
+                                                raw_bar_rect.bottom(),
+                                            ),
+                                        )
+                                        .intersect(lane_clip);
+
+                                        if left_handle.width() > 1.0 {
+                                            let l_resp = ui.interact(
+                                                left_handle,
+                                                ui.make_persistent_id(("layer_in", i)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            if l_resp.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                            }
+                                            if l_resp.dragged() {
+                                                let dt = (l_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                                let l = &mut app.active_scene_mut().layers[i];
+                                                l.in_s = (l.in_s + dt).clamp(0.0, (l.out_s - 0.1).max(0.0));
+                                                app.select_layer(i);
+                                            }
+                                        }
+                                        if right_handle.width() > 1.0 {
+                                            let r_resp = ui.interact(
+                                                right_handle,
+                                                ui.make_persistent_id(("layer_out", i)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            if r_resp.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                                            }
+                                            if r_resp.dragged() {
+                                                let dt = (r_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                                let l = &mut app.active_scene_mut().layers[i];
+                                                l.out_s = (l.out_s + dt).clamp((l.in_s + 0.1).min(dur), dur);
+                                                app.select_layer(i);
+                                            }
+                                        }
+                                        if mid_rect.width() > 1.0 {
+                                            let m_resp = ui.interact(
+                                                mid_rect,
+                                                ui.make_persistent_id(("layer_move", i)),
+                                                Sense::click_and_drag(),
+                                            );
+                                            if m_resp.clicked() {
+                                                app.select_layer(i);
+                                            }
+                                            if m_resp.dragged() {
+                                                let dt = (m_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                                let l = &mut app.active_scene_mut().layers[i];
+                                                let len_s = (l.out_s - l.in_s).max(0.1);
+                                                let new_in = (l.in_s + dt).clamp(0.0, (dur - len_s).max(0.0));
+                                                l.in_s = new_in;
+                                                l.out_s = (new_in + len_s).min(dur);
+                                                app.select_layer(i);
+                                            }
+                                        }
+                                    } else if bar_visible.width() > 1.0 {
+                                        let m_resp = ui.interact(
+                                            bar_visible,
+                                            ui.make_persistent_id(("layer_move_locked", i)),
+                                            Sense::click(),
+                                        );
+                                        if m_resp.clicked() {
+                                            app.select_layer(i);
+                                        }
+                                    }
+
+                                    // Draw & drag layer keyframe diamonds (cyan)
+                                    let lkf_len = app.active_scene().layers[i].keyframes.len();
+                                    let mut lkf_del = None;
+                                    let mut lkf_sort = false;
+                                    for k in 0..lkf_len {
+                                        let kt = app.active_scene().layers[i].keyframes[k].t;
+                                        let kx = time_to_x(kt);
+                                        if kx < lane_clip.left() - 8.0 || kx > lane_clip.right() + 8.0 {
+                                            continue;
+                                        }
+                                        let ky = ry + ROW_H * 0.5;
+                                        let hit = Rect::from_center_size(
+                                            Pos2::new(kx, ky),
+                                            Vec2::new(12.0, 16.0),
+                                        )
+                                        .intersect(lane_clip);
+                                        let kresp = ui.interact(
+                                            hit,
+                                            ui.make_persistent_id(("layer_kf", i, k)),
+                                            if eff_locked {
+                                                Sense::click()
+                                            } else {
+                                                Sense::click_and_drag()
+                                            },
+                                        );
+                                        if kresp.clicked() {
+                                            app.select_layer(i);
+                                            app.playhead_s = kt;
+                                            app.camera_override = None;
+                                        }
+                                        if !eff_locked && kresp.secondary_clicked() {
+                                            lkf_del = Some(k);
+                                        }
+                                        if !eff_locked && kresp.dragged() {
+                                            if let Some(pos) = kresp.interact_pointer_pos() {
+                                                let new_t = x_to_time(pos.x);
+                                                app.active_scene_mut().layers[i].keyframes[k].t = new_t;
+                                                app.playhead_s = new_t;
+                                                app.camera_override = None;
+                                            }
+                                        }
+                                        if !eff_locked && kresp.drag_stopped() {
+                                            lkf_sort = true;
+                                        }
+                                        let r = if kresp.hovered() { 6.0 } else { 4.8 };
+                                        let diamond = vec![
+                                            Pos2::new(kx, ky - r),
+                                            Pos2::new(kx + r, ky),
+                                            Pos2::new(kx, ky + r),
+                                            Pos2::new(kx - r, ky),
+                                        ];
+                                        lane_painter.add(egui::Shape::convex_polygon(
+                                            diamond,
+                                            Color32::from_rgb(95, 225, 255),
+                                            Stroke::new(1.0_f32, Color32::from_rgb(15, 20, 26)),
+                                        ));
+                                    }
+                                    if let Some(k) = lkf_del {
+                                        let prev = app.project.clone();
+                                        app.active_scene_mut().layers[i].keyframes.remove(k);
+                                        app.record_snapshot(prev);
+                                    } else if lkf_sort {
+                                        app.active_scene_mut().layers[i].keyframes.sort_by(|a, b| {
+                                            a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal)
+                                        });
+                                    }
                                 }
-                                let r = if kresp.hovered() { 6.0 } else { 4.8 };
-                                let diamond = vec![
-                                    Pos2::new(kx, ky - r),
-                                    Pos2::new(kx + r, ky),
-                                    Pos2::new(kx, ky + r),
-                                    Pos2::new(kx - r, ky),
-                                ];
-                                painter.add(egui::Shape::convex_polygon(
-                                    diamond,
-                                    Color32::from_rgb(95, 225, 255),
-                                    Stroke::new(1.0_f32, Color32::from_rgb(15, 20, 26)),
-                                ));
-                            }
-                            if let Some(k) = lkf_del {
-                                let prev = app.project.clone();
-                                app.active_scene_mut().layers[i].keyframes.remove(k);
-                                app.record_snapshot(prev);
-                            } else if lkf_sort {
-                                app.active_scene_mut().layers[i]
-                                    .keyframes
-                                    .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
                             }
                         }
-                        if let Some((a, b)) = swap_pair {
-                            let prev = app.project.clone();
-                            app.active_scene_mut().layers.swap(a, b);
-                            if app.selected_layer_idx == Some(a) {
-                                app.selected_layer_idx = Some(b);
-                            } else if app.selected_layer_idx == Some(b) {
-                                app.selected_layer_idx = Some(a);
+
+                        if let Some(from_i) = dragging_from {
+                            if let Some((_, ind_y, ins_idx, new_gid)) = best_drop {
+                                drop_indicator_y = Some(ind_y);
+                                if !primary_down {
+                                    drop_action = Some((from_i, ins_idx, new_gid));
+                                }
+                            } else if !primary_down {
+                                app.timeline_drag_layer_idx = None;
                             }
-                            app.record_snapshot(prev);
-                        } else if let Some(i) = to_delete {
-                            let prev = app.project.clone();
-                            app.active_scene_mut().layers.remove(i);
-                            app.selected_layer_idx = None;
-                            app.record_snapshot(prev);
                         }
                     }
 
+                    // Draw amber reorder insertion indicator bar
+                    if let Some(iy) = drop_indicator_y {
+                        painter.line_segment(
+                            [Pos2::new(area_rect.left() + 4.0, iy), Pos2::new(area_rect.right(), iy)],
+                            Stroke::new(2.0_f32, theme::ACCENT_AMBER),
+                        );
+                        painter.circle_filled(
+                            Pos2::new(area_rect.left() + 8.0, iy),
+                            3.5,
+                            theme::ACCENT_AMBER,
+                        );
+                    }
+
+                    // Apply deferred group/layer mutations (each records 1 undo snapshot)
+                    if let Some(gi) = group_toggle_vis {
+                        let prev = app.project.clone();
+                        if let Some(g) = app.active_scene_mut().groups.get_mut(gi) {
+                            g.visible = !g.visible;
+                        }
+                        app.record_snapshot(prev);
+                    } else if let Some(gi) = group_toggle_lock {
+                        let prev = app.project.clone();
+                        if let Some(g) = app.active_scene_mut().groups.get_mut(gi) {
+                            g.locked = !g.locked;
+                        }
+                        app.record_snapshot(prev);
+                    } else if let Some(i) = layer_toggle_vis {
+                        let prev = app.project.clone();
+                        if let Some(l) = app.active_scene_mut().layers.get_mut(i) {
+                            l.visible = !l.visible;
+                        }
+                        app.record_snapshot(prev);
+                    } else if let Some(i) = layer_toggle_lock {
+                        let prev = app.project.clone();
+                        if let Some(l) = app.active_scene_mut().layers.get_mut(i) {
+                            l.locked = !l.locked;
+                        }
+                        app.record_snapshot(prev);
+                    } else if let Some(gid) = group_to_delete {
+                        app.delete_layer_group(&gid);
+                    } else if let Some(i) = layer_to_delete {
+                        let prev = app.project.clone();
+                        app.active_scene_mut().layers.remove(i);
+                        app.selected_layer_idx = None;
+                        app.record_snapshot(prev);
+                    } else if let Some((from_i, ins_idx, new_gid)) = drop_action {
+                        app.timeline_drag_layer_idx = None;
+                        app.move_layer(from_i, ins_idx, new_gid);
+                    }
+
                     // --- AUDIO TRACK ROWS ---
-                    let audio_y0 = layers_y0 + layer_count.max(1) as f32 * ROW_H;
+                    let audio_y0 = layers_y0 + middle_row_count as f32 * ROW_H;
                     for a in 0..audio_count {
                         let ry = audio_y0 + a as f32 * ROW_H;
                         let is_audio_sel = app.selected_audio_idx == Some(a);
@@ -831,7 +1559,10 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             );
                         }
                         painter.line_segment(
-                            [Pos2::new(area_rect.left(), ry + ROW_H), Pos2::new(area_rect.right(), ry + ROW_H)],
+                            [
+                                Pos2::new(area_rect.left(), ry + ROW_H),
+                                Pos2::new(area_rect.right(), ry + ROW_H),
+                            ],
                             Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
                         );
 
@@ -859,7 +1590,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         painter.text(
                             Pos2::new(area_rect.left() + 8.0, ry + ROW_H * 0.5),
                             egui::Align2::LEFT_CENTER,
-                            truncate_chars(&format!("Audio: {name}"), 19),
+                            truncate_chars(&format!("Audio: {name}"), 22),
                             egui::FontId::proportional(11.5),
                             if is_audio_sel {
                                 theme::ACCENT_AMBER
@@ -868,53 +1599,223 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             },
                         );
                         let ax0 = time_to_x(start_s);
+                        let ax1 = time_to_x(dur).max(ax0 + 24.0);
                         let audio_bar = Rect::from_min_max(
                             Pos2::new(ax0, ry + 5.0),
-                            Pos2::new((track_x0 + track_w).max(ax0 + 24.0), ry + ROW_H - 5.0),
+                            Pos2::new(ax1, ry + ROW_H - 5.0),
                         );
-                        painter.rect_filled(audio_bar, 3.0, Color32::from_rgb(56, 128, 92));
+                        lane_painter.rect_filled(audio_bar, 3.0, Color32::from_rgb(56, 128, 92));
                         if is_audio_sel {
-                            painter.rect_stroke(
+                            lane_painter.rect_stroke(
                                 audio_bar,
                                 3.0,
                                 Stroke::new(1.5_f32, theme::ACCENT_AMBER),
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        let a_resp = ui.interact(
-                            audio_bar,
-                            ui.make_persistent_id(("audio_move", a)),
-                            Sense::click_and_drag(),
-                        );
-                        if a_resp.clicked() {
-                            app.select_audio(a);
-                        }
-                        if a_resp.dragged() {
-                            let dt = (a_resp.drag_delta().x as f64 / track_w as f64) * dur;
-                            let t = &mut app.project.audio_tracks[a];
-                            t.start_s = (t.start_s + dt).clamp(0.0, dur);
-                            app.select_audio(a);
+                        let audio_visible = audio_bar.intersect(lane_clip);
+                        if audio_visible.width() > 1.0 {
+                            let a_resp = ui.interact(
+                                audio_visible,
+                                ui.make_persistent_id(("audio_move", a)),
+                                Sense::click_and_drag(),
+                            );
+                            if a_resp.clicked() {
+                                app.select_audio(a);
+                            }
+                            if a_resp.dragged() {
+                                let dt = (a_resp.drag_delta().x as f64 / track_w as f64) * vis_dur;
+                                let t = &mut app.project.audio_tracks[a];
+                                t.start_s = (t.start_s + dt).clamp(0.0, dur);
+                                app.select_audio(a);
+                            }
                         }
                     }
 
-                    // Vertical Playhead line across all tracks
+                    // Vertical Playhead line across all tracks (clipped to track lane)
                     let ph_x = time_to_x(app.playhead_s);
-                    painter.line_segment(
-                        [Pos2::new(ph_x, area_rect.top()), Pos2::new(ph_x, area_rect.bottom())],
-                        Stroke::new(2.0_f32, Color32::from_rgb(255, 86, 86)),
-                    );
-                    let ph_head = vec![
-                        Pos2::new(ph_x - 6.0, area_rect.top()),
-                        Pos2::new(ph_x + 6.0, area_rect.top()),
-                        Pos2::new(ph_x, area_rect.top() + 9.0),
-                    ];
-                    painter.add(egui::Shape::convex_polygon(
-                        ph_head,
-                        Color32::from_rgb(255, 86, 86),
-                        Stroke::NONE,
-                    ));
+                    if ph_x >= lane_clip.left() - 6.0 && ph_x <= lane_clip.right() + 6.0 {
+                        lane_painter.line_segment(
+                            [
+                                Pos2::new(ph_x, area_rect.top()),
+                                Pos2::new(ph_x, area_rect.bottom()),
+                            ],
+                            Stroke::new(2.0_f32, Color32::from_rgb(255, 86, 86)),
+                        );
+                        let ph_head = vec![
+                            Pos2::new(ph_x - 6.0, area_rect.top()),
+                            Pos2::new(ph_x + 6.0, area_rect.top()),
+                            Pos2::new(ph_x, area_rect.top() + 9.0),
+                        ];
+                        lane_painter.add(egui::Shape::convex_polygon(
+                            ph_head,
+                            Color32::from_rgb(255, 86, 86),
+                            Stroke::NONE,
+                        ));
+                    }
                 });
+
+            // Horizontal Scrollbar (shown only when zoomed > 1.0x)
+            if show_h_scroll {
+                ui.add_space(3.0);
+                let (sb_row_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), SCROLLBAR_H), Sense::hover());
+                let track_rect = Rect::from_min_size(
+                    Pos2::new(sb_track_x0.max(sb_row_rect.left()), sb_row_rect.top()),
+                    Vec2::new(sb_track_w.min(sb_row_rect.width()), SCROLLBAR_H),
+                );
+                let sb_painter = ui.painter_at(sb_row_rect);
+                sb_painter.rect_filled(track_rect, 4.0, Color32::from_rgb(28, 32, 40));
+                sb_painter.rect_stroke(
+                    track_rect,
+                    4.0,
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                    egui::StrokeKind::Inside,
+                );
+
+                let view = TimelineView::new(
+                    dur,
+                    app.timeline_zoom,
+                    app.timeline_scroll_s,
+                    track_rect.left(),
+                    track_rect.width(),
+                );
+                let vis_frac = (view.visible_duration_s() / view.duration_s).clamp(0.03, 1.0) as f32;
+                let thumb_w = (track_rect.width() * vis_frac).max(28.0);
+                let max_scroll = view.max_scroll_s().max(1e-6);
+                let scroll_frac = (view.scroll_s / max_scroll).clamp(0.0, 1.0) as f32;
+                let usable_w = (track_rect.width() - thumb_w).max(0.0);
+                let thumb_x = track_rect.left() + scroll_frac * usable_w;
+                let thumb_rect = Rect::from_min_size(
+                    Pos2::new(thumb_x, track_rect.top() + 1.5),
+                    Vec2::new(thumb_w, SCROLLBAR_H - 3.0),
+                );
+
+                let sb_resp = ui.interact(
+                    track_rect,
+                    ui.make_persistent_id("timeline_h_scrollbar"),
+                    Sense::click_and_drag(),
+                );
+                let thumb_col = if sb_resp.hovered() || sb_resp.dragged() {
+                    theme::ACCENT_AMBER
+                } else {
+                    Color32::from_rgb(94, 106, 126)
+                };
+                sb_painter.rect_filled(thumb_rect, 3.0, thumb_col);
+
+                if sb_resp.dragged() {
+                    let dx = sb_resp.drag_delta().x;
+                    if usable_w > 1.0 {
+                        let ds = (dx / usable_w) as f64 * view.max_scroll_s();
+                        app.timeline_scroll_s = view.scroll_by(ds);
+                    }
+                } else if sb_resp.clicked() {
+                    if let Some(pos) = sb_resp.interact_pointer_pos() {
+                        let frac = ((pos.x - track_rect.left() - thumb_w * 0.5) / usable_w.max(1.0))
+                            .clamp(0.0, 1.0) as f64;
+                        app.timeline_scroll_s = (frac * view.max_scroll_s()).clamp(0.0, view.max_scroll_s());
+                    }
+                }
+            }
         });
+}
+
+fn paint_eye_icon(painter: &egui::Painter, center: Pos2, visible: bool, hovered: bool) {
+    let col = if visible {
+        if hovered {
+            theme::TEXT_PRIMARY
+        } else {
+            Color32::from_rgb(196, 204, 218)
+        }
+    } else if hovered {
+        Color32::from_rgb(154, 165, 181)
+    } else {
+        Color32::from_rgb(92, 100, 114)
+    };
+    let rx = 6.2_f32;
+    let ry = 3.9_f32;
+    let mut upper = Vec::with_capacity(9);
+    let mut lower = Vec::with_capacity(9);
+    for step in 0..=8 {
+        let u = step as f32 / 8.0;
+        let x = center.x - rx + u * 2.0 * rx;
+        let arch = (std::f32::consts::PI * u).sin() * ry;
+        upper.push(Pos2::new(x, center.y - arch));
+        lower.push(Pos2::new(x, center.y + arch));
+    }
+    let stroke = Stroke::new(1.25_f32, col);
+    painter.add(egui::Shape::line(upper, stroke));
+    painter.add(egui::Shape::line(lower, stroke));
+    if visible {
+        painter.circle_filled(center, 2.0, col);
+    } else {
+        painter.circle_stroke(center, 1.8, Stroke::new(1.0_f32, col));
+        painter.line_segment(
+            [
+                Pos2::new(center.x - 5.2, center.y + 4.4),
+                Pos2::new(center.x + 5.2, center.y - 4.4),
+            ],
+            Stroke::new(1.4_f32, Color32::from_rgb(142, 150, 164)),
+        );
+    }
+}
+
+fn paint_lock_icon(painter: &egui::Painter, center: Pos2, locked: bool, hovered: bool) {
+    let col = if locked {
+        theme::ACCENT_AMBER
+    } else if hovered {
+        Color32::from_rgb(186, 194, 208)
+    } else {
+        Color32::from_rgb(104, 112, 126)
+    };
+    let body = Rect::from_center_size(Pos2::new(center.x, center.y + 2.1), Vec2::new(8.8, 6.4));
+    if locked {
+        painter.rect_filled(body, 1.5, col);
+        painter.circle_filled(body.center(), 1.1, Color32::from_rgb(24, 26, 30));
+        // Closed shackle
+        let shackle = vec![
+            Pos2::new(center.x - 2.6, body.top() + 0.5),
+            Pos2::new(center.x - 2.6, center.y - 3.6),
+            Pos2::new(center.x - 1.2, center.y - 5.0),
+            Pos2::new(center.x + 1.2, center.y - 5.0),
+            Pos2::new(center.x + 2.6, center.y - 3.6),
+            Pos2::new(center.x + 2.6, body.top() + 0.5),
+        ];
+        painter.add(egui::Shape::line(shackle, Stroke::new(1.3_f32, col)));
+    } else {
+        painter.rect_stroke(body, 1.5, Stroke::new(1.2_f32, col), egui::StrokeKind::Inside);
+        // Slightly raised/open shackle on right
+        let shackle = vec![
+            Pos2::new(center.x - 2.6, body.top() + 0.5),
+            Pos2::new(center.x - 2.6, center.y - 3.8),
+            Pos2::new(center.x - 1.2, center.y - 5.2),
+            Pos2::new(center.x + 1.2, center.y - 5.2),
+            Pos2::new(center.x + 2.6, center.y - 3.8),
+        ];
+        painter.add(egui::Shape::line(shackle, Stroke::new(1.2_f32, col)));
+    }
+}
+
+fn paint_collapse_triangle(
+    painter: &egui::Painter,
+    center: Pos2,
+    collapsed: bool,
+    color: Color32,
+) {
+    let pts = if collapsed {
+        vec![
+            Pos2::new(center.x - 2.8, center.y - 4.0),
+            Pos2::new(center.x + 3.4, center.y),
+            Pos2::new(center.x - 2.8, center.y + 4.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(center.x - 4.0, center.y - 2.6),
+            Pos2::new(center.x + 4.0, center.y - 2.6),
+            Pos2::new(center.x, center.y + 3.4),
+        ]
+    };
+    painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
 fn paint_camera_kf_icon(
@@ -957,7 +1858,6 @@ fn paint_camera_kf_icon(
             painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
         }
         EasingKind::EaseIn => {
-            // Left-pointing ease wedge with concave right edge.
             let tip = Pos2::new(cx - r * 1.05, cy);
             let top_r = Pos2::new(cx + r * 0.85, cy - r * 0.92);
             let notch = Pos2::new(cx + r * 0.35, cy);
@@ -973,7 +1873,6 @@ fn paint_camera_kf_icon(
             painter.add(egui::Shape::closed_line(vec![tip, top_r, notch, bot_r], stroke));
         }
         EasingKind::EaseOut => {
-            // Right-pointing ease wedge with concave left edge.
             let tip = Pos2::new(cx + r * 1.05, cy);
             let top_l = Pos2::new(cx - r * 0.85, cy - r * 0.92);
             let notch = Pos2::new(cx - r * 0.35, cy);
@@ -989,7 +1888,6 @@ fn paint_camera_kf_icon(
             painter.add(egui::Shape::closed_line(vec![top_l, tip, bot_l, notch], stroke));
         }
         EasingKind::EaseInOut | EasingKind::CubicBezier(_) => {
-            // Easy Ease hourglass built as a mesh so the concave waist has no inner seam.
             let tl = Pos2::new(cx - r * 0.85, cy - r * 0.92);
             let tr = Pos2::new(cx + r * 0.85, cy - r * 0.92);
             let wr = Pos2::new(cx + r * 0.28, cy);
@@ -997,12 +1895,12 @@ fn paint_camera_kf_icon(
             let bl = Pos2::new(cx - r * 0.85, cy + r * 0.92);
             let wl = Pos2::new(cx - r * 0.28, cy);
             let mut mesh = egui::Mesh::default();
-            mesh.colored_vertex(tl, fill); // 0
-            mesh.colored_vertex(tr, fill); // 1
-            mesh.colored_vertex(wr, fill); // 2
-            mesh.colored_vertex(br, fill); // 3
-            mesh.colored_vertex(bl, fill); // 4
-            mesh.colored_vertex(wl, fill); // 5
+            mesh.colored_vertex(tl, fill);
+            mesh.colored_vertex(tr, fill);
+            mesh.colored_vertex(wr, fill);
+            mesh.colored_vertex(br, fill);
+            mesh.colored_vertex(bl, fill);
+            mesh.colored_vertex(wl, fill);
             mesh.add_triangle(0, 1, 2);
             mesh.add_triangle(0, 2, 5);
             mesh.add_triangle(5, 2, 3);
@@ -1016,10 +1914,10 @@ fn paint_camera_kf_icon(
     }
 }
 
-fn choose_tick_step(duration_s: f64, width_px: f32) -> f64 {
+fn choose_tick_step(visible_duration_s: f64, width_px: f32) -> f64 {
     let target_ticks = (width_px / 80.0).max(2.0) as f64;
-    let raw = duration_s / target_ticks;
-    for step in [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0] {
+    let raw = visible_duration_s / target_ticks;
+    for step in [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0] {
         if raw <= step {
             return step;
         }
@@ -1027,14 +1925,60 @@ fn choose_tick_step(duration_s: f64, width_px: f32) -> f64 {
     120.0
 }
 
-fn format_tick(t: f64) -> String {
+fn format_tick(t: f64, step: f64) -> String {
     if t >= 60.0 {
         let m = (t / 60.0).floor() as u32;
         let s = (t % 60.0).round() as u32;
         format!("{m}:{s:02}")
-    } else if (t.fract()).abs() > 0.01 {
+    } else if step < 0.2 {
+        format!("{t:.2}s")
+    } else if step < 1.0 || t.fract().abs() > 0.01 {
         format!("{t:.1}s")
     } else {
         format!("{t:.0}s")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_view_time_x_roundtrip_and_zoom_scroll_clamping() {
+        let v = TimelineView::new(120.0, 4.0, 20.0, 240.0, 800.0);
+        assert!((v.visible_duration_s() - 30.0).abs() < 1e-6);
+        assert!((v.max_scroll_s() - 90.0).abs() < 1e-6);
+
+        // Round-trip inside visible range
+        for t in [20.0, 27.5, 35.0, 49.5] {
+            let x = v.time_to_x(t);
+            let t2 = v.x_to_time(x);
+            assert!((t - t2).abs() < 1e-4, "expected {t}, got {t2}");
+        }
+
+        // Scroll clamping beyond duration
+        let clamped_hi = TimelineView::new(120.0, 4.0, 500.0, 240.0, 800.0);
+        assert!((clamped_hi.scroll_s - 90.0).abs() < 1e-6);
+        let clamped_lo = TimelineView::new(120.0, 4.0, -25.0, 240.0, 800.0);
+        assert_eq!(clamped_lo.scroll_s, 0.0);
+
+        // Zoom clamped to [1.0, 20.0]
+        let z_hi = TimelineView::new(100.0, 99.0, 0.0, 0.0, 500.0);
+        assert_eq!(z_hi.zoom, MAX_TIMELINE_ZOOM);
+        let z_lo = TimelineView::new(100.0, 0.2, 50.0, 0.0, 500.0);
+        assert_eq!(z_lo.zoom, MIN_TIMELINE_ZOOM);
+        assert_eq!(z_lo.scroll_s, 0.0);
+
+        // Zoom anchored at cursor keeps time under cursor stationary
+        let cursor_x = 240.0 + 200.0; // 25% across track
+        let anchor_t_before = v.x_to_time(cursor_x);
+        let (nz, ns) = v.zoom_anchored_at(8.0, cursor_x);
+        let v_after = TimelineView::new(120.0, nz, ns, 240.0, 800.0);
+        let anchor_t_after = v_after.x_to_time(cursor_x);
+        assert!((anchor_t_before - anchor_t_after).abs() < 1e-4);
+
+        // scroll_by clamps cleanly
+        assert!((v.scroll_by(1000.0) - 90.0).abs() < 1e-6);
+        assert_eq!(v.scroll_by(-1000.0), 0.0);
     }
 }

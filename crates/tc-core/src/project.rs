@@ -139,6 +139,34 @@ impl Default for ProjectSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LayerGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl LayerGroup {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            visible: true,
+            locked: false,
+            collapsed: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: String,
     pub name: String,
@@ -149,6 +177,8 @@ pub struct Scene {
     pub background: Option<MapBackground>,
     #[serde(default)]
     pub camera_keyframes: Vec<CameraKeyframe>,
+    #[serde(default)]
+    pub groups: Vec<LayerGroup>,
     #[serde(default)]
     pub layers: Vec<Layer>,
 }
@@ -185,6 +215,7 @@ impl Scene {
                     ease: EasingKind::EaseInOut,
                 },
             ],
+            groups: Vec::new(),
             layers: Vec::new(),
         }
     }
@@ -193,6 +224,51 @@ impl Scene {
         self.background
             .as_ref()
             .unwrap_or(&settings.default_background)
+    }
+
+    pub fn is_layer_effectively_visible(&self, layer: &Layer) -> bool {
+        if !layer.visible {
+            return false;
+        }
+        if let Some(ref gid) = layer.group_id {
+            if let Some(group) = self.groups.iter().find(|g| &g.id == gid) {
+                return group.visible;
+            }
+        }
+        true
+    }
+
+    pub fn is_layer_effectively_locked(&self, layer: &Layer) -> bool {
+        if layer.locked {
+            return true;
+        }
+        if let Some(ref gid) = layer.group_id {
+            if let Some(group) = self.groups.iter().find(|g| &g.id == gid) {
+                return group.locked;
+            }
+        }
+        false
+    }
+
+    pub fn would_create_parent_cycle(&self, child_id: &str, candidate_parent_id: &str) -> bool {
+        if child_id == candidate_parent_id {
+            return true;
+        }
+        let mut cursor = Some(candidate_parent_id);
+        for _ in 0..16 {
+            let Some(cur_id) = cursor else {
+                return false;
+            };
+            if cur_id == child_id {
+                return true;
+            }
+            cursor = self
+                .layers
+                .iter()
+                .find(|l| l.id == cur_id)
+                .and_then(|l| l.parent_id.as_deref());
+        }
+        false
     }
 }
 
@@ -291,6 +367,10 @@ pub struct Layer {
     pub visible: bool,
     #[serde(default)]
     pub locked: bool,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub in_s: f64,
     pub out_s: f64,
     #[serde(default)]
@@ -305,6 +385,8 @@ impl Layer {
             name: name.into(),
             visible: true,
             locked: false,
+            group_id: None,
+            parent_id: None,
             in_s: 0.0,
             out_s,
             keyframes: Vec::new(),

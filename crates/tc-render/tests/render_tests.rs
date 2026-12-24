@@ -2,8 +2,12 @@ use image::{ImageFormat, Rgba, RgbaImage};
 use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
-use tc_core::project::{BackgroundMode, Layer, LayerKind, MapBackground, PolygonStyle, Scene};
+use tc_core::project::{
+    Anchor, BackgroundMode, Layer, LayerGroup, LayerKeyframe, LayerKind, MapBackground,
+    OrientationMode, PolygonStyle, RouteStyle, Scene, TextStyle,
+};
 use tc_geo::projection::lonlat_to_mercator;
+use tc_render::anchor_pass::resolve_parent_delta;
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
@@ -521,7 +525,9 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
                 bezier_nodes: Vec::new(),
             },
         );
-        render_vector_layers(&mut pixmap, &cam, &[layer], 0.0);
+        let mut scene = Scene::default_indonesia("Archipelago Test");
+        scene.layers.push(layer);
+        render_vector_layers(&mut pixmap, &cam, &scene, 0.0);
         pixmap
     };
 
@@ -548,4 +554,170 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
     // Small island area on the right (x > 170) is painted when All, empty when Mainland Only
     assert!(count_red(&all_px, 175, 240) > 20);
     assert_eq!(count_red(&mainland_px, 175, 240), 0);
+}
+
+#[test]
+fn render_vector_layers_hides_polygon_when_group_hidden() {
+    let mut scene = Scene::default_indonesia("Hidden Group Test");
+    let group = LayerGroup {
+        id: "g-hidden".into(),
+        name: "Hidden".into(),
+        visible: false,
+        locked: false,
+        collapsed: false,
+    };
+    let mut layer = Layer::new(
+        "Box",
+        10.0,
+        LayerKind::Polygon {
+            rings: vec![rect_ring(-2.0, -2.0, 4.0, 4.0)],
+            style: PolygonStyle {
+                fill: [255, 0, 0, 255],
+                stroke: [255, 0, 0, 255],
+                stroke_width: 2.0,
+                glow: 0.0,
+                dim_outside: 0.0,
+                mainland_only: false,
+                min_island_ratio: 0.0,
+            },
+            draw_on_s: None,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    layer.group_id = Some(group.id.clone());
+    scene.groups.push(group);
+    scene.layers.push(layer);
+
+    let cam = CameraState {
+        lon: 0.0,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+
+    let mut hidden_pm = Pixmap::new(160, 120).expect("pixmap");
+    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0);
+    assert!(hidden_pm.data().iter().all(|&b| b == 0));
+
+    scene.groups[0].visible = true;
+    let mut visible_pm = Pixmap::new(160, 120).expect("pixmap");
+    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0);
+    assert!(visible_pm.data().iter().any(|&b| b > 200));
+}
+
+#[test]
+fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
+    // Case 1: Parent moves via LayerKeyframe
+    let mut parent_kf = Layer::new(
+        "Ship",
+        10.0,
+        LayerKind::Image {
+            path: std::path::PathBuf::from("nonexistent.png"),
+            anchor: Anchor {
+                lon: 100.0,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+            },
+            width_px: 32.0,
+            height_px: 32.0,
+            path_layer_id: None,
+        },
+    );
+    parent_kf.keyframes = vec![
+        LayerKeyframe {
+            t: 0.0,
+            lon: 100.0,
+            lat: 0.0,
+            height: 0.0,
+            scale: 1.0,
+            opacity: 1.0,
+        },
+        LayerKeyframe {
+            t: 10.0,
+            lon: 110.0,
+            lat: 4.0,
+            height: 20.0,
+            scale: 1.0,
+            opacity: 1.0,
+        },
+    ];
+    let mut child = Layer::new(
+        "Label",
+        10.0,
+        LayerKind::Text {
+            text: "Fleet".into(),
+            anchor: Anchor {
+                lon: 100.5,
+                lat: 0.5,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+            },
+            style: TextStyle::default(),
+        },
+    );
+    child.parent_id = Some(parent_kf.id.clone());
+
+    let layers_kf = vec![parent_kf, child.clone()];
+    let (dlon, dlat, dh) = resolve_parent_delta(&layers_kf[1], &layers_kf, 5.0);
+    assert!((dlon - 5.0).abs() < 1e-4, "expected dlon ~5.0, got {dlon}");
+    assert!((dlat - 2.0).abs() < 1e-4, "expected dlat ~2.0, got {dlat}");
+    assert!((dh - 10.0).abs() < 1e-4, "expected dh ~10.0, got {dh}");
+
+    // Case 2: Parent Image moves via FollowPath Route
+    let route = Layer::new(
+        "Voyage",
+        10.0,
+        LayerKind::Route {
+            points: vec![[100.0, 0.0], [120.0, 0.0]],
+            style: RouteStyle::default(),
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    let parent_route = Layer::new(
+        "ShipOnRoute",
+        10.0,
+        LayerKind::Image {
+            path: std::path::PathBuf::from("nonexistent.png"),
+            anchor: Anchor {
+                lon: 100.0,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::FollowPath,
+                ref_zoom: None,
+                scale_with_zoom: false,
+            },
+            width_px: 32.0,
+            height_px: 32.0,
+            path_layer_id: Some(route.id.clone()),
+        },
+    );
+    let mut child2 = child;
+    child2.parent_id = Some(parent_route.id.clone());
+
+    let layers_rt = vec![route, parent_route, child2];
+    let (rdlon, rdlat, rdh) = resolve_parent_delta(&layers_rt[2], &layers_rt, 5.0);
+    assert!((rdlon - 10.0).abs() < 1e-3, "expected rdlon ~10.0, got {rdlon}");
+    assert!(rdlat.abs() < 1e-4, "expected rdlat ~0.0, got {rdlat}");
+    assert!(rdh.abs() < 1e-4, "expected rdh ~0.0, got {rdh}");
+
+    // Case 3: Defensive cycle safety (does not infinite loop)
+    let mut cyc_a = layers_rt[2].clone();
+    let mut cyc_b = layers_rt[2].clone();
+    cyc_a.id = "cyc-a".into();
+    cyc_b.id = "cyc-b".into();
+    cyc_a.parent_id = Some("cyc-b".into());
+    cyc_b.parent_id = Some("cyc-a".into());
+    let cyc_layers = vec![cyc_a, cyc_b];
+    let (clon, clat, ch) = resolve_parent_delta(&cyc_layers[0], &cyc_layers, 5.0);
+    assert_eq!((clon, clat, ch), (0.0, 0.0, 0.0));
 }

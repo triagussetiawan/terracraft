@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, sample_path_at, viewport_scale};
 use tc_anim::camera::CameraState;
-use tc_core::project::{Anchor, Layer, LayerKind, TextStyle};
+use tc_core::project::{Anchor, Layer, LayerKind, Scene, TextStyle};
+use tc_geo::projection::{shortest_lon_delta, wrap_lon};
 use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
 
 pub struct AnchorAssets {
@@ -66,18 +67,21 @@ impl AnchorAssets {
 pub fn render_anchor_layers(
     pixmap: &mut Pixmap,
     cam: &CameraState,
-    layers: &[Layer],
+    scene: &Scene,
     time_s: f64,
     assets: &mut AnchorAssets,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
+    let layers = &scene.layers;
 
     for layer in layers {
-        if !layer.visible || time_s < layer.in_s || time_s > layer.out_s {
+        if !scene.is_layer_effectively_visible(layer) || time_s < layer.in_s || time_s > layer.out_s
+        {
             continue;
         }
+        let parent_delta = resolve_parent_delta(layer, layers, time_s);
         let kf = evaluate_layer_keyframe(&layer.keyframes, time_s);
         let kf_scale = kf.as_ref().map(|k| k.scale.max(0.05)).unwrap_or(1.0);
         let kf_alpha = kf.as_ref().map(|k| k.opacity.clamp(0.0, 1.0)).unwrap_or(1.0);
@@ -94,6 +98,12 @@ pub fn render_anchor_layers(
             } else {
                 *base
             }
+        };
+        let apply_delta = |mut a: Anchor| -> Anchor {
+            a.lon = wrap_lon(a.lon + parent_delta.0);
+            a.lat += parent_delta.1;
+            a.height += parent_delta.2;
+            a
         };
         let zoom_scale = |a: &Anchor| -> f32 {
             if a.scale_with_zoom {
@@ -112,7 +122,7 @@ pub fn render_anchor_layers(
                 color,
                 radius_px,
             } => {
-                let eff = override_anchor(anchor);
+                let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
                     let s = tx.scale * kf_scale * zs * rs;
@@ -143,7 +153,7 @@ pub fn render_anchor_layers(
                 anchor,
                 style,
             } => {
-                let eff = override_anchor(anchor);
+                let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
                     let fs = style.font_size * tx.scale * kf_scale * zs * rs;
@@ -193,6 +203,7 @@ pub fn render_anchor_layers(
                 let zs = zoom_scale(&eff_base);
                 let (effective_anchor, heading) =
                     resolve_path_anchor(&eff_base, path_layer_id.as_deref(), layers, time_s);
+                let effective_anchor = apply_delta(effective_anchor);
                 if let (Some(tx), Some(img)) = (
                     project_anchor(cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
@@ -213,6 +224,58 @@ pub fn render_anchor_layers(
             _ => {}
         }
     }
+}
+
+/// Computes the cumulative animated anchor displacement `(dlon, dlat, dheight)` contributed
+/// by a layer's parent chain at `time_s` (including parent `LayerKeyframe` and `FollowPath`
+/// route motion). Cycle-safe with max depth 8.
+pub fn resolve_parent_delta(layer: &Layer, layers: &[Layer], time_s: f64) -> (f64, f64, f64) {
+    const MAX_DEPTH: usize = 8;
+    let mut visited: Vec<&str> = Vec::with_capacity(MAX_DEPTH + 1);
+    visited.push(layer.id.as_str());
+
+    let mut total_dlon = 0.0_f64;
+    let mut total_dlat = 0.0_f64;
+    let mut total_dheight = 0.0_f64;
+    let mut cur_parent_id = layer.parent_id.as_deref();
+
+    for _ in 0..MAX_DEPTH {
+        let Some(pid) = cur_parent_id else {
+            break;
+        };
+        if visited.contains(&pid) {
+            break;
+        }
+        let Some(parent) = layers.iter().find(|l| l.id == pid) else {
+            break;
+        };
+        visited.push(parent.id.as_str());
+
+        if let Some(base) = parent.anchor() {
+            let mut eff = if let Some(k) = evaluate_layer_keyframe(&parent.keyframes, time_s) {
+                Anchor {
+                    lon: k.lon,
+                    lat: k.lat,
+                    height: k.height,
+                    ..*base
+                }
+            } else {
+                *base
+            };
+            if let LayerKind::Image { path_layer_id, .. } = &parent.kind {
+                let (path_anchor, _) =
+                    resolve_path_anchor(&eff, path_layer_id.as_deref(), layers, time_s);
+                eff = path_anchor;
+            }
+            total_dlon += shortest_lon_delta(base.lon, eff.lon);
+            total_dlat += eff.lat - base.lat;
+            total_dheight += eff.height - base.height;
+        }
+
+        cur_parent_id = parent.parent_id.as_deref();
+    }
+
+    (total_dlon, total_dlat, total_dheight)
 }
 
 fn resolve_path_anchor(

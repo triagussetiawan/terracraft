@@ -168,6 +168,9 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.selected_cam_kfs.clear();
     app.clear_cam_kf_interaction();
     app.selected_audio_idx = None;
+    app.timeline_zoom = 1.0;
+    app.timeline_scroll_s = 0.0;
+    app.timeline_drag_layer_idx = None;
     app.playhead_s = 0.0;
     app.playing = false;
     app.audio.stop();
@@ -813,19 +816,48 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
         .show(ui, |ui| match mode {
             PropertiesMode::Layer(idx) => {
                 let mut wants_layer_kf = false;
+                let mut wants_duplicate = false;
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
-                let route_options: Vec<(String, String)> = app
-                    .active_scene()
-                    .layers
-                    .iter()
-                    .filter(|l| matches!(l.kind, LayerKind::Route { .. }))
-                    .map(|l| (l.id.clone(), l.name.clone()))
-                    .collect();
+                let mut group_change: Option<Option<String>> = None;
+                let mut parent_change: Option<Option<String>> = None;
+
+                let (route_options, group_options, parent_options, cur_group_id, cur_parent_id, cur_has_anchor) = {
+                    let scene = app.active_scene();
+                    let layer = &scene.layers[idx];
+                    let routes: Vec<(String, String)> = scene
+                        .layers
+                        .iter()
+                        .filter(|l| matches!(l.kind, LayerKind::Route { .. }))
+                        .map(|l| (l.id.clone(), l.name.clone()))
+                        .collect();
+                    let groups: Vec<(String, String)> = scene
+                        .groups
+                        .iter()
+                        .map(|g| (g.id.clone(), g.name.clone()))
+                        .collect();
+                    let parents: Vec<(String, String)> = scene
+                        .layers
+                        .iter()
+                        .filter(|cand| {
+                            cand.anchor().is_some()
+                                && !scene.would_create_parent_cycle(&layer.id, &cand.id)
+                        })
+                        .map(|cand| (cand.id.clone(), cand.name.clone()))
+                        .collect();
+                    (
+                        routes,
+                        groups,
+                        parents,
+                        layer.group_id.clone(),
+                        layer.parent_id.clone(),
+                        layer.anchor().is_some(),
+                    )
+                };
 
                 if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
-                    let has_anchor = layer.anchor().is_some();
+                    let has_anchor = cur_has_anchor;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Properties: Layer")
@@ -840,14 +872,21 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                             {
                                 wants_camera = true;
                             }
+                            if ui
+                                .small_button("Duplicate")
+                                .on_hover_text("Duplicate this layer (Ctrl+D)")
+                                .clicked()
+                            {
+                                wants_duplicate = true;
+                            }
                             if has_anchor
                                 && ui
-                                    .small_button("+ Layer KF")
+                                    .small_button("+ KF")
                                     .on_hover_text("Add position/height/scale keyframe")
                                     .clicked()
-                                {
-                                    wants_layer_kf = true;
-                                }
+                            {
+                                wants_layer_kf = true;
+                            }
                         });
                     });
                     ui.add_space(4.0);
@@ -861,6 +900,71 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
                         ui.add(egui::DragValue::new(&mut layer.out_s).speed(0.1).prefix("Out: "));
                     });
+
+                    // Group assignment selector
+                    let current_group_label = match cur_group_id.as_deref() {
+                        None => "None",
+                        Some(id) => group_options
+                            .iter()
+                            .find(|(gid, _)| gid == id)
+                            .map(|(_, gname)| gname.as_str())
+                            .unwrap_or("None"),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label("Group:");
+                        egui::ComboBox::from_id_salt("layer_group_combo")
+                            .selected_text(truncate_chars(current_group_label, 18))
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(cur_group_id.is_none(), "None")
+                                    .clicked()
+                                    && cur_group_id.is_some()
+                                {
+                                    group_change = Some(None);
+                                }
+                                for (gid, gname) in &group_options {
+                                    let selected = cur_group_id.as_deref() == Some(gid.as_str());
+                                    if ui.selectable_label(selected, gname).clicked() && !selected {
+                                        group_change = Some(Some(gid.clone()));
+                                    }
+                                }
+                            });
+                    });
+
+                    // Parenting selector (anchored layers only, cycle-safe)
+                    if has_anchor {
+                        let current_parent_label = match cur_parent_id.as_deref() {
+                            None => "None",
+                            Some(id) => parent_options
+                                .iter()
+                                .find(|(pid, _)| pid == id)
+                                .map(|(_, pname)| pname.as_str())
+                                .unwrap_or("Missing Layer"),
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label("Parent:");
+                            egui::ComboBox::from_id_salt("layer_parent_combo")
+                                .selected_text(truncate_chars(current_parent_label, 18))
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(cur_parent_id.is_none(), "None")
+                                        .clicked()
+                                        && cur_parent_id.is_some()
+                                    {
+                                        parent_change = Some(None);
+                                    }
+                                    for (pid, pname) in &parent_options {
+                                        let selected =
+                                            cur_parent_id.as_deref() == Some(pid.as_str());
+                                        if ui.selectable_label(selected, pname).clicked()
+                                            && !selected
+                                        {
+                                            parent_change = Some(Some(pid.clone()));
+                                        }
+                                    }
+                                });
+                        });
+                    }
 
                     ui.add_space(4.0);
                     match &mut layer.kind {
@@ -1005,8 +1109,25 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     app.record_snapshot(prev);
                 }
 
+                if let Some(new_gid) = group_change {
+                    let prev = app.project.clone();
+                    if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
+                        layer.group_id = new_gid;
+                    }
+                    app.record_snapshot(prev);
+                }
+                if let Some(new_pid) = parent_change {
+                    let prev = app.project.clone();
+                    if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
+                        layer.parent_id = new_pid;
+                    }
+                    app.record_snapshot(prev);
+                }
+
                 if wants_camera {
                     app.select_camera();
+                } else if wants_duplicate {
+                    app.duplicate_selected_layer();
                 } else if wants_layer_kf {
                     app.add_layer_keyframe();
                 }

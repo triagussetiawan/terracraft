@@ -145,8 +145,8 @@ impl SceneRenderer {
             background,
             &mut self.bg_cache,
         );
-        render_vector_layers(&mut pixmap, cam, &scene.layers, time_s);
-        render_anchor_layers(&mut pixmap, cam, &scene.layers, time_s, &mut self.assets);
+        render_vector_layers(&mut pixmap, cam, scene, time_s);
+        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
         pixmap
     }
 

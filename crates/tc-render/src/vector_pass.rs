@@ -2,19 +2,20 @@ use tc_anim::anchor::{
     camera_view_proj, lonlat_to_local_world_scaled, project_world_point, viewport_scale,
 };
 use tc_anim::camera::CameraState;
-use tc_core::project::{Layer, LayerKind, PolygonStyle, RouteStyle};
+use tc_core::project::{LayerKind, PolygonStyle, RouteStyle, Scene};
 use tc_geo::projection::shortest_lon_delta;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
 
-pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, layers: &[Layer], time_s: f64) {
+pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scene, time_s: f64) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let vp = camera_view_proj(cam, w, h);
 
-    for layer in layers {
-        if !layer.visible || time_s < layer.in_s || time_s > layer.out_s {
+    for layer in &scene.layers {
+        if !scene.is_layer_effectively_visible(layer) || time_s < layer.in_s || time_s > layer.out_s
+        {
             continue;
         }
         match &layer.kind {

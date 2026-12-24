@@ -2,8 +2,8 @@ use std::fs;
 use std::time::{Duration, SystemTime};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    sample_bezier_path, AspectRatio, BackgroundMode, BezierNode, LayerKind, MapBackground,
-    PolygonStyle, Project, Scene,
+    sample_bezier_path, Anchor, AspectRatio, BackgroundMode, BezierNode, Layer, LayerGroup,
+    LayerKind, MapBackground, OrientationMode, PolygonStyle, Project, Scene, TextStyle,
 };
 use tc_core::storage::{
     autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
@@ -288,4 +288,141 @@ fn legacy_polygon_and_route_without_bezier_nodes_deserialize_cleanly() {
     let node: BezierNode = serde_json::from_str(r#"{"pos": [1.0, 2.0]}"#).expect("node loads");
     assert_eq!(node.handle_in, [0.0, 0.0]);
     assert_eq!(node.handle_out, [0.0, 0.0]);
+}
+
+#[test]
+fn legacy_scene_and_layer_without_groups_or_parenting_deserialize_cleanly() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "meta": { "title": "Legacy Layers", "aspect": "9:16", "width": 1080, "height": 1920, "fps": 30 },
+        "settings": { "basemap_id": "esri_world_imagery", "cache_limit_mb": 2048, "draft_preview": false },
+        "scenes": [
+            {
+                "id": "s1",
+                "name": "Scene 1",
+                "duration_s": 10.0,
+                "camera_keyframes": [],
+                "layers": [
+                    {
+                        "id": "l1",
+                        "name": "Legacy Pin",
+                        "visible": true,
+                        "in_s": 0.0,
+                        "out_s": 10.0,
+                        "kind": {
+                            "type": "pin",
+                            "label": "Jakarta",
+                            "anchor": { "lon": 106.8, "lat": -6.2 },
+                            "color": [255, 0, 0, 255],
+                            "radius_px": 10.0
+                        }
+                    }
+                ]
+            }
+        ],
+        "audio_tracks": []
+    }"#;
+
+    let project: Project = serde_json::from_str(legacy_json).expect("legacy project loads");
+    let scene = &project.scenes[0];
+    assert!(scene.groups.is_empty());
+    assert_eq!(scene.layers.len(), 1);
+    assert_eq!(scene.layers[0].group_id, None);
+    assert_eq!(scene.layers[0].parent_id, None);
+    assert!(scene.is_layer_effectively_visible(&scene.layers[0]));
+    assert!(!scene.is_layer_effectively_locked(&scene.layers[0]));
+}
+
+#[test]
+fn scene_effective_visibility_and_lock_respect_group_overrides() {
+    let mut scene = Scene::default_indonesia("Groups");
+    let group = LayerGroup::new("Group 1");
+    let gid = group.id.clone();
+
+    let mut layer = Layer::new(
+        "Label",
+        10.0,
+        LayerKind::Text {
+            text: "Hello".into(),
+            anchor: Anchor {
+                lon: 110.0,
+                lat: -7.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: None,
+                scale_with_zoom: false,
+            },
+            style: TextStyle::default(),
+        },
+    );
+    layer.group_id = Some(gid.clone());
+    scene.groups.push(group);
+    scene.layers.push(layer);
+
+    assert!(scene.is_layer_effectively_visible(&scene.layers[0]));
+    assert!(!scene.is_layer_effectively_locked(&scene.layers[0]));
+
+    // Group hidden overrides visible layer
+    scene.groups[0].visible = false;
+    assert!(!scene.is_layer_effectively_visible(&scene.layers[0]));
+
+    // Group visible but layer hidden stays hidden
+    scene.groups[0].visible = true;
+    scene.layers[0].visible = false;
+    assert!(!scene.is_layer_effectively_visible(&scene.layers[0]));
+
+    // Group locked overrides unlocked layer
+    scene.layers[0].visible = true;
+    scene.groups[0].locked = true;
+    assert!(scene.is_layer_effectively_locked(&scene.layers[0]));
+
+    // Missing/stale group_id falls back to layer's own flags
+    scene.layers[0].group_id = Some("nonexistent".into());
+    assert!(scene.is_layer_effectively_visible(&scene.layers[0]));
+    assert!(!scene.is_layer_effectively_locked(&scene.layers[0]));
+}
+
+#[test]
+fn would_create_parent_cycle_catches_self_and_indirect_cycles() {
+    let make_pin = |name: &str| {
+        Layer::new(
+            name,
+            10.0,
+            LayerKind::Pin {
+                label: name.into(),
+                anchor: Anchor {
+                    lon: 100.0,
+                    lat: 0.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                },
+                color: [255, 255, 255, 255],
+                radius_px: 8.0,
+            },
+        )
+    };
+
+    let mut scene = Scene::default_indonesia("Cycles");
+    let a = make_pin("A");
+    let mut b = make_pin("B");
+    let mut c = make_pin("C");
+    let d = make_pin("D");
+    b.parent_id = Some(a.id.clone());
+    c.parent_id = Some(b.id.clone());
+
+    let (aid, bid, cid, did) = (a.id.clone(), b.id.clone(), c.id.clone(), d.id.clone());
+    scene.layers.extend([a, b, c, d]);
+
+    // Self-parenting rejected
+    assert!(scene.would_create_parent_cycle(&aid, &aid));
+    // Direct cycle A -> B -> A rejected
+    assert!(scene.would_create_parent_cycle(&aid, &bid));
+    // Indirect cycle A -> C -> B -> A rejected
+    assert!(scene.would_create_parent_cycle(&aid, &cid));
+    // Valid parenting (D -> C, B -> D, A -> D) allowed
+    assert!(!scene.would_create_parent_cycle(&did, &cid));
+    assert!(!scene.would_create_parent_cycle(&bid, &did));
+    assert!(!scene.would_create_parent_cycle(&aid, &did));
 }
