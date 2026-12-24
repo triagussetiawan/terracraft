@@ -24,6 +24,7 @@ use tc_core::project::{
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
 use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
 use tc_geo::formats::{import_geo_file, GeoGeometry};
+use tc_geo::historical::{HistoricalClient, HistoricalEntity, HISTORICAL_ERAS};
 use tc_geo::projection::wrap_lon;
 use tc_geo::search::{SearchClient, SearchResult};
 use tc_render::anchor_pass::resolve_parent_delta;
@@ -87,6 +88,13 @@ pub struct TerraCraftApp {
     pub search_query: String,
     pub search_results: Arc<Mutex<Vec<SearchResult>>>,
     pub search_busy: Arc<AtomicBool>,
+    pub historical_client: HistoricalClient,
+    pub selected_era_idx: usize,
+    pub historical_filter: String,
+    pub historical_entities: Arc<Mutex<Vec<HistoricalEntity>>>,
+    pub historical_loaded_label: Arc<Mutex<Option<String>>>,
+    pub historical_busy: Arc<AtomicBool>,
+    pub historical_status: Arc<Mutex<Option<String>>>,
     pub status_msg: String,
     pub audio: PreviewAudio,
     pub renderer: SceneRenderer,
@@ -120,6 +128,11 @@ impl TerraCraftApp {
         );
         let cached_tile_mb = tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
         let search_client = SearchClient::new(cache_dir.join("geo"));
+        let historical_client = HistoricalClient::new(cache_dir.join("historical"));
+        let selected_era_idx = HISTORICAL_ERAS
+            .iter()
+            .position(|e| e.id == "1492")
+            .unwrap_or(0);
         let wgpu_state = cc.wgpu_render_state.as_ref().expect("wgpu render state");
         let renderer = SceneRenderer::new(
             &wgpu_state.device,
@@ -178,6 +191,13 @@ impl TerraCraftApp {
             search_query: String::new(),
             search_results: Arc::new(Mutex::new(Vec::new())),
             search_busy: Arc::new(AtomicBool::new(false)),
+            historical_client,
+            selected_era_idx,
+            historical_filter: String::new(),
+            historical_entities: Arc::new(Mutex::new(Vec::new())),
+            historical_loaded_label: Arc::new(Mutex::new(None)),
+            historical_busy: Arc::new(AtomicBool::new(false)),
+            historical_status: Arc::new(Mutex::new(None)),
             status_msg: "Ready".into(),
             audio: PreviewAudio::new(),
             renderer,
@@ -634,6 +654,38 @@ impl TerraCraftApp {
         });
     }
 
+    pub fn trigger_load_historical_era(&mut self) {
+        if self.historical_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        let idx = self
+            .selected_era_idx
+            .min(HISTORICAL_ERAS.len().saturating_sub(1));
+        let era = HISTORICAL_ERAS[idx];
+        let client = self.historical_client.clone();
+        let entities_slot = self.historical_entities.clone();
+        let label_slot = self.historical_loaded_label.clone();
+        let status_slot = self.historical_status.clone();
+        let busy = self.historical_busy.clone();
+        busy.store(true, Ordering::Relaxed);
+        self.status_msg = format!("Loading {} borders...", era.label);
+        self.rt.spawn(async move {
+            match client.load_era(&era).await {
+                Ok(entities) => {
+                    let count = entities.len();
+                    *entities_slot.lock().unwrap() = entities;
+                    *label_slot.lock().unwrap() = Some(era.label.to_string());
+                    *status_slot.lock().unwrap() =
+                        Some(format!("Loaded {count} historical borders ({})", era.label));
+                }
+                Err(e) => {
+                    *status_slot.lock().unwrap() = Some(e);
+                }
+            }
+            busy.store(false, Ordering::Relaxed);
+        });
+    }
+
     pub fn set_hover_preview(&mut self, query: Option<String>) {
         if self.hover_preview_query == query {
             return;
@@ -958,6 +1010,12 @@ impl eframe::App for TerraCraftApp {
         }
         if let Some(msg) = self.boundary_status.lock().unwrap().take() {
             self.status_msg = msg;
+        }
+        if let Some(msg) = self.historical_status.lock().unwrap().take() {
+            self.status_msg = msg;
+        }
+        if self.historical_busy.load(Ordering::Relaxed) {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // Check export completion status

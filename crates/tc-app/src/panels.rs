@@ -11,6 +11,7 @@ use tc_core::project::{
     Anchor, AudioRole, AudioTrack, BackgroundMode, EasingKind, Layer, LayerKind, MapStyle,
     OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
 };
+use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
 use uuid::Uuid;
 
@@ -625,6 +626,8 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     draw_background_controls(app, ui);
     ui.add_space(4.0);
     draw_map_style_controls(app, ui);
+    ui.add_space(4.0);
+    draw_historical_era_controls(app, ui);
 }
 
 fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
@@ -1036,6 +1039,276 @@ fn draw_map_style_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
         if let Some(prev) = app.map_style_drag_undo_snapshot.take() {
             if prev.settings.map_style != app.project.settings.map_style {
                 app.record_snapshot(prev);
+            }
+        }
+    }
+}
+
+fn zoom_for_bbox(bbox: [f64; 4]) -> f64 {
+    let [w, s, e, n] = bbox;
+    let span = (e - w).abs().max((n - s).abs()).max(0.05);
+    (360.0 / span).log2().clamp(2.0, 14.0)
+}
+
+enum HistoricalAction {
+    Fly(HistoricalEntity),
+    AddBorder(HistoricalEntity, String),
+    AddLabel(HistoricalEntity, String),
+}
+
+fn draw_historical_era_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let busy = app.historical_busy.load(Ordering::Relaxed);
+    let mut wants_load = false;
+    let mut action: Option<HistoricalAction> = None;
+
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Historical Era")
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("historical_era_header")
+    .default_open(false)
+    .show(ui, |ui| {
+        let loaded_label = app.historical_loaded_label.lock().unwrap().clone();
+        egui::Frame::NONE
+            .fill(theme::CARD_FILL)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                ui.horizontal(|ui| {
+                    let cur_idx = app
+                        .selected_era_idx
+                        .min(HISTORICAL_ERAS.len().saturating_sub(1));
+                    let cur_label = HISTORICAL_ERAS[cur_idx].label;
+                    let combo_w = (ui.available_width() - 82.0).clamp(96.0, 180.0);
+                    egui::ComboBox::from_id_salt("historical_era_combo")
+                        .selected_text(cur_label)
+                        .width(combo_w)
+                        .show_ui(ui, |ui| {
+                            for (i, era) in HISTORICAL_ERAS.iter().enumerate() {
+                                ui.selectable_value(&mut app.selected_era_idx, i, era.label);
+                            }
+                        });
+
+                    let btn_text = if busy { "Loading..." } else { "Load Era" };
+                    if ui
+                        .add_enabled(!busy, egui::Button::new(btn_text).small())
+                        .on_hover_text(
+                            "Load historical borders from local cache or download from aourednik/historical-basemaps",
+                        )
+                        .clicked()
+                    {
+                        wants_load = true;
+                    }
+                });
+
+                ui.add(
+                    egui::TextEdit::singleline(&mut app.historical_filter)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Filter empire/kingdom..."),
+                );
+
+                let era_label = loaded_label.clone().unwrap_or_else(|| {
+                    let idx = app
+                        .selected_era_idx
+                        .min(HISTORICAL_ERAS.len().saturating_sub(1));
+                    HISTORICAL_ERAS[idx].label.to_string()
+                });
+
+                let entities = app.historical_entities.lock().unwrap();
+                if busy {
+                    ui.label(
+                        egui::RichText::new("Loading historical borders...")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else if entities.is_empty() {
+                    ui.label(
+                        egui::RichText::new("Select an era and click Load Era.")
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+                } else {
+                    let filter_q = app.historical_filter.trim().to_ascii_lowercase();
+                    let matches: Vec<&HistoricalEntity> = if filter_q.is_empty() {
+                        entities.iter().collect()
+                    } else {
+                        entities
+                            .iter()
+                            .filter(|e| e.name.to_ascii_lowercase().contains(&filter_q))
+                            .collect()
+                    };
+                    let total_matches = matches.len();
+                    let max_rows = 50usize;
+                    let count_text = if let Some(ref lbl) = loaded_label {
+                        if total_matches > max_rows {
+                            format!("{lbl}: showing {max_rows} of {total_matches} matches")
+                        } else if filter_q.is_empty() {
+                            format!("{lbl}: {total_matches} entities")
+                        } else {
+                            format!("{lbl}: {total_matches} match(es)")
+                        }
+                    } else {
+                        format!("{total_matches} entities")
+                    };
+                    ui.label(
+                        egui::RichText::new(count_text)
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                    );
+
+                    if matches.is_empty() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "No matches for '{}'",
+                                app.historical_filter.trim()
+                            ))
+                            .small()
+                            .color(theme::TEXT_MUTED),
+                        );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .id_salt("historical_entities_scroll")
+                            .max_height(150.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for entity in matches.into_iter().take(max_rows) {
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if ui
+                                                    .small_button("+L")
+                                                    .on_hover_text(
+                                                        "Add map-locked text label at center",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = Some(HistoricalAction::AddLabel(
+                                                        entity.clone(),
+                                                        era_label.clone(),
+                                                    ));
+                                                }
+                                                if ui
+                                                    .small_button("+B")
+                                                    .on_hover_text("Add polygon border layer")
+                                                    .clicked()
+                                                {
+                                                    action = Some(HistoricalAction::AddBorder(
+                                                        entity.clone(),
+                                                        era_label.clone(),
+                                                    ));
+                                                }
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let max_chars = ((ui.available_width()
+                                                            - 6.0)
+                                                            .max(40.0)
+                                                            / 6.3)
+                                                            as usize;
+                                                        let label = truncate_chars(
+                                                            &entity.name,
+                                                            max_chars.max(8),
+                                                        );
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    egui::RichText::new(label)
+                                                                        .small()
+                                                                        .color(theme::TEXT_PRIMARY),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .on_hover_text(format!(
+                                                                "{}\nClick to fly camera here",
+                                                                entity.name
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            action = Some(HistoricalAction::Fly(
+                                                                entity.clone(),
+                                                            ));
+                                                        }
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                }
+            });
+    });
+
+    if wants_load {
+        app.trigger_load_historical_era();
+    }
+
+    if let Some(act) = action {
+        match act {
+            HistoricalAction::Fly(entity) => {
+                let mut cam = app.current_camera();
+                cam.lon = entity.center[0];
+                cam.lat = entity.center[1];
+                cam.zoom = zoom_for_bbox(entity.bbox);
+                app.camera_override = Some(cam);
+                app.status_msg = format!("Moved to {}", entity.name);
+            }
+            HistoricalAction::AddBorder(entity, era_label) => {
+                let prev = app.project.clone();
+                let dur = app.active_scene().duration_s;
+                let layer_name = format!("{} ({era_label})", entity.name);
+                app.active_scene_mut().layers.push(Layer::new(
+                    layer_name.clone(),
+                    dur,
+                    LayerKind::Polygon {
+                        rings: entity.rings,
+                        style: PolygonStyle::default(),
+                        draw_on_s: Some((0.0, dur.min(3.0))),
+                        bezier_nodes: Vec::new(),
+                    },
+                ));
+                let new_idx = app.active_scene().layers.len() - 1;
+                app.select_layer(new_idx);
+                app.record_snapshot(prev);
+                app.status_msg = format!("Added border '{layer_name}'");
+            }
+            HistoricalAction::AddLabel(entity, era_label) => {
+                let prev = app.project.clone();
+                let dur = app.active_scene().duration_s;
+                let ref_z = zoom_for_bbox(entity.bbox);
+                let layer_name = format!("{} ({era_label})", entity.name);
+                app.active_scene_mut().layers.push(Layer::new(
+                    layer_name.clone(),
+                    dur,
+                    LayerKind::Text {
+                        text: entity.name,
+                        anchor: Anchor {
+                            lon: entity.center[0],
+                            lat: entity.center[1],
+                            height: 0.0,
+                            orientation: OrientationMode::FlatOnMap,
+                            ref_zoom: Some(ref_z),
+                            scale_with_zoom: true,
+                            show_shadow: false,
+                            show_stem: false,
+                        },
+                        style: TextStyle::default(),
+                    },
+                ));
+                let new_idx = app.active_scene().layers.len() - 1;
+                app.select_layer(new_idx);
+                app.record_snapshot(prev);
+                app.status_msg = format!("Added label '{layer_name}'");
             }
         }
     }
