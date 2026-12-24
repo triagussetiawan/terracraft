@@ -59,6 +59,7 @@ pub struct TerraCraftApp {
     pub kf_marquee_additive: bool,
     pub kf_marquee_base_sel: BTreeSet<usize>,
     pub graph_drag_undo_snapshot: Option<Project>,
+    pub map_style_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
     pub orbit_angle_deg: f64,
@@ -149,6 +150,7 @@ impl TerraCraftApp {
             kf_marquee_additive: false,
             kf_marquee_base_sel: BTreeSet::new(),
             graph_drag_undo_snapshot: None,
+            map_style_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
             orbit_angle_deg: 180.0,
@@ -1644,6 +1646,7 @@ impl eframe::App for TerraCraftApp {
                 .as_ref()
                 .unwrap_or(&self.project.scenes[scene_idx]);
             let bg = scene.effective_background(&self.project.settings);
+            let map_style = &self.project.settings.map_style;
             let rt_handle = self.rt.handle();
             let pixmap = self.renderer.compose_pixmap(
                 scene,
@@ -1653,6 +1656,7 @@ impl eframe::App for TerraCraftApp {
                 &self.tiles,
                 Some(rt_handle),
                 bg,
+                map_style,
                 cfg,
             );
 

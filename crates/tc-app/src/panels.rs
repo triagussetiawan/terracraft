@@ -8,8 +8,8 @@ use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, EasingKind, Layer, LayerKind, OrientationMode,
-    PolygonStyle, Project, RouteStyle, Scene, TextStyle,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, EasingKind, Layer, LayerKind, MapStyle,
+    OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
 };
 use tc_tiles::basemap::BASEMAPS;
 use uuid::Uuid;
@@ -623,6 +623,8 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
 
     ui.add_space(4.0);
     draw_background_controls(app, ui);
+    ui.add_space(4.0);
+    draw_map_style_controls(app, ui);
 }
 
 fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
@@ -810,6 +812,232 @@ fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     }
     if let Some(msg) = status_update {
         app.status_msg = msg;
+    }
+}
+
+fn map_style_presets() -> [(&'static str, MapStyle); 4] {
+    [
+        ("Default", MapStyle::default()),
+        (
+            "Cinematic Dark",
+            MapStyle {
+                brightness: -0.08,
+                contrast: 1.18,
+                saturation: 0.65,
+                sepia: 0.0,
+                tint_color: [22, 48, 72, 255],
+                tint_strength: 0.16,
+                paper_grain: 0.0,
+            },
+        ),
+        (
+            "Parchment",
+            MapStyle {
+                brightness: 0.05,
+                contrast: 1.08,
+                saturation: 0.35,
+                sepia: 0.72,
+                tint_color: [224, 196, 146, 255],
+                tint_strength: 0.22,
+                paper_grain: 0.10,
+            },
+        ),
+        (
+            "Editorial Mono",
+            MapStyle {
+                brightness: -0.04,
+                contrast: 1.25,
+                saturation: 0.0,
+                sepia: 0.0,
+                tint_color: [229, 160, 77, 255],
+                tint_strength: 0.0,
+                paper_grain: 0.04,
+            },
+        ),
+    ]
+}
+
+fn draw_map_style_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let mut style = app.project.settings.map_style.clone();
+    let mut preset_clicked: Option<(&'static str, MapStyle)> = None;
+    let mut reset_clicked = false;
+    let mut drag_started = false;
+    let mut drag_stopped = false;
+    let mut value_changed = false;
+
+    let presets = map_style_presets();
+    let active_match = presets
+        .iter()
+        .position(|(_, p)| *p == style);
+
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Map Style")
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("map_style_header")
+    .default_open(false)
+    .show(ui, |ui| {
+        egui::Frame::NONE
+            .fill(theme::CARD_FILL)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                // 2x2 quick look presets
+                let btn_w = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                egui::Grid::new("map_style_presets_grid")
+                    .num_columns(2)
+                    .spacing([6.0, 4.0])
+                    .show(ui, |ui| {
+                        for (i, (label, preset)) in presets.iter().enumerate() {
+                            let is_active = active_match == Some(i);
+                            let mut btn = egui::Button::new(
+                                egui::RichText::new(*label)
+                                    .small()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .min_size(egui::vec2(btn_w, 22.0))
+                            .corner_radius(CornerRadius::same(theme::ROUNDING));
+                            if is_active {
+                                btn = btn
+                                    .fill(theme::accent_amber_soft())
+                                    .stroke(Stroke::new(1.0_f32, theme::ACCENT_AMBER));
+                            }
+                            if ui.add(btn).clicked() && style != *preset {
+                                preset_clicked = Some((*label, preset.clone()));
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+
+                ui.separator();
+
+                let slider_w = (ui.available_width() - 108.0).clamp(64.0, 150.0);
+                ui.spacing_mut().slider_width = slider_w;
+                egui::Grid::new("map_style_sliders_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Brightness").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut style.brightness, -0.5..=0.5).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Contrast").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut style.contrast, 0.5..=2.0).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Saturation").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut style.saturation, 0.0..=2.0).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Sepia").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut style.sepia, 0.0..=1.0).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Tint").small().color(theme::TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            let c_resp = ui.color_edit_button_srgba_unmultiplied(&mut style.tint_color);
+                            value_changed |= c_resp.changed();
+                            ui.spacing_mut().slider_width = (slider_w - 30.0).max(40.0);
+                            let r = ui.add(
+                                egui::Slider::new(&mut style.tint_strength, 0.0..=0.6)
+                                    .fixed_decimals(2),
+                            );
+                            drag_started |= r.drag_started();
+                            drag_stopped |= r.drag_stopped();
+                            value_changed |= r.changed();
+                        });
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Paper Grain").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut style.paper_grain, 0.0..=0.25).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+                    });
+
+                ui.horizontal(|ui| {
+                    let is_default = style.is_identity();
+                    if ui
+                        .add_enabled(!is_default, egui::Button::new("Reset").small())
+                        .on_hover_text("Reset map styling back to original basemap colors")
+                        .clicked()
+                    {
+                        reset_clicked = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let note = if is_default {
+                            "Unstyled (0 overhead)"
+                        } else {
+                            "Tiles only"
+                        };
+                        ui.label(egui::RichText::new(note).small().color(theme::TEXT_MUTED));
+                    });
+                });
+            });
+    });
+
+    if let Some((label, preset)) = preset_clicked {
+        let prev = app.project.clone();
+        app.project.settings.map_style = preset;
+        app.map_style_drag_undo_snapshot = None;
+        app.record_snapshot(prev);
+        app.status_msg = format!("Applied map style: {label}");
+        return;
+    }
+
+    if reset_clicked {
+        let prev = app.project.clone();
+        app.project.settings.map_style = MapStyle::default();
+        app.map_style_drag_undo_snapshot = None;
+        app.record_snapshot(prev);
+        app.status_msg = "Reset map style to Default".into();
+        return;
+    }
+
+    if drag_started && app.map_style_drag_undo_snapshot.is_none() {
+        app.map_style_drag_undo_snapshot = Some(app.project.clone());
+    }
+
+    if value_changed {
+        app.project.settings.map_style = style;
+    }
+
+    if drag_stopped {
+        if let Some(prev) = app.map_style_drag_undo_snapshot.take() {
+            if prev.settings.map_style != app.project.settings.map_style {
+                app.record_snapshot(prev);
+            }
+        }
     }
 }
 

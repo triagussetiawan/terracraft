@@ -3,7 +3,7 @@ use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
 use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use tc_anim::camera::CameraState;
-use tc_core::project::{MapBackground, Scene};
+use tc_core::project::{MapBackground, MapStyle, Scene};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
 use tiny_skia::Pixmap;
@@ -132,6 +132,7 @@ impl SceneRenderer {
         tiles: &TileManager,
         rt: Option<&tokio::runtime::Handle>,
         background: &MapBackground,
+        map_style: &MapStyle,
         cfg: RenderConfig,
     ) -> Pixmap {
         let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
@@ -143,6 +144,7 @@ impl SceneRenderer {
             rt,
             cfg.draft,
             background,
+            map_style,
             &mut self.bg_cache,
         );
         render_vector_layers(&mut pixmap, cam, scene, time_s);
@@ -248,9 +250,12 @@ impl SceneRenderer {
         basemap: &'static BasemapSpec,
         tiles: &TileManager,
         background: &MapBackground,
+        map_style: &MapStyle,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {
-        let pixmap = self.compose_pixmap(scene, time_s, cam, basemap, tiles, None, background, cfg);
+        let pixmap = self.compose_pixmap(
+            scene, time_s, cam, basemap, tiles, None, background, map_style, cfg,
+        );
         let out_tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Offscreen Export Texture"),
             size: wgpu::Extent3d {

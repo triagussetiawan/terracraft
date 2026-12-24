@@ -3,7 +3,7 @@ use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, BackgroundMode, Layer, LayerGroup, LayerKeyframe, LayerKind, MapBackground,
+    Anchor, BackgroundMode, Layer, LayerGroup, LayerKeyframe, LayerKind, MapBackground, MapStyle,
     OrientationMode, PolygonStyle, RouteStyle, Scene, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
@@ -80,6 +80,7 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             basemap_by_id("carto_dark"),
             &tiles,
             &bg,
+            &MapStyle::default(),
             cfg,
         )
         .expect("render rgba");
@@ -115,6 +116,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             basemap_by_id("carto_dark"),
             &tiles,
             &bg,
+            &MapStyle::default(),
             cfg,
         )
         .expect("base render");
@@ -129,6 +131,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             basemap_by_id("carto_dark"),
             &tiles,
             &bg,
+            &MapStyle::default(),
             cfg,
         )
         .expect("dim render");
@@ -240,6 +243,7 @@ fn render_tiles_pass_uses_parent_fallback_when_target_tile_missing() {
         None,
         false,
         &MapBackground::default(),
+        &MapStyle::default(),
         &mut bg_cache,
     );
 
@@ -305,7 +309,17 @@ fn polar_outside_mercator_preserves_solid_background_and_fades_edge() {
     };
     let mut pixmap = Pixmap::new(w, h).expect("pixmap");
     let mut bg_cache = BackgroundCache::default();
-    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg, &mut bg_cache);
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &MapStyle::default(),
+        &mut bg_cache,
+    );
 
     // Top row is well north of raw_my = 0.0: must stay pure custom solid background, NOT red streak.
     let top = px_rgb(&pixmap, w / 2, 2);
@@ -349,7 +363,17 @@ fn polar_outside_mercator_preserves_vertical_gradient_background() {
     let h = 100u32;
     let mut pixmap = Pixmap::new(w, h).expect("pixmap");
     let mut bg_cache = BackgroundCache::default();
-    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg, &mut bg_cache);
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg,
+        &MapStyle::default(),
+        &mut bg_cache,
+    );
 
     let top = px_rgb(&pixmap, 32, 0);
     let mid = px_rgb(&pixmap, 32, 50);
@@ -400,7 +424,17 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         image_path: Some(img_path),
         edge_fade: 0.0,
     };
-    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg_img, &mut bg_cache);
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg_img,
+        &MapStyle::default(),
+        &mut bg_cache,
+    );
     let left = px_rgb(&pixmap, 4, 40);
     let right = px_rgb(&pixmap, 36, 40);
     assert!(left[1] > 180 && left[0] < 60, "expected green left side, got {left:?}");
@@ -411,8 +445,112 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
         image_path: Some(dir.path().join("does_not_exist.png")),
         ..bg_img
     };
-    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg_missing, &mut bg_cache);
+    render_tiles_pass(
+        &mut pixmap,
+        &cam,
+        bm,
+        &tiles,
+        None,
+        false,
+        &bg_missing,
+        &MapStyle::default(),
+        &mut bg_cache,
+    );
     assert_eq!(px_rgb(&pixmap, 20, 40), [77, 88, 99]);
+}
+
+#[test]
+fn apply_map_style_rgb_covers_identity_grayscale_sepia_and_deterministic_grain() {
+    use tc_core::project::MapStyle;
+    use tc_render::tiles_pass::apply_map_style_rgb;
+
+    let sample = [100, 145, 210];
+    let identity = MapStyle::default();
+    assert!(identity.is_identity());
+    assert_eq!(apply_map_style_rgb(sample, &identity, 17, 42), sample);
+
+    let mono = MapStyle {
+        saturation: 0.0,
+        ..MapStyle::default()
+    };
+    assert!(!mono.is_identity());
+    let mono_rgb = apply_map_style_rgb(sample, &mono, 17, 42);
+    assert_eq!(mono_rgb[0], mono_rgb[1]);
+    assert_eq!(mono_rgb[1], mono_rgb[2]);
+
+    let sepia = MapStyle {
+        sepia: 1.0,
+        ..MapStyle::default()
+    };
+    let sepia_rgb = apply_map_style_rgb(sample, &sepia, 17, 42);
+    assert!(
+        sepia_rgb[0] >= sepia_rgb[1] && sepia_rgb[1] >= sepia_rgb[2],
+        "expected warm sepia ordering r >= g >= b, got {sepia_rgb:?}"
+    );
+    assert!(sepia_rgb[0] > sample[0] && sepia_rgb[2] < sample[2]);
+
+    let grained = MapStyle {
+        paper_grain: 0.18,
+        ..MapStyle::default()
+    };
+    let g1 = apply_map_style_rgb([128, 128, 128], &grained, 123, 456);
+    let g2 = apply_map_style_rgb([128, 128, 128], &grained, 123, 456);
+    assert_eq!(g1, g2, "paper grain must be deterministic for the same (px, py)");
+    let differs_somewhere = (0..16u32).any(|x| {
+        apply_map_style_rgb([128, 128, 128], &grained, x, 456) != [128, 128, 128]
+    });
+    assert!(differs_somewhere, "paper grain should perturb pixels when > 0");
+}
+
+#[test]
+fn render_tiles_pass_styles_tiles_without_tinting_background() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = DiskTileCache::new(dir.path().to_path_buf(), 10 * 1024 * 1024);
+    let bm = basemap_by_id("esri_world_imagery");
+    let cam = CameraState {
+        lon: 0.0,
+        lat: 85.0,
+        zoom: 3.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let w = 64u32;
+    let h = 128u32;
+    let bright_blue = make_solid_png([20, 90, 235, 255]);
+    for z in 0..=4u8 {
+        let n = 1u32 << z;
+        for ty in 0..n {
+            for tx in 0..n {
+                cache
+                    .put(bm.id, tc_tiles::frustum::TileCoord { z, x: tx, y: ty }, &bright_blue)
+                    .expect("seed tile");
+            }
+        }
+    }
+    let tiles = TileManager::new(cache, 1);
+    let bg = MapBackground {
+        mode: BackgroundMode::Solid,
+        color_top: [12, 34, 210, 255],
+        color_bottom: [0, 0, 0, 255],
+        image_path: None,
+        edge_fade: 0.0,
+    };
+    let style = MapStyle {
+        sepia: 1.0,
+        ..MapStyle::default()
+    };
+    let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+    let mut bg_cache = BackgroundCache::default();
+    render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg, &style, &mut bg_cache);
+
+    assert_eq!(px_rgb(&pixmap, w / 2, 2), [12, 34, 210], "background must remain untinted");
+    let tile_px = px_rgb(&pixmap, w / 2, h - 2);
+    assert!(
+        tile_px[0] >= tile_px[1] && tile_px[1] >= tile_px[2],
+        "expected sepia-styled tile pixel, got {tile_px:?}"
+    );
 }
 
 fn rect_ring(lon0: f64, lat0: f64, w: f64, h: f64) -> Vec<[f64; 2]> {

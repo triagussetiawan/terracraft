@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
-use tc_core::project::{BackgroundMode, MapBackground};
+use tc_core::project::{BackgroundMode, MapBackground, MapStyle};
 use tc_geo::projection::lonlat_to_mercator;
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::{TileLookup, TileManager};
@@ -193,6 +193,67 @@ pub fn frustum_for_camera(
     }
 }
 
+/// Apply brightness, contrast, saturation, sepia, tint, and deterministic screen-space
+/// paper grain to a basemap tile pixel. Static across frames so grain never flickers.
+pub fn apply_map_style_rgb(rgb: [u8; 3], style: &MapStyle, px: u32, py: u32) -> [u8; 3] {
+    let mut r = rgb[0] as f32 / 255.0 + style.brightness;
+    let mut g = rgb[1] as f32 / 255.0 + style.brightness;
+    let mut b = rgb[2] as f32 / 255.0 + style.brightness;
+
+    if (style.contrast - 1.0).abs() >= 1e-4 {
+        r = (r - 0.5) * style.contrast + 0.5;
+        g = (g - 0.5) * style.contrast + 0.5;
+        b = (b - 0.5) * style.contrast + 0.5;
+    }
+
+    if (style.saturation - 1.0).abs() >= 1e-4 {
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        r = luma + (r - luma) * style.saturation;
+        g = luma + (g - luma) * style.saturation;
+        b = luma + (b - luma) * style.saturation;
+    }
+
+    if style.sepia > 0.0 {
+        let s = style.sepia.clamp(0.0, 1.0);
+        let sr = 0.393 * r + 0.769 * g + 0.189 * b;
+        let sg = 0.349 * r + 0.686 * g + 0.168 * b;
+        let sb = 0.272 * r + 0.534 * g + 0.131 * b;
+        r += (sr - r) * s;
+        g += (sg - g) * s;
+        b += (sb - b) * s;
+    }
+
+    if style.tint_strength > 0.0 {
+        let k = style.tint_strength.clamp(0.0, 1.0);
+        let tr = style.tint_color[0] as f32 / 255.0;
+        let tg = style.tint_color[1] as f32 / 255.0;
+        let tb = style.tint_color[2] as f32 / 255.0;
+        r += (tr - r) * k;
+        g += (tg - g) * k;
+        b += (tb - b) * k;
+    }
+
+    if style.paper_grain > 0.0 {
+        let mut h = px.wrapping_mul(0x9E37_79B1) ^ py.wrapping_mul(0x85EB_CA77);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x2C1B_3C6D);
+        h ^= h >> 12;
+        h = h.wrapping_mul(0x297A_2D39);
+        h ^= h >> 15;
+        let noise = (h as f32 / u32::MAX as f32) * 2.0 - 1.0;
+        let delta = noise * style.paper_grain * 0.35;
+        r += delta;
+        g += delta;
+        b += delta;
+    }
+
+    [
+        (r.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (g.clamp(0.0, 1.0) * 255.0).round() as u8,
+        (b.clamp(0.0, 1.0) * 255.0).round() as u8,
+    ]
+}
+
 /// Render basemap tiles into `pixmap` using exact inverse view-projection ray intersection
 /// onto the `z = 0` Web Mercator plane so tilted/rotated 2.5D tiles stay locked to anchors.
 pub fn render_tiles_pass(
@@ -203,6 +264,7 @@ pub fn render_tiles_pass(
     rt: Option<&tokio::runtime::Handle>,
     draft: bool,
     background: &MapBackground,
+    map_style: &MapStyle,
     bg_cache: &mut BackgroundCache,
 ) {
     let w = pixmap.width();
@@ -258,6 +320,7 @@ pub fn render_tiles_pass(
     let (cam_mx, cam_my) = lonlat_to_mercator(cam.lon, cam.lat);
 
     let stride = if draft { 2u32 } else { 1u32 };
+    let apply_style = !map_style.is_identity();
     let data = pixmap.data_mut();
 
     for py in (0..h).step_by(stride as usize) {
@@ -282,6 +345,11 @@ pub fn render_tiles_pass(
             let Some(rgba) = sample_loaded_tile(&loaded, z_target, mx, my) else {
                 continue;
             };
+            let rgb = if apply_style {
+                apply_map_style_rgb([rgba[0], rgba[1], rgba[2]], map_style, px, py)
+            } else {
+                [rgba[0], rgba[1], rgba[2]]
+            };
 
             let inv_alpha = 1.0 - alpha;
             for dy in 0..stride {
@@ -296,17 +364,17 @@ pub fn render_tiles_pass(
                     }
                     let idx = ((yy * w + xx) * 4) as usize;
                     if alpha >= 0.999 {
-                        data[idx] = rgba[0];
-                        data[idx + 1] = rgba[1];
-                        data[idx + 2] = rgba[2];
+                        data[idx] = rgb[0];
+                        data[idx + 1] = rgb[1];
+                        data[idx + 2] = rgb[2];
                     } else {
-                        data[idx] = (data[idx] as f64 * inv_alpha + rgba[0] as f64 * alpha)
+                        data[idx] = (data[idx] as f64 * inv_alpha + rgb[0] as f64 * alpha)
                             .round()
                             .clamp(0.0, 255.0) as u8;
-                        data[idx + 1] = (data[idx + 1] as f64 * inv_alpha + rgba[1] as f64 * alpha)
+                        data[idx + 1] = (data[idx + 1] as f64 * inv_alpha + rgb[1] as f64 * alpha)
                             .round()
                             .clamp(0.0, 255.0) as u8;
-                        data[idx + 2] = (data[idx + 2] as f64 * inv_alpha + rgba[2] as f64 * alpha)
+                        data[idx + 2] = (data[idx + 2] as f64 * inv_alpha + rgb[2] as f64 * alpha)
                             .round()
                             .clamp(0.0, 255.0) as u8;
                     }

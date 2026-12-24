@@ -119,12 +119,65 @@ impl Default for MapBackground {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MapStyle {
+    #[serde(default)]
+    pub brightness: f32,
+    #[serde(default = "default_one_f32")]
+    pub contrast: f32,
+    #[serde(default = "default_one_f32")]
+    pub saturation: f32,
+    #[serde(default)]
+    pub sepia: f32,
+    #[serde(default = "default_tint_color")]
+    pub tint_color: [u8; 4],
+    #[serde(default)]
+    pub tint_strength: f32,
+    #[serde(default)]
+    pub paper_grain: f32,
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+fn default_tint_color() -> [u8; 4] {
+    [229, 160, 77, 255]
+}
+
+impl Default for MapStyle {
+    fn default() -> Self {
+        Self {
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            sepia: 0.0,
+            tint_color: default_tint_color(),
+            tint_strength: 0.0,
+            paper_grain: 0.0,
+        }
+    }
+}
+
+impl MapStyle {
+    pub fn is_identity(&self) -> bool {
+        self.brightness.abs() < 1e-4
+            && (self.contrast - 1.0).abs() < 1e-4
+            && (self.saturation - 1.0).abs() < 1e-4
+            && self.sepia.abs() < 1e-4
+            && self.tint_strength.abs() < 1e-4
+            && self.paper_grain.abs() < 1e-4
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
     pub cache_limit_mb: u64,
     pub draft_preview: bool,
     #[serde(default)]
     pub default_background: MapBackground,
+    #[serde(default)]
+    pub map_style: MapStyle,
 }
 
 impl Default for ProjectSettings {
@@ -134,6 +187,7 @@ impl Default for ProjectSettings {
             cache_limit_mb: 2048,
             draft_preview: false,
             default_background: MapBackground::default(),
+            map_style: MapStyle::default(),
         }
     }
 }

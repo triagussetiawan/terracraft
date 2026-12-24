@@ -1188,6 +1188,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
     let mut bg_cache = BackgroundCache::default();
     let mut assets = AnchorAssets::new();
     let background = scene.effective_background(&project.settings);
+    let map_style = &project.settings.map_style;
 
     render_tiles_pass(
         &mut pixmap,
@@ -1197,6 +1198,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         None,
         false,
         background,
+        map_style,
         &mut bg_cache,
     );
     render_vector_layers(&mut pixmap, &cam, scene, local_t);

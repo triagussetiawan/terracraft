@@ -163,6 +163,37 @@ fn scene_effective_background_inherits_default_and_respects_override() {
 }
 
 #[test]
+fn legacy_project_without_map_style_deserializes_to_identity_default() {
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "meta": {
+            "title": "Legacy Style Test",
+            "aspect": "9:16",
+            "width": 1080,
+            "height": 1920,
+            "fps": 30
+        },
+        "settings": {
+            "basemap_id": "esri_world_imagery",
+            "cache_limit_mb": 2048,
+            "draft_preview": false
+        },
+        "scenes": []
+    }"#;
+
+    let project: Project = serde_json::from_str(legacy_json).expect("legacy project deserializes");
+    assert_eq!(project.settings.map_style, tc_core::project::MapStyle::default());
+    assert!(project.settings.map_style.is_identity());
+    assert!((project.settings.map_style.brightness - 0.0).abs() < 1e-6);
+    assert!((project.settings.map_style.contrast - 1.0).abs() < 1e-6);
+    assert!((project.settings.map_style.saturation - 1.0).abs() < 1e-6);
+    assert!((project.settings.map_style.sepia - 0.0).abs() < 1e-6);
+    assert_eq!(project.settings.map_style.tint_color, [229, 160, 77, 255]);
+    assert!((project.settings.map_style.tint_strength - 0.0).abs() < 1e-6);
+    assert!((project.settings.map_style.paper_grain - 0.0).abs() < 1e-6);
+}
+
+#[test]
 fn legacy_polygon_style_without_island_filter_fields_deserializes_with_defaults() {
     let legacy_layer_json = r#"{
         "type": "polygon",
