@@ -701,6 +701,8 @@ impl TerraCraftApp {
                                         orientation: OrientationMode::Billboard,
                                         ref_zoom: Some(self.current_camera().zoom),
                                         scale_with_zoom: false,
+                                        show_shadow: false,
+                                        show_stem: false,
                                     },
                                     color: [125, 225, 255, 255],
                                     radius_px: 10.0,
@@ -1159,6 +1161,8 @@ impl eframe::App for TerraCraftApp {
                             orientation: base_anchor.orientation,
                             ref_zoom: base_anchor.ref_zoom,
                             scale_with_zoom: base_anchor.scale_with_zoom,
+                            show_shadow: base_anchor.show_shadow,
+                            show_stem: base_anchor.show_stem,
                         }
                     } else {
                         *base_anchor
@@ -1599,6 +1603,8 @@ impl eframe::App for TerraCraftApp {
                                         orientation: base_anchor.orientation,
                                         ref_zoom: base_anchor.ref_zoom,
                                         scale_with_zoom: base_anchor.scale_with_zoom,
+                                        show_shadow: base_anchor.show_shadow,
+                                        show_stem: base_anchor.show_stem,
                                     }
                                 } else {
                                     *base_anchor
@@ -2070,6 +2076,8 @@ mod tests {
                         orientation: OrientationMode::Billboard,
                         ref_zoom: None,
                         scale_with_zoom: false,
+                        show_shadow: false,
+                        show_stem: false,
                     },
                     style: tc_core::project::TextStyle::default(),
                 },

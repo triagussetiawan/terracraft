@@ -36,6 +36,47 @@ pub fn evaluate_layer_keyframe(keyframes: &[LayerKeyframe], t: f64) -> Option<La
     Some(last.clone())
 }
 
+/// Evaluate automatic per-layer entrance/exit multipliers `(opacity_mul, scale_mul)` at `time_s`.
+///
+/// - `opacity_mul`: linear ramp `0.0 -> 1.0` over `[in_s, in_s + fade_in_s]` and `1.0 -> 0.0`
+///   over `[out_s - fade_out_s, out_s]` (multiplied when overlapping, clamped `0.0..=1.0`).
+/// - `scale_mul`: when `pop_in_s > 0.0` and `time_s < in_s + pop_in_s`, evaluates cubic
+///   ease-out-back overshoot (`c1 = 1.70158`, `c3 = c1 + 1.0`) mapping `u ∈ [0, 1]` from
+///   `0.0 -> ~1.10 -> 1.0`; else `1.0`.
+pub fn evaluate_layer_entrance(
+    in_s: f64,
+    out_s: f64,
+    fade_in_s: f64,
+    fade_out_s: f64,
+    pop_in_s: f64,
+    time_s: f64,
+) -> (f32, f32) {
+    let fade_in = if fade_in_s > 1e-6 {
+        ((time_s - in_s) / fade_in_s).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let fade_out = if fade_out_s > 1e-6 {
+        ((out_s - time_s) / fade_out_s).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let opacity_mul = (fade_in * fade_out).clamp(0.0, 1.0) as f32;
+
+    let scale_mul = if pop_in_s > 1e-6 && time_s < in_s + pop_in_s {
+        let u = ((time_s - in_s) / pop_in_s).clamp(0.0, 1.0);
+        let c1 = 1.70158_f64;
+        let c3 = c1 + 1.0;
+        let t = u - 1.0;
+        let v = 1.0 + c3 * t * t * t + c1 * t * t;
+        v.max(0.0) as f32
+    } else {
+        1.0
+    };
+
+    (opacity_mul, scale_mul)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AnchorScreenTransform {
     pub screen_pos: Vec2,
@@ -155,6 +196,26 @@ pub fn project_anchor(
         OrientationMode::FlatOnMap => -(cam.bearing as f32).to_radians(),
         OrientationMode::FollowPath => {
             path_heading_rad.unwrap_or(0.0) as f32 - (cam.bearing as f32).to_radians()
+        }
+        OrientationMode::Standing3D => {
+            let p_top = p + Vec3::Z * (64.0 * res_scale as f32);
+            if let Some((p_top_screen, _)) = project_world_point(vp, p_top, width, height) {
+                let v = p_top_screen - screen_pos;
+                if v.length_squared() > 1e-4 && v.is_finite() {
+                    // Measure angle relative to straight screen-up `(0, -1)` so standing layers
+                    // lean naturally with 3D perspective and camera roll.
+                    let angle = v.x.atan2(-v.y);
+                    if angle.is_finite() {
+                        angle
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            }
         }
     };
 

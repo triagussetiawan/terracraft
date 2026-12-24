@@ -778,6 +778,8 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
                 orientation,
                 ref_zoom,
                 scale_with_zoom,
+                show_shadow: false,
+                show_stem: false,
             },
             style,
         },
@@ -826,6 +828,8 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
                 orientation: OrientationMode::Billboard,
                 ref_zoom: None,
                 scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
             },
             color,
             radius_px,
@@ -972,6 +976,8 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
                 orientation,
                 ref_zoom,
                 scale_with_zoom,
+                show_shadow: false,
+                show_stem: false,
             },
             width_px,
             height_px,
@@ -988,6 +994,7 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
         OrientationMode::FlatOnMap => "flat_on_map",
         OrientationMode::Billboard => "billboard",
         OrientationMode::FollowPath => "follow_path",
+        OrientationMode::Standing3D => "standing_3d",
     };
 
     Ok(json!({

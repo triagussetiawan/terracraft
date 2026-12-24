@@ -315,6 +315,8 @@ pub enum OrientationMode {
     FlatOnMap,
     Billboard,
     FollowPath,
+    #[serde(rename = "standing_3d")]
+    Standing3D,
 }
 
 impl Default for OrientationMode {
@@ -337,6 +339,12 @@ pub struct Anchor {
     /// When true, element shrinks/grows proportionally as camera zooms out/in (like a layer glued to the map in AE).
     #[serde(default)]
     pub scale_with_zoom: bool,
+    /// When true, render a soft ground drop shadow on `z = 0`.
+    #[serde(default)]
+    pub show_shadow: bool,
+    /// When true and `height > 0.5`, render a vertical elevation stem line down to `z = 0`.
+    #[serde(default)]
+    pub show_stem: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -374,6 +382,12 @@ pub struct Layer {
     pub in_s: f64,
     pub out_s: f64,
     #[serde(default)]
+    pub fade_in_s: f64,
+    #[serde(default)]
+    pub fade_out_s: f64,
+    #[serde(default)]
+    pub pop_in_s: f64,
+    #[serde(default)]
     pub keyframes: Vec<LayerKeyframe>,
     pub kind: LayerKind,
 }
@@ -389,6 +403,9 @@ impl Layer {
             parent_id: None,
             in_s: 0.0,
             out_s,
+            fade_in_s: 0.0,
+            fade_out_s: 0.0,
+            pop_in_s: 0.0,
             keyframes: Vec::new(),
             kind,
         }

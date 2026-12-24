@@ -1,5 +1,6 @@
 use tc_anim::anchor::{
-    camera_view_proj, lonlat_to_local_world_scaled, project_world_point, viewport_scale,
+    camera_view_proj, evaluate_layer_entrance, lonlat_to_local_world_scaled, project_world_point,
+    viewport_scale,
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{LayerKind, PolygonStyle, RouteStyle, Scene};
@@ -18,6 +19,17 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scen
         {
             continue;
         }
+        let (opacity_mul, _) = evaluate_layer_entrance(
+            layer.in_s,
+            layer.out_s,
+            layer.fade_in_s,
+            layer.fade_out_s,
+            layer.pop_in_s,
+            time_s,
+        );
+        if opacity_mul <= 0.001 {
+            continue;
+        }
         match &layer.kind {
             LayerKind::Polygon {
                 rings,
@@ -26,7 +38,7 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scen
                 ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
-                draw_polygon_layer(pixmap, cam, vp, rings, style, progress);
+                draw_polygon_layer(pixmap, cam, vp, rings, style, progress, opacity_mul);
             }
             LayerKind::Route {
                 points,
@@ -36,7 +48,16 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, scene: &Scen
                 ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
-                draw_route_layer(pixmap, cam, vp, points, style, progress, *curved_arc);
+                draw_route_layer(
+                    pixmap,
+                    cam,
+                    vp,
+                    points,
+                    style,
+                    progress,
+                    *curved_arc,
+                    opacity_mul,
+                );
             }
             _ => {}
         }
@@ -155,7 +176,11 @@ fn draw_polygon_layer(
     rings: &[Vec<[f64; 2]>],
     style: &PolygonStyle,
     progress: f32,
+    opacity_mul: f32,
 ) {
+    if opacity_mul <= 0.001 {
+        return;
+    }
     let filtered = filter_polygon_rings(rings, style);
     if filtered.is_empty() {
         return;
@@ -192,7 +217,7 @@ fn draw_polygon_layer(
             pb.close();
         }
         if let Some(mask_path) = pb.finish() {
-            let alpha = (style.dim_outside.clamp(0.0, 1.0) * 255.0) as u8;
+            let alpha = (style.dim_outside.clamp(0.0, 1.0) * 255.0 * opacity_mul) as u8;
             let mut paint = Paint::default();
             paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
             paint.anti_alias = true;
@@ -212,7 +237,7 @@ fn draw_polygon_layer(
         }
         if let Some(path) = pb.finish() {
             let mut paint = Paint::default();
-            let fill_a = ((style.fill[3] as f32) * progress) as u8;
+            let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
             paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
             paint.anti_alias = true;
             pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
@@ -237,7 +262,12 @@ fn draw_polygon_layer(
 
         if style.glow > 0.5 {
             let mut g_paint = Paint::default();
-            g_paint.set_color(Color::from_rgba8(style.stroke[0], style.stroke[1], style.stroke[2], 64));
+            g_paint.set_color(Color::from_rgba8(
+                style.stroke[0],
+                style.stroke[1],
+                style.stroke[2],
+                (64.0 * opacity_mul) as u8,
+            ));
             g_paint.anti_alias = true;
             let g_stroke = Stroke {
                 width: stroke_w + glow_w * 1.4,
@@ -253,7 +283,7 @@ fn draw_polygon_layer(
             style.stroke[0],
             style.stroke[1],
             style.stroke[2],
-            style.stroke[3],
+            ((style.stroke[3] as f32) * opacity_mul) as u8,
         ));
         paint.anti_alias = true;
         let stroke = Stroke {
@@ -266,6 +296,7 @@ fn draw_polygon_layer(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_route_layer(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -274,8 +305,9 @@ fn draw_route_layer(
     style: &RouteStyle,
     progress: f32,
     curved_arc: bool,
+    opacity_mul: f32,
 ) {
-    if points.len() < 2 || progress <= 0.001 {
+    if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
         return;
     }
     let w = pixmap.width() as f32;
@@ -315,7 +347,7 @@ fn draw_route_layer(
         style.color[0],
         style.color[1],
         style.color[2],
-        style.color[3],
+        ((style.color[3] as f32) * opacity_mul) as u8,
     ));
     paint.anti_alias = true;
     let dash = if style.dashed {

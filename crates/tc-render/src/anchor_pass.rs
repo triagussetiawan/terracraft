@@ -3,11 +3,17 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, sample_path_at, viewport_scale};
+use tc_anim::anchor::{
+    camera_view_proj, evaluate_layer_entrance, evaluate_layer_keyframe,
+    lonlat_to_local_world_scaled, project_anchor, project_world_point, sample_path_at,
+    viewport_scale,
+};
 use tc_anim::camera::CameraState;
-use tc_core::project::{Anchor, Layer, LayerKind, Scene, TextStyle};
+use tc_core::project::{Anchor, Layer, LayerKind, OrientationMode, Scene, TextStyle};
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, Transform};
+use tiny_skia::{
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+};
 
 pub struct AnchorAssets {
     font: Option<FontArc>,
@@ -74,6 +80,7 @@ pub fn render_anchor_layers(
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
+    let vp = camera_view_proj(cam, w, h);
     let layers = &scene.layers;
 
     for layer in layers {
@@ -81,10 +88,26 @@ pub fn render_anchor_layers(
         {
             continue;
         }
+        let (opacity_mul, pop_scale) = evaluate_layer_entrance(
+            layer.in_s,
+            layer.out_s,
+            layer.fade_in_s,
+            layer.fade_out_s,
+            layer.pop_in_s,
+            time_s,
+        );
+        if opacity_mul <= 0.001 {
+            continue;
+        }
         let parent_delta = resolve_parent_delta(layer, layers, time_s);
         let kf = evaluate_layer_keyframe(&layer.keyframes, time_s);
         let kf_scale = kf.as_ref().map(|k| k.scale.max(0.05)).unwrap_or(1.0);
         let kf_alpha = kf.as_ref().map(|k| k.opacity.clamp(0.0, 1.0)).unwrap_or(1.0);
+        let eff_opacity = (kf_alpha * opacity_mul).clamp(0.0, 1.0);
+        if eff_opacity <= 0.001 {
+            continue;
+        }
+        let eff_scale_mul = kf_scale * pop_scale;
         let override_anchor = |base: &Anchor| -> Anchor {
             if let Some(ref k) = kf {
                 Anchor {
@@ -94,6 +117,8 @@ pub fn render_anchor_layers(
                     orientation: base.orientation,
                     ref_zoom: base.ref_zoom,
                     scale_with_zoom: base.scale_with_zoom,
+                    show_shadow: base.show_shadow,
+                    show_stem: base.show_stem,
                 }
             } else {
                 *base
@@ -125,25 +150,65 @@ pub fn render_anchor_layers(
                 let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let s = tx.scale * kf_scale * zs * rs;
+                    let s = tx.scale * eff_scale_mul * zs * rs;
                     let r = (*radius_px * s).clamp(2.0, 256.0 * rs);
+                    draw_shadow_and_stem(
+                        pixmap,
+                        cam,
+                        vp,
+                        &eff,
+                        (r * 1.15).max(5.0 * rs),
+                        eff_opacity,
+                        w,
+                        h,
+                        rs,
+                    );
+                    let (pin_cx, pin_cy) = if eff.orientation == OrientationMode::Standing3D {
+                        let squash = standing_pitch_squash(cam.pitch);
+                        let lift = r * squash + 2.0 * rs;
+                        (
+                            tx.screen_pos.x + lift * tx.rotation_rad.sin(),
+                            tx.screen_pos.y - lift * tx.rotation_rad.cos(),
+                        )
+                    } else {
+                        (tx.screen_pos.x, tx.screen_pos.y)
+                    };
                     let mut col = *color;
-                    col[3] = (col[3] as f32 * kf_alpha) as u8;
-                    draw_pin(pixmap, tx.screen_pos.x, tx.screen_pos.y, r, col);
+                    col[3] = (col[3] as f32 * eff_opacity) as u8;
+                    draw_pin(pixmap, pin_cx, pin_cy, r, col, eff_opacity);
                     if !label.is_empty() && s > 0.08 * rs {
                         let style = TextStyle {
-                            color: [255, 255, 255, (255.0 * kf_alpha) as u8],
+                            color: [255, 255, 255, (255.0 * eff_opacity) as u8],
                             font_size: (24.0 * s).clamp(4.0, 320.0 * rs),
-                            stroke_color: [0, 0, 0, (220.0 * kf_alpha) as u8],
+                            stroke_color: [0, 0, 0, (220.0 * eff_opacity) as u8],
                             stroke_width: 3.0 * rs,
                         };
-                        draw_text(
+                        let (lbl_x, lbl_y, lbl_rot, lbl_squash) =
+                            if eff.orientation == OrientationMode::Standing3D {
+                                let gap = r + 6.0 * s.min(1.5 * rs);
+                                (
+                                    pin_cx + gap * tx.rotation_rad.sin(),
+                                    pin_cy - gap * tx.rotation_rad.cos(),
+                                    tx.rotation_rad,
+                                    standing_pitch_squash(cam.pitch),
+                                )
+                            } else {
+                                (
+                                    pin_cx,
+                                    pin_cy - r - 6.0 * s.min(1.5 * rs),
+                                    0.0,
+                                    1.0,
+                                )
+                            };
+                        draw_text_transformed(
                             pixmap,
                             assets.font.as_ref(),
                             label,
-                            tx.screen_pos.x,
-                            tx.screen_pos.y - r - 6.0 * s.min(1.5 * rs),
+                            lbl_x,
+                            lbl_y,
                             &style,
+                            lbl_rot,
+                            lbl_squash,
                         );
                     }
                 }
@@ -156,7 +221,7 @@ pub fn render_anchor_layers(
                 let eff = apply_delta(override_anchor(anchor));
                 let zs = zoom_scale(&eff);
                 if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
-                    let fs = style.font_size * tx.scale * kf_scale * zs * rs;
+                    let fs = style.font_size * tx.scale * eff_scale_mul * zs * rs;
                     // Real 3D fly-through feel: hide smoothly when zoomed too far out
                     // or when camera flies right through/past the floating label
                     let max_fs = 1200.0 * rs;
@@ -167,17 +232,33 @@ pub fn render_anchor_layers(
                         } else {
                             1.0
                         };
+                        let alpha_mul = eff_opacity * near_fade;
+                        let shadow_rx = (fs * text.chars().count().max(2) as f32 * 0.24)
+                            .clamp(10.0 * rs, 180.0 * rs);
+                        draw_shadow_and_stem(
+                            pixmap,
+                            cam,
+                            vp,
+                            &eff,
+                            shadow_rx,
+                            alpha_mul,
+                            w,
+                            h,
+                            rs,
+                        );
                         let mut c = style.color;
-                        c[3] = (c[3] as f32 * kf_alpha * near_fade) as u8;
+                        c[3] = (c[3] as f32 * alpha_mul) as u8;
                         let scaled = TextStyle {
                             color: c,
                             font_size: fs,
                             ..style.clone()
                         };
-                        let pitch_squash = if eff.orientation == tc_core::project::OrientationMode::FlatOnMap {
-                            (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
-                        } else {
-                            1.0
+                        let pitch_squash = match eff.orientation {
+                            OrientationMode::FlatOnMap => {
+                                (cam.pitch as f32).to_radians().cos().clamp(0.25, 1.0)
+                            }
+                            OrientationMode::Standing3D => standing_pitch_squash(cam.pitch),
+                            _ => 1.0,
                         };
                         draw_text_transformed(
                             pixmap,
@@ -208,21 +289,140 @@ pub fn render_anchor_layers(
                     project_anchor(cam, &effective_anchor, heading, w, h),
                     assets.load_image(path),
                 ) {
-                    let dw = (*width_px * tx.scale * kf_scale * zs * rs).max(1.0);
-                    let dh = (*height_px * tx.scale * kf_scale * zs * rs).max(1.0);
+                    let dw = (*width_px * tx.scale * eff_scale_mul * zs * rs).max(1.0);
+                    let dh = (*height_px * tx.scale * eff_scale_mul * zs * rs).max(1.0);
+                    draw_shadow_and_stem(
+                        pixmap,
+                        cam,
+                        vp,
+                        &effective_anchor,
+                        (dw * 0.45).clamp(8.0 * rs, 200.0 * rs),
+                        eff_opacity,
+                        w,
+                        h,
+                        rs,
+                    );
+                    let (cx, cy, draw_h) = if effective_anchor.orientation == OrientationMode::Standing3D {
+                        let dh_eff = (dh * standing_pitch_squash(cam.pitch)).max(1.0);
+                        // Position bottom-center at `tx.screen_pos` so standing image rests on ground/stem.
+                        let cx = tx.screen_pos.x + dh_eff * 0.5 * tx.rotation_rad.sin();
+                        let cy = tx.screen_pos.y - dh_eff * 0.5 * tx.rotation_rad.cos();
+                        (cx, cy, dh_eff)
+                    } else {
+                        (tx.screen_pos.x, tx.screen_pos.y, dh)
+                    };
                     blit_image_rotated(
                         pixmap,
                         &img,
-                        tx.screen_pos.x,
-                        tx.screen_pos.y,
+                        cx,
+                        cy,
                         dw,
-                        dh,
+                        draw_h,
                         tx.rotation_rad,
+                        eff_opacity,
                     );
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn standing_pitch_squash(pitch_deg: f64) -> f32 {
+    let p = pitch_deg.max(0.0) as f32;
+    if p >= 25.0 {
+        1.0
+    } else {
+        0.30 + 0.70 * (p / 25.0).clamp(0.0, 1.0)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_shadow_and_stem(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    vp: glam::Mat4,
+    anchor: &Anchor,
+    base_shadow_rx: f32,
+    opacity: f32,
+    w: f32,
+    h: f32,
+    rs: f32,
+) {
+    if (!anchor.show_shadow && !(anchor.show_stem && anchor.height > 0.5)) || opacity <= 0.001 {
+        return;
+    }
+    let ground_world =
+        lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, 0.0, rs as f64);
+    let Some((ground_pos, _)) = project_world_point(vp, ground_world, w, h) else {
+        return;
+    };
+
+    if anchor.show_shadow {
+        let height_factor = (1.0 - (anchor.height.max(0.0) as f32 / 600.0).min(0.45)).clamp(0.55, 1.0);
+        let rx = (base_shadow_rx * height_factor).max(3.0 * rs);
+        let ry = (rx * (cam.pitch as f32).to_radians().cos().max(0.22)).max(1.5 * rs);
+        let shadow_alpha = (105.0 * opacity * (0.7 + 0.3 * height_factor)).clamp(0.0, 255.0) as u8;
+        if shadow_alpha > 0 {
+            draw_ellipse(pixmap, ground_pos.x, ground_pos.y, rx, ry, [0, 0, 0, shadow_alpha]);
+        }
+    }
+
+    if anchor.show_stem && anchor.height > 0.5 {
+        let top_world =
+            lonlat_to_local_world_scaled(cam, anchor.lon, anchor.lat, anchor.height, rs as f64);
+        if let Some((top_pos, _)) = project_world_point(vp, top_world, w, h) {
+            let mut pb = PathBuilder::new();
+            pb.move_to(ground_pos.x, ground_pos.y);
+            pb.line_to(top_pos.x, top_pos.y);
+            if let Some(stem_path) = pb.finish() {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(
+                    255,
+                    255,
+                    255,
+                    (200.0 * opacity).clamp(0.0, 255.0) as u8,
+                ));
+                paint.anti_alias = true;
+                let stroke = Stroke {
+                    width: (1.5 * rs).max(1.0),
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&stem_path, &paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(ground_pos.x, ground_pos.y, (3.0 * rs).max(2.0)) {
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(
+                    255,
+                    255,
+                    255,
+                    (230.0 * opacity).clamp(0.0, 255.0) as u8,
+                ));
+                paint.anti_alias = true;
+                pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+}
+
+fn draw_ellipse(pixmap: &mut Pixmap, cx: f32, cy: f32, rx: f32, ry: f32, color: [u8; 4]) {
+    let k = 0.5522848_f32;
+    let ox = rx * k;
+    let oy = ry * k;
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - rx, cy);
+    pb.cubic_to(cx - rx, cy - oy, cx - ox, cy - ry, cx, cy - ry);
+    pb.cubic_to(cx + ox, cy - ry, cx + rx, cy - oy, cx + rx, cy);
+    pb.cubic_to(cx + rx, cy + oy, cx + ox, cy + ry, cx, cy + ry);
+    pb.cubic_to(cx - ox, cy + ry, cx - rx, cy + oy, cx - rx, cy);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
     }
 }
 
@@ -306,18 +506,28 @@ fn resolve_path_anchor(
     (*anchor, None)
 }
 
-fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4]) {
+fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4], opacity: f32) {
     // Soft outer halo
     if let Some(halo) = PathBuilder::from_circle(cx, cy, radius * 1.9) {
         let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(color[0], color[1], color[2], 70));
+        p.set_color(Color::from_rgba8(
+            color[0],
+            color[1],
+            color[2],
+            (70.0 * opacity).clamp(0.0, 255.0) as u8,
+        ));
         p.anti_alias = true;
         pixmap.fill_path(&halo, &p, FillRule::Winding, Transform::identity(), None);
     }
     // White ring
     if let Some(outer) = PathBuilder::from_circle(cx, cy, radius + 2.5) {
         let mut p = Paint::default();
-        p.set_color(Color::from_rgba8(255, 255, 255, 255));
+        p.set_color(Color::from_rgba8(
+            255,
+            255,
+            255,
+            (255.0 * opacity).clamp(0.0, 255.0) as u8,
+        ));
         p.anti_alias = true;
         pixmap.fill_path(&outer, &p, FillRule::Winding, Transform::identity(), None);
     }
@@ -328,17 +538,6 @@ fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4]) 
         p.anti_alias = true;
         pixmap.fill_path(&inner, &p, FillRule::Winding, Transform::identity(), None);
     }
-}
-
-fn draw_text(
-    pixmap: &mut Pixmap,
-    font: Option<&FontArc>,
-    text: &str,
-    cx: f32,
-    baseline_y: f32,
-    style: &TextStyle,
-) {
-    draw_text_transformed(pixmap, font, text, cx, baseline_y, style, 0.0, 1.0);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -395,6 +594,7 @@ fn draw_text_transformed(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blit_image_rotated(
     dst: &mut Pixmap,
     src: &RgbaImage,
@@ -403,7 +603,11 @@ fn blit_image_rotated(
     dw: f32,
     dh: f32,
     angle_rad: f32,
+    opacity: f32,
 ) {
+    if opacity <= 0.001 {
+        return;
+    }
     let w = dst.width() as i32;
     let h = dst.height() as i32;
     let half_diag = (dw * dw + dh * dh).sqrt() * 0.5;
@@ -429,7 +633,7 @@ fn blit_image_rotated(
                 continue;
             }
             let p = src.get_pixel((u * sw) as u32, (v * sh) as u32).0;
-            let a = p[3] as f32 / 255.0;
+            let a = (p[3] as f32 / 255.0) * opacity;
             if a <= 0.001 {
                 continue;
             }

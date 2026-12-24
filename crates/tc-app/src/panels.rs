@@ -269,6 +269,8 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 orientation: OrientationMode::Billboard,
                                 ref_zoom: Some(cam.zoom),
                                 scale_with_zoom: false,
+                                show_shadow: false,
+                                show_stem: false,
                             },
                             color: [255, 118, 128, 255],
                             radius_px: 10.0,
@@ -293,6 +295,8 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 orientation: OrientationMode::FlatOnMap,
                                 ref_zoom: Some(cam.zoom),
                                 scale_with_zoom: true,
+                                show_shadow: false,
+                                show_stem: false,
                             },
                             style: TextStyle::default(),
                         },
@@ -320,6 +324,8 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                     orientation: OrientationMode::FlatOnMap,
                                     ref_zoom: Some(cam.zoom),
                                     scale_with_zoom: true,
+                                    show_shadow: false,
+                                    show_stem: false,
                                 },
                                 width_px: 96.0,
                                 height_px: 96.0,
@@ -541,6 +547,8 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                                             orientation: OrientationMode::FlatOnMap,
                                             ref_zoom: Some(ref_z),
                                             scale_with_zoom: true,
+                                            show_shadow: false,
+                                            show_stem: false,
                                         },
                                         style: TextStyle::default(),
                                     },
@@ -899,6 +907,32 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
                         ui.add(egui::DragValue::new(&mut layer.out_s).speed(0.1).prefix("Out: "));
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Animation:");
+                        ui.add(
+                            egui::DragValue::new(&mut layer.fade_in_s)
+                                .speed(0.05)
+                                .range(0.0..=10.0)
+                                .prefix("Fade In: ")
+                                .suffix("s"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut layer.fade_out_s)
+                                .speed(0.05)
+                                .range(0.0..=10.0)
+                                .prefix("Fade Out: ")
+                                .suffix("s"),
+                        );
+                        if has_anchor {
+                            ui.add(
+                                egui::DragValue::new(&mut layer.pop_in_s)
+                                    .speed(0.05)
+                                    .range(0.0..=3.0)
+                                    .prefix("Pop-In: ")
+                                    .suffix("s"),
+                            );
+                        }
                     });
 
                     // Group assignment selector
@@ -1566,8 +1600,14 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
         ui.add(egui::DragValue::new(&mut anchor.lat).speed(0.05).prefix("Lat: "));
     });
     ui.add(egui::DragValue::new(&mut anchor.height).speed(1.0).prefix("Height: "));
+    let orient_label = match anchor.orientation {
+        OrientationMode::Billboard => "Billboard",
+        OrientationMode::FlatOnMap => "Flat on Map",
+        OrientationMode::FollowPath => "Follow Path",
+        OrientationMode::Standing3D => "Standing 3D",
+    };
     egui::ComboBox::from_id_salt("orient_combo")
-        .selected_text(format!("{:?}", anchor.orientation))
+        .selected_text(orient_label)
         .show_ui(ui, |ui| {
             ui.selectable_value(&mut anchor.orientation, OrientationMode::Billboard, "Billboard");
             ui.selectable_value(
@@ -1580,7 +1620,18 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
                 OrientationMode::FollowPath,
                 "Follow Path",
             );
+            ui.selectable_value(
+                &mut anchor.orientation,
+                OrientationMode::Standing3D,
+                "Standing 3D",
+            );
         });
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut anchor.show_shadow, "Ground Shadow")
+            .on_hover_text("Draw a soft drop shadow flat on the ground plane (z = 0)");
+        ui.checkbox(&mut anchor.show_stem, "Elevation Line")
+            .on_hover_text("Draw a vertical stem line down to the map when Height > 0");
+    });
     ui.checkbox(&mut anchor.scale_with_zoom, "Scale with Zoom (stick to map)")
         .on_hover_text("Shrinks when zooming out and grows when zooming in like After Effects");
     if anchor.scale_with_zoom {
@@ -1784,6 +1835,8 @@ mod tests {
             orientation: OrientationMode::Billboard,
             ref_zoom: None,
             scale_with_zoom: false,
+            show_shadow: false,
+            show_stem: false,
         };
 
         assert_eq!(apply_image_follow_route(&mut path_id, &mut anchor, None), None);

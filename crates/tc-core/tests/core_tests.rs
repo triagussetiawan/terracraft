@@ -351,6 +351,8 @@ fn scene_effective_visibility_and_lock_respect_group_overrides() {
                 orientation: OrientationMode::Billboard,
                 ref_zoom: None,
                 scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
             },
             style: TextStyle::default(),
         },
@@ -397,6 +399,8 @@ fn would_create_parent_cycle_catches_self_and_indirect_cycles() {
                     orientation: OrientationMode::Billboard,
                     ref_zoom: None,
                     scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
@@ -425,4 +429,43 @@ fn would_create_parent_cycle_catches_self_and_indirect_cycles() {
     assert!(!scene.would_create_parent_cycle(&did, &cid));
     assert!(!scene.would_create_parent_cycle(&bid, &did));
     assert!(!scene.would_create_parent_cycle(&aid, &did));
+}
+
+#[test]
+fn legacy_layer_and_anchor_without_3d_01_fields_deserialize_to_defaults() {
+    let json = r#"{
+        "id": "legacy-pin",
+        "name": "Old Pin",
+        "visible": true,
+        "in_s": 0.0,
+        "out_s": 5.0,
+        "kind": {
+            "type": "pin",
+            "label": "Jakarta",
+            "anchor": {
+                "lon": 106.8,
+                "lat": -6.2,
+                "height": 0.0,
+                "orientation": "billboard"
+            },
+            "color": [255, 100, 100, 255],
+            "radius_px": 10.0
+        }
+    }"#;
+    let layer: Layer = serde_json::from_str(json).expect("legacy layer deserialize");
+    assert_eq!(layer.fade_in_s, 0.0);
+    assert_eq!(layer.fade_out_s, 0.0);
+    assert_eq!(layer.pop_in_s, 0.0);
+    let anchor = layer.anchor().expect("pin anchor");
+    assert!(!anchor.show_shadow);
+    assert!(!anchor.show_stem);
+}
+
+#[test]
+fn orientation_mode_standing_3d_serde_round_trip() {
+    let mode = OrientationMode::Standing3D;
+    let json = serde_json::to_string(&mode).expect("serialize Standing3D");
+    assert_eq!(json, "\"standing_3d\"");
+    let decoded: OrientationMode = serde_json::from_str(&json).expect("deserialize standing_3d");
+    assert_eq!(decoded, OrientationMode::Standing3D);
 }

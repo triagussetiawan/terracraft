@@ -7,7 +7,7 @@ use tc_core::project::{
     OrientationMode, PolygonStyle, RouteStyle, Scene, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
-use tc_render::anchor_pass::resolve_parent_delta;
+use tc_render::anchor_pass::{render_anchor_layers, resolve_parent_delta, AnchorAssets};
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
@@ -623,6 +623,8 @@ fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
                 orientation: OrientationMode::Billboard,
                 ref_zoom: None,
                 scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
             },
             width_px: 32.0,
             height_px: 32.0,
@@ -659,6 +661,8 @@ fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
                 orientation: OrientationMode::Billboard,
                 ref_zoom: None,
                 scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
             },
             style: TextStyle::default(),
         },
@@ -695,6 +699,8 @@ fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
                 orientation: OrientationMode::FollowPath,
                 ref_zoom: None,
                 scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
             },
             width_px: 32.0,
             height_px: 32.0,
@@ -720,4 +726,80 @@ fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
     let cyc_layers = vec![cyc_a, cyc_b];
     let (clon, clat, ch) = resolve_parent_delta(&cyc_layers[0], &cyc_layers, 5.0);
     assert_eq!((clon, clat, ch), (0.0, 0.0, 0.0));
+}
+
+#[test]
+fn vector_fade_in_skips_at_start_and_scales_alpha_midway() {
+    let (mut scene, cam) = make_scene_with_box(0.5);
+    scene.layers[0].in_s = 1.0;
+    scene.layers[0].out_s = 10.0;
+    scene.layers[0].fade_in_s = 2.0;
+
+    let mut start_pm = Pixmap::new(160, 120).expect("pixmap");
+    render_vector_layers(&mut start_pm, &cam, &scene, 1.0);
+    assert!(start_pm.data().iter().all(|&b| b == 0));
+
+    let mut mid_pm = Pixmap::new(160, 120).expect("pixmap");
+    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0);
+    let mut full_pm = Pixmap::new(160, 120).expect("pixmap");
+    render_vector_layers(&mut full_pm, &cam, &scene, 5.0);
+
+    let mid_sum: u64 = mid_pm.data().iter().map(|&b| b as u64).sum();
+    let full_sum: u64 = full_pm.data().iter().map(|&b| b as u64).sum();
+    assert!(mid_sum > 0 && mid_sum < full_sum);
+}
+
+#[test]
+fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
+    let mut scene = Scene::default_indonesia("3D Pin");
+    scene.layers.push(Layer::new(
+        "Elevated Pin",
+        10.0,
+        LayerKind::Pin {
+            label: "".into(),
+            anchor: Anchor {
+                lon: 114.5,
+                lat: 0.0,
+                height: 80.0,
+                orientation: OrientationMode::Standing3D,
+                ref_zoom: None,
+                scale_with_zoom: false,
+                show_shadow: true,
+                show_stem: true,
+            },
+            color: [255, 80, 80, 255],
+            radius_px: 8.0,
+        },
+    ));
+    scene.layers[0].fade_in_s = 2.0;
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 45.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let mut assets = AnchorAssets::new();
+
+    let mut zero_pm = Pixmap::new(200, 200).expect("pixmap");
+    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets);
+    assert!(zero_pm.data().iter().all(|&b| b == 0));
+
+    let mut full_pm = Pixmap::new(200, 200).expect("pixmap");
+    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets);
+    assert!(full_pm.data().iter().any(|&b| b > 200));
+
+    // Compare against no-shadow/no-stem to confirm shadow & stem draw extra pixels.
+    let mut plain_scene = scene.clone();
+    if let Some(a) = plain_scene.layers[0].anchor_mut() {
+        a.show_shadow = false;
+        a.show_stem = false;
+    }
+    let mut plain_pm = Pixmap::new(200, 200).expect("pixmap");
+    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets);
+    let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
+    let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
 }
