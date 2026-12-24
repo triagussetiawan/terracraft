@@ -355,6 +355,8 @@ mod tests {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         });
         project.audio_tracks.push(AudioTrack {
             id: "a1".into(),

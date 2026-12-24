@@ -38,6 +38,8 @@ fn camera_interp_wraps_across_antimeridian_and_bearing_350_to_10() {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         },
         CameraKeyframe {
             t: 2.0,
@@ -49,6 +51,8 @@ fn camera_interp_wraps_across_antimeridian_and_bearing_350_to_10() {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         },
     ];
     let mid = evaluate_camera(&kfs, 1.0);
@@ -69,6 +73,8 @@ fn smooth_fly_to_zooms_out_at_midpoint_for_distant_targets() {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::SmoothFlyTo,
+            projection: None,
+            projection_blend_s: 0.5,
         },
         CameraKeyframe {
             t: 4.0,
@@ -80,6 +86,8 @@ fn smooth_fly_to_zooms_out_at_midpoint_for_distant_targets() {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::SmoothFlyTo,
+            projection: None,
+            projection_blend_s: 0.5,
         },
     ];
     let mid = evaluate_camera(&kfs, 2.0);
@@ -239,6 +247,8 @@ fn evaluate_scene_camera_tracks_follow_path_image_at_midpoint_preserving_zoom_an
             roll: 1.5,
             fov: 48.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         },
         CameraKeyframe {
             t: 10.0,
@@ -250,6 +260,8 @@ fn evaluate_scene_camera_tracks_follow_path_image_at_midpoint_preserving_zoom_an
             roll: 3.5,
             fov: 52.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         },
     ];
 
@@ -413,6 +425,8 @@ fn evaluate_scene_camera_blends_across_antimeridian() {
         roll: 0.0,
         fov: 45.0,
         ease: EasingKind::Linear,
+        projection: None,
+        projection_blend_s: 0.5,
     }];
     let pin = Layer::new(
         "Target",
@@ -438,4 +452,107 @@ fn evaluate_scene_camera_blends_across_antimeridian() {
 
     let cam = evaluate_scene_camera(&scene, 0.2); // smoothstep(0.5) = 0.5
     assert!(cam.lon.abs() > 179.5, "expected wrap near +-180, got {}", cam.lon);
+}
+
+#[test]
+fn evaluate_projection_handles_sticky_carry_instant_cut_and_smoothstep_crossfade() {
+    use tc_anim::camera::{evaluate_projection, ProjectionBlend};
+    use tc_core::project::ProjectionMode;
+
+    let kf = |t: f64, projection: Option<ProjectionMode>, projection_blend_s: f64| CameraKeyframe {
+        t,
+        lon: 110.0,
+        lat: 0.0,
+        zoom: 4.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+        ease: EasingKind::Linear,
+        projection,
+        projection_blend_s,
+    };
+
+    // Empty keyframes -> default projection
+    assert_eq!(
+        evaluate_projection(&[], ProjectionMode::Globe, 1.0),
+        ProjectionBlend::single(ProjectionMode::Globe)
+    );
+
+    // Sticky carry-forward: Globe -> None (stays Globe) -> Mercator (0.5s blend)
+    let kfs = vec![
+        kf(0.0, Some(ProjectionMode::Globe), 0.5),
+        kf(2.0, None, 0.5),
+        kf(5.0, Some(ProjectionMode::Mercator), 1.0),
+    ];
+
+    assert_eq!(
+        evaluate_projection(&kfs, ProjectionMode::Mercator, 0.0),
+        ProjectionBlend::single(ProjectionMode::Globe)
+    );
+    assert_eq!(
+        evaluate_projection(&kfs, ProjectionMode::Mercator, 2.5),
+        ProjectionBlend::single(ProjectionMode::Globe)
+    );
+    assert_eq!(
+        evaluate_projection(&kfs, ProjectionMode::Mercator, 4.0),
+        ProjectionBlend::single(ProjectionMode::Globe)
+    );
+
+    // Midpoint of [4.0, 5.0] is 4.5 -> smoothstep(0.5) = 0.5
+    let mid = evaluate_projection(&kfs, ProjectionMode::Mercator, 4.5);
+    assert_eq!(mid.from, ProjectionMode::Globe);
+    assert_eq!(mid.to, ProjectionMode::Mercator);
+    assert!((mid.blend - 0.5).abs() < 1e-6);
+    assert_eq!(mid.dominant(), ProjectionMode::Mercator);
+    assert!(mid.is_blending());
+
+    // Early transition uses from as dominant
+    let early = evaluate_projection(&kfs, ProjectionMode::Mercator, 4.2);
+    assert_eq!(early.from, ProjectionMode::Globe);
+    assert_eq!(early.to, ProjectionMode::Mercator);
+    assert!(early.blend > 0.0 && early.blend < 0.5);
+    assert_eq!(early.dominant(), ProjectionMode::Globe);
+
+    // At and after target keyframe -> single Mercator pass
+    assert_eq!(
+        evaluate_projection(&kfs, ProjectionMode::Mercator, 5.0),
+        ProjectionBlend::single(ProjectionMode::Mercator)
+    );
+    assert_eq!(
+        evaluate_projection(&kfs, ProjectionMode::Mercator, 8.0),
+        ProjectionBlend::single(ProjectionMode::Mercator)
+    );
+
+    // Instant cut when blend_s == 0.0
+    let cut_kfs = vec![
+        kf(0.0, None, 0.5),
+        kf(3.0, Some(ProjectionMode::Globe), 0.0),
+    ];
+    assert_eq!(
+        evaluate_projection(&cut_kfs, ProjectionMode::Mercator, 2.999),
+        ProjectionBlend::single(ProjectionMode::Mercator)
+    );
+    assert_eq!(
+        evaluate_projection(&cut_kfs, ProjectionMode::Mercator, 3.0),
+        ProjectionBlend::single(ProjectionMode::Globe)
+    );
+
+    // Unsorted keyframes still evaluate chronologically
+    let unsorted = vec![
+        kf(5.0, Some(ProjectionMode::Mercator), 0.5),
+        kf(0.0, Some(ProjectionMode::Globe), 0.5),
+    ];
+    let umid = evaluate_projection(&unsorted, ProjectionMode::Mercator, 4.75);
+    assert_eq!(umid.from, ProjectionMode::Globe);
+    assert_eq!(umid.to, ProjectionMode::Mercator);
+    assert!((umid.blend - 0.5).abs() < 1e-6);
+
+    // Clamp blend_s to segment duration
+    let short_seg = vec![
+        kf(0.0, Some(ProjectionMode::Globe), 0.5),
+        kf(0.4, Some(ProjectionMode::Mercator), 3.0),
+    ];
+    let smid = evaluate_projection(&short_seg, ProjectionMode::Mercator, 0.2);
+    assert!((smid.blend - 0.5).abs() < 1e-6);
 }

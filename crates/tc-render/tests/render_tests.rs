@@ -89,7 +89,7 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             &[],
             &SubtitleStyle::default(),
             0.0,
-            ProjectionMode::Mercator,
+            tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             cfg,
         )
@@ -132,7 +132,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             &[],
             &SubtitleStyle::default(),
             0.0,
-            ProjectionMode::Mercator,
+            tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             cfg,
         )
@@ -154,7 +154,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             &[],
             &SubtitleStyle::default(),
             0.0,
-            ProjectionMode::Mercator,
+            tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             cfg,
         )
@@ -1409,4 +1409,132 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
     render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe);
     let fc = px_rgb(&pm_front, w / 2, h / 2);
     assert!(fc[0] > 200 && fc[1] < 80, "front pin must render red at center, got {fc:?}");
+}
+
+#[test]
+fn blend_pixmaps_rgba_interpolates_accurately_at_0_half_and_1() {
+    use tc_render::scene::blend_pixmaps_rgba;
+
+    let mut dst = Pixmap::new(4, 4).expect("dst");
+    let mut src = Pixmap::new(4, 4).expect("src");
+    for px in dst.data_mut().chunks_exact_mut(4) {
+        px.copy_from_slice(&[20, 40, 200, 255]);
+    }
+    for px in src.data_mut().chunks_exact_mut(4) {
+        px.copy_from_slice(&[220, 140, 0, 255]);
+    }
+
+    let mut out0 = dst.clone();
+    blend_pixmaps_rgba(&mut out0, &src, 0.0);
+    assert_eq!(&out0.data()[0..4], &[20, 40, 200, 255]);
+
+    let mut out_mid = dst.clone();
+    blend_pixmaps_rgba(&mut out_mid, &src, 0.5);
+    assert_eq!(&out_mid.data()[0..4], &[120, 90, 100, 255]);
+
+    let mut out1 = dst.clone();
+    blend_pixmaps_rgba(&mut out1, &src, 1.0);
+    assert_eq!(&out1.data()[0..4], &[220, 140, 0, 255]);
+}
+
+#[test]
+fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
+    use tc_anim::camera::ProjectionBlend;
+    use tc_render::scene::CpuFrameRenderer;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let tiles = TileManager::new(DiskTileCache::new(dir.path().to_path_buf(), 1024 * 1024), 1);
+    let mut renderer = CpuFrameRenderer::new();
+    let (scene, mut cam) = make_scene_with_box(0.0);
+    cam.zoom = 1.5; // wide view so Globe curvature vs Mercator flat box differ visibly at corners
+    let cfg = RenderConfig {
+        width: 128,
+        height: 128,
+        draft: false,
+    };
+    let bg = MapBackground {
+        mode: BackgroundMode::Solid,
+        color_top: [20, 30, 45, 255],
+        color_bottom: [20, 30, 45, 255],
+        image_path: None,
+        edge_fade: 0.0,
+    };
+    let atmo = GlobeAtmosphere::default();
+
+    let pm_flat = renderer.compose_pixmap(
+        &scene,
+        0.0,
+        &cam,
+        basemap_by_id("carto_dark"),
+        &tiles,
+        None,
+        &bg,
+        &MapStyle::default(),
+        &PostFxSettings::default(),
+        0,
+        &[],
+        &SubtitleStyle::default(),
+        0.0,
+        ProjectionBlend::single(ProjectionMode::Mercator),
+        &atmo,
+        cfg,
+    );
+    let pm_globe = renderer.compose_pixmap(
+        &scene,
+        0.0,
+        &cam,
+        basemap_by_id("carto_dark"),
+        &tiles,
+        None,
+        &bg,
+        &MapStyle::default(),
+        &PostFxSettings::default(),
+        0,
+        &[],
+        &SubtitleStyle::default(),
+        0.0,
+        ProjectionBlend::single(ProjectionMode::Globe),
+        &atmo,
+        cfg,
+    );
+    let pm_mid = renderer.compose_pixmap(
+        &scene,
+        0.0,
+        &cam,
+        basemap_by_id("carto_dark"),
+        &tiles,
+        None,
+        &bg,
+        &MapStyle::default(),
+        &PostFxSettings::default(),
+        0,
+        &[],
+        &SubtitleStyle::default(),
+        0.0,
+        ProjectionBlend {
+            from: ProjectionMode::Mercator,
+            to: ProjectionMode::Globe,
+            blend: 0.5,
+        },
+        &atmo,
+        cfg,
+    );
+
+    // Find a pixel where Flat and Globe differ and verify midpoint is the average of the two.
+    let mut found_diff = false;
+    for i in (0..pm_flat.data().len()).step_by(4) {
+        let fr = pm_flat.data()[i] as i32;
+        let gr = pm_globe.data()[i] as i32;
+        if (fr - gr).abs() > 30 {
+            let mr = pm_mid.data()[i] as i32;
+            let expected = (fr + gr) / 2;
+            assert!(
+                (mr - expected).abs() <= 1,
+                "expected blended red ~{expected} between {fr} and {gr}, got {mr}"
+            );
+            found_diff = true;
+            break;
+        }
+    }
+    assert!(found_diff, "expected at least one pixel differing between Mercator and Globe");
 }

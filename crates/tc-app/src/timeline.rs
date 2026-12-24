@@ -968,9 +968,14 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let mut kf_sort_needed = false;
                     let mut any_kf_drag_active = false;
                     for i in 0..kf_len {
-                        let (kf_t, kf_ease) = {
+                        let (kf_t, kf_ease, kf_proj) = {
                             let kf = &app.active_scene().camera_keyframes[i];
-                            (kf.t, kf.ease)
+                            (kf.t, kf.ease, kf.projection)
+                        };
+                        let proj_tag = match kf_proj {
+                            Some(tc_core::project::ProjectionMode::Globe) => " · Globe",
+                            Some(tc_core::project::ProjectionMode::Mercator) => " · Flat",
+                            None => "",
                         };
                         let kx = time_to_x(kf_t);
                         let is_dragging_this =
@@ -989,7 +994,12 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 ui.make_persistent_id(("cam_kf", i)),
                                 Sense::click_and_drag(),
                             )
-                            .on_hover_text(format!("t = {:.2}s · {}", kf_t, easing_label(kf_ease)));
+                            .on_hover_text(format!(
+                                "t = {:.2}s · {}{}",
+                                kf_t,
+                                easing_label(kf_ease),
+                                proj_tag
+                            ));
 
                         if resp.hovered() {
                             ctx.set_cursor_icon(egui::CursorIcon::Grab);

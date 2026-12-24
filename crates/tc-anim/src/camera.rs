@@ -1,6 +1,6 @@
 use crate::anchor::resolve_layer_world_anchor;
 use crate::easing::eval_easing;
-use tc_core::project::{CameraKeyframe, EasingKind, Scene};
+use tc_core::project::{CameraKeyframe, EasingKind, ProjectionMode, Scene};
 use tc_geo::projection::{lonlat_to_mercator, shortest_lon_delta, wrap_lon, MAX_MERCATOR_LAT};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,6 +112,107 @@ fn kf_to_state(k: &CameraKeyframe) -> CameraState {
 fn smoothstep01(x: f64) -> f64 {
     let t = x.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProjectionBlend {
+    pub from: ProjectionMode,
+    pub to: ProjectionMode,
+    pub blend: f32,
+}
+
+impl ProjectionBlend {
+    pub fn single(mode: ProjectionMode) -> Self {
+        Self {
+            from: mode,
+            to: mode,
+            blend: 0.0,
+        }
+    }
+
+    pub fn dominant(self) -> ProjectionMode {
+        if self.blend >= 0.5 {
+            self.to
+        } else {
+            self.from
+        }
+    }
+
+    pub fn is_blending(self) -> bool {
+        self.from != self.to && self.blend > 1e-4 && self.blend < 1.0 - 1e-4
+    }
+}
+
+/// Evaluate active projection mode and crossfade blend factor at `t` using sticky
+/// carry-forward semantics across `keyframes` sorted by time.
+pub fn evaluate_projection(
+    keyframes: &[CameraKeyframe],
+    default_projection: ProjectionMode,
+    t: f64,
+) -> ProjectionBlend {
+    if keyframes.is_empty() {
+        return ProjectionBlend::single(default_projection);
+    }
+
+    let mut sorted: Vec<&CameraKeyframe> = keyframes.iter().collect();
+    sorted.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut resolved = Vec::with_capacity(sorted.len());
+    let mut cur = default_projection;
+    for k in &sorted {
+        if let Some(p) = k.projection {
+            cur = p;
+        }
+        resolved.push(cur);
+    }
+
+    if t <= sorted[0].t || sorted.len() == 1 {
+        return ProjectionBlend::single(resolved[0]);
+    }
+    let last_idx = sorted.len() - 1;
+    if t >= sorted[last_idx].t {
+        return ProjectionBlend::single(resolved[last_idx]);
+    }
+
+    let mut idx = 0;
+    for i in 0..last_idx {
+        if t >= sorted[i].t && t <= sorted[i + 1].t {
+            idx = i;
+            break;
+        }
+    }
+
+    let a = sorted[idx];
+    let b = sorted[idx + 1];
+    let p_a = resolved[idx];
+    let p_b = resolved[idx + 1];
+
+    if p_a == p_b {
+        return ProjectionBlend::single(p_a);
+    }
+
+    let blend_s = b.projection_blend_s.clamp(0.0, (b.t - a.t).max(0.0));
+    if blend_s <= 1e-6 {
+        return if t < b.t {
+            ProjectionBlend::single(p_a)
+        } else {
+            ProjectionBlend::single(p_b)
+        };
+    }
+
+    let start = b.t - blend_s;
+    if t <= start {
+        ProjectionBlend::single(p_a)
+    } else if t >= b.t {
+        ProjectionBlend::single(p_b)
+    } else {
+        let blend = smoothstep01((t - start) / blend_s) as f32;
+        ProjectionBlend {
+            from: p_a,
+            to: p_b,
+            blend,
+        }
+    }
 }
 
 /// Evaluate the effective camera for `scene` at time `t`, including dynamic `Auto-Follow Target`

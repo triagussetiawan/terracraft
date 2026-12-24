@@ -1062,3 +1062,98 @@ fn set_project_settings_supports_globe_projection_atmosphere_and_renders_png() {
     let png_bytes = std::fs::read(&png_path).expect("globe PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn add_camera_keyframe_per_keyframe_projection_roundtrips_and_renders_crossfade() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("glb02_proj.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "title": "GLB-02 MCP", "aspect": "9:16" }),
+    );
+    assert!(!is_err);
+
+    // KF at 0.0 inherits mercator, KF at 2.0 switches to globe with 0.4s blend
+    let (is_err, _) = call_tool(
+        &ctx,
+        2,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 0.0,
+            "lon": 114.5,
+            "lat": -2.0,
+            "zoom": 1.5,
+            "projection": "inherit"
+        }),
+    );
+    assert!(!is_err);
+
+    let (is_err, kf_res) = call_tool(
+        &ctx,
+        3,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 2.0,
+            "lon": 114.5,
+            "lat": -2.0,
+            "zoom": 1.5,
+            "projection": "globe",
+            "projection_blend_s": 0.4
+        }),
+    );
+    assert!(!is_err, "add_camera_keyframe failed: {kf_res}");
+    assert_eq!(kf_res["projection"], "globe");
+    assert_eq!(kf_res["projection_blend_s"], 0.4);
+
+    // Invalid projection returns structured error
+    let (is_err, _) = call_tool(
+        &ctx,
+        4,
+        "add_camera_keyframe",
+        json!({
+            "path": proj_str,
+            "t": 4.0,
+            "lon": 114.5,
+            "lat": -2.0,
+            "zoom": 1.5,
+            "projection": "bogus"
+        }),
+    );
+    assert!(is_err);
+
+    // Summary surfaces overridden projection on KF at t=2.0
+    let (is_err, summary) = call_tool(&ctx, 5, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err);
+    let kfs = summary["scenes"][0]["camera_keyframes"].as_array().unwrap();
+    let kf_at_0 = kfs.iter().find(|k| (k["t"].as_f64().unwrap() - 0.0).abs() < 1e-6).unwrap();
+    let kf_at_2 = kfs.iter().find(|k| (k["t"].as_f64().unwrap() - 2.0).abs() < 1e-6).unwrap();
+    assert!(kf_at_0.get("projection").is_none(), "inherited KF should omit projection");
+    assert_eq!(kf_at_2["projection"], "globe");
+    assert!((kf_at_2["projection_blend_s"].as_f64().unwrap() - 0.4).abs() < 1e-6);
+
+    // Render mid-transition frame at t = 1.8 (midpoint of [1.6, 2.0])
+    let png_path = tmp.path().join("crossfade_mid.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        6,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 1.8,
+            "output_png": png_path.to_string_lossy(),
+            "width": 160,
+            "height": 160,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "mid-transition render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("crossfade PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

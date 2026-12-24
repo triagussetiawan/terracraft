@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
-use tc_anim::camera::evaluate_scene_camera;
+use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
@@ -18,6 +18,7 @@ use tc_geo::formats::GeoGeometry;
 use tc_geo::historical::{HistoricalClient, HistoricalEra, HISTORICAL_ERAS};
 use tc_geo::search::SearchClient;
 use tc_render::anchor_pass::{render_anchor_layers, AnchorAssets};
+use tc_render::scene::blend_pixmaps_rgba;
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
 use tc_render::vector_pass::render_vector_layers;
 use tc_tiles::basemap::basemap_by_id;
@@ -197,6 +198,16 @@ pub fn tool_definitions() -> Value {
                     "ease": {
                         "type": "string",
                         "enum": ["linear", "ease_in", "ease_out", "ease_in_out", "smooth_fly_to"]
+                    },
+                    "projection": {
+                        "type": "string",
+                        "enum": ["inherit", "mercator", "globe"],
+                        "description": "Optional per-keyframe projection override (default: inherit)."
+                    },
+                    "projection_blend_s": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Crossfade duration in seconds into this keyframe's projection (default: 0.5; 0.0 = instant cut)."
                     }
                 },
                 "required": ["path", "t", "lon", "lat", "zoom"],
@@ -1021,6 +1032,22 @@ fn tool_add_camera_keyframe(args: &Value) -> Result<Value, String> {
         }
     };
 
+    let projection = match opt_str(args, "projection") {
+        None | Some("inherit") => None,
+        Some("mercator") => Some(ProjectionMode::Mercator),
+        Some("globe") => Some(ProjectionMode::Globe),
+        Some(other) => {
+            return Err(format!(
+                "Invalid projection '{other}': expected inherit, mercator, or globe"
+            ))
+        }
+    };
+    let projection_blend_s = match opt_f64(args, "projection_blend_s")? {
+        Some(v) if v < 0.0 => return Err("Parameter 'projection_blend_s' must be >= 0".into()),
+        Some(v) => v,
+        None => 0.5,
+    };
+
     let mut project = load_existing(&path)?;
     let scene = ensure_first_scene_mut(&mut project);
     scene.camera_keyframes.retain(|k| (k.t - t).abs() > 0.03);
@@ -1034,6 +1061,8 @@ fn tool_add_camera_keyframe(args: &Value) -> Result<Value, String> {
         roll,
         fov,
         ease,
+        projection,
+        projection_blend_s,
     });
     scene
         .camera_keyframes
@@ -1051,6 +1080,8 @@ fn tool_add_camera_keyframe(args: &Value) -> Result<Value, String> {
         "bearing": bearing,
         "roll": roll,
         "fov": fov,
+        "projection": projection,
+        "projection_blend_s": projection_blend_s,
         "keyframe_count": count
     }))
 }
@@ -1955,21 +1986,25 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
 
     let (scene, local_t) = scene_at_time(&project, t);
     let cam = evaluate_scene_camera(scene, local_t);
+    let pb = evaluate_projection(&scene.camera_keyframes, project.settings.projection, local_t);
     let basemap = basemap_by_id(&project.settings.basemap_id);
 
     if fetch_online {
-        let frustum = frustum_for_camera(
-            &cam,
-            w,
-            h,
-            basemap.max_zoom,
-            project.settings.projection,
-        );
         let mut needed: HashSet<TileCoord> = HashSet::new();
+        let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.from);
         for coord in visible_tiles_for_frustum(&frustum) {
             needed.insert(coord);
             for parent in parent_tiles(coord, 2) {
                 needed.insert(parent);
+            }
+        }
+        if pb.is_blending() {
+            let frustum_to = frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.to);
+            for coord in visible_tiles_for_frustum(&frustum_to) {
+                needed.insert(coord);
+                for parent in parent_tiles(coord, 2) {
+                    needed.insert(parent);
+                }
             }
         }
         let mut unique: Vec<TileCoord> = needed.into_iter().collect();
@@ -1984,32 +2019,88 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         ));
     }
 
-    // Mirrors SceneRenderer::compose_pixmap directly using tc-render's public CPU passes
+    // Mirrors CpuFrameRenderer::compose_pixmap directly using tc-render's public CPU passes
     // so headless environments without a GPU driver can still inspect rendered frames.
     let mut pixmap = Pixmap::new(w, h).ok_or_else(|| "Failed to allocate render pixmap".to_string())?;
     let mut bg_cache = BackgroundCache::default();
     let mut assets = AnchorAssets::new();
     let background = scene.effective_background(&project.settings);
     let map_style = &project.settings.map_style;
-    let projection = project.settings.projection;
     let atmosphere = &project.settings.globe_atmosphere;
+    let a = pb.blend.clamp(0.0, 1.0);
 
-    render_tiles_pass(
-        &mut pixmap,
-        &cam,
-        basemap,
-        &ctx.tiles,
-        None,
-        false,
-        background,
-        map_style,
-        projection,
-        atmosphere,
-        &mut bg_cache,
-    );
+    if pb.from == pb.to || a <= 1e-4 {
+        let mode = pb.from;
+        render_tiles_pass(
+            &mut pixmap,
+            &cam,
+            basemap,
+            &ctx.tiles,
+            None,
+            false,
+            background,
+            map_style,
+            mode,
+            atmosphere,
+            &mut bg_cache,
+        );
+        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode);
+        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, mode);
+    } else if a >= 1.0 - 1e-4 {
+        let mode = pb.to;
+        render_tiles_pass(
+            &mut pixmap,
+            &cam,
+            basemap,
+            &ctx.tiles,
+            None,
+            false,
+            background,
+            map_style,
+            mode,
+            atmosphere,
+            &mut bg_cache,
+        );
+        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode);
+        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, mode);
+    } else {
+        render_tiles_pass(
+            &mut pixmap,
+            &cam,
+            basemap,
+            &ctx.tiles,
+            None,
+            false,
+            background,
+            map_style,
+            pb.from,
+            atmosphere,
+            &mut bg_cache,
+        );
+        render_vector_layers(&mut pixmap, &cam, scene, local_t, pb.from);
+        render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, pb.from);
+
+        let mut pixmap_to =
+            Pixmap::new(w, h).ok_or_else(|| "Failed to allocate render pixmap".to_string())?;
+        render_tiles_pass(
+            &mut pixmap_to,
+            &cam,
+            basemap,
+            &ctx.tiles,
+            None,
+            false,
+            background,
+            map_style,
+            pb.to,
+            atmosphere,
+            &mut bg_cache,
+        );
+        render_vector_layers(&mut pixmap_to, &cam, scene, local_t, pb.to);
+        render_anchor_layers(&mut pixmap_to, &cam, scene, local_t, &mut assets, pb.to);
+
+        blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
+    }
     let frame_seed = (t.max(0.0) * project.meta.fps.max(1) as f64).round() as u32;
-    render_vector_layers(&mut pixmap, &cam, scene, local_t, projection);
-    render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets, projection);
     tc_render::postfx_pass::render_vignette_and_grain_pass(
         &mut pixmap,
         &project.settings.post_fx,

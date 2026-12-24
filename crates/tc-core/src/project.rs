@@ -373,6 +373,8 @@ impl Scene {
                     roll: 0.0,
                     fov: 45.0,
                     ease: EasingKind::SmoothFlyTo,
+                    projection: None,
+                    projection_blend_s: default_projection_blend_s(),
                 },
                 CameraKeyframe {
                     t: 6.0,
@@ -384,6 +386,8 @@ impl Scene {
                     roll: 0.0,
                     fov: 45.0,
                     ease: EasingKind::EaseInOut,
+                    projection: None,
+                    projection_blend_s: default_projection_blend_s(),
                 },
             ],
             camera_follow_layer_id: None,
@@ -457,6 +461,10 @@ impl Default for SceneTransition {
     }
 }
 
+pub fn default_projection_blend_s() -> f64 {
+    0.5
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CameraKeyframe {
     pub t: f64,
@@ -468,6 +476,10 @@ pub struct CameraKeyframe {
     pub roll: f64,
     pub fov: f64,
     pub ease: EasingKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projection: Option<ProjectionMode>,
+    #[serde(default = "default_projection_blend_s")]
+    pub projection_blend_s: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -1093,5 +1105,30 @@ mod tests {
         assert!(!roundtrip.settings.globe_atmosphere.enabled);
         assert_eq!(roundtrip.settings.globe_atmosphere.color, [120, 180, 255, 255]);
         assert!((roundtrip.settings.globe_atmosphere.intensity - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_camera_keyframe_projection_defaults_and_roundtrips() {
+        let mut project = Project::default_portrait("Legacy Cam Proj");
+        let mut val = serde_json::to_value(&project).unwrap();
+        let kf = val["scenes"][0]["camera_keyframes"][0]
+            .as_object_mut()
+            .unwrap();
+        kf.remove("projection");
+        kf.remove("projection_blend_s");
+
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        let parsed_kf = parsed.scenes[0].camera_keyframes[0];
+        assert_eq!(parsed_kf.projection, None);
+        assert!((parsed_kf.projection_blend_s - 0.5).abs() < 1e-9);
+        assert_eq!(parsed.settings.projection, ProjectionMode::Mercator);
+
+        project.scenes[0].camera_keyframes[0].projection = Some(ProjectionMode::Globe);
+        project.scenes[0].camera_keyframes[0].projection_blend_s = 0.0;
+        let json = serde_json::to_string(&project).unwrap();
+        let roundtrip: Project = serde_json::from_str(&json).unwrap();
+        let rt_kf = roundtrip.scenes[0].camera_keyframes[0];
+        assert_eq!(rt_kf.projection, Some(ProjectionMode::Globe));
+        assert!((rt_kf.projection_blend_s - 0.0).abs() < 1e-9);
     }
 }

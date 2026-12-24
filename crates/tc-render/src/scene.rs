@@ -4,10 +4,10 @@ use crate::postfx_pass::{render_vignette_and_grain_pass, render_watermark_pass};
 use crate::subtitle_pass::render_subtitles_pass;
 use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
-use tc_anim::camera::CameraState;
+use rayon::prelude::*;
+use tc_anim::camera::{CameraState, ProjectionBlend};
 use tc_core::project::{
-    GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, ProjectionMode, Scene, SubtitleCue,
-    SubtitleStyle,
+    GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, Scene, SubtitleCue, SubtitleStyle,
 };
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
@@ -41,6 +41,31 @@ fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     return textureSample(frame_tex, frame_samp, uv);
 }
 "#;
+
+/// Linearly blend `src` over `dst` in-place using Rayon across RGBA bytes.
+/// Safe for premultiplied RGBA pixmaps returned by `tiny_skia`.
+pub fn blend_pixmaps_rgba(dst: &mut Pixmap, src: &Pixmap, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 1e-6 {
+        return;
+    }
+    let dst_data = dst.data_mut();
+    let src_data = src.data();
+    let len = dst_data.len().min(src_data.len());
+    if a >= 1.0 - 1e-6 {
+        dst_data[..len].copy_from_slice(&src_data[..len]);
+        return;
+    }
+    let inv = 1.0 - a;
+    dst_data[..len]
+        .par_chunks_mut(4096)
+        .zip(src_data[..len].par_chunks(4096))
+        .for_each(|(dc, sc)| {
+            for (d, s) in dc.iter_mut().zip(sc.iter()) {
+                *d = (*d as f32 * inv + *s as f32 * a).round().clamp(0.0, 255.0) as u8;
+            }
+        });
+}
 
 pub struct CpuFrameRenderer {
     assets: AnchorAssets,
@@ -77,26 +102,98 @@ impl CpuFrameRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
-        projection: ProjectionMode,
+        projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Pixmap {
-        let mut pixmap = Pixmap::new(cfg.width.max(1), cfg.height.max(1)).expect("pixmap");
-        render_tiles_pass(
-            &mut pixmap,
-            cam,
-            basemap,
-            tiles,
-            rt,
-            cfg.draft,
-            background,
-            map_style,
-            projection,
-            atmosphere,
-            &mut self.bg_cache,
-        );
-        render_vector_layers(&mut pixmap, cam, scene, time_s, projection);
-        render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, projection);
+        let w = cfg.width.max(1);
+        let h = cfg.height.max(1);
+        let mut pixmap = Pixmap::new(w, h).expect("pixmap");
+        let a = projection.blend.clamp(0.0, 1.0);
+        if projection.from == projection.to || a <= 1e-4 {
+            let mode = projection.from;
+            render_tiles_pass(
+                &mut pixmap,
+                cam,
+                basemap,
+                tiles,
+                rt,
+                cfg.draft,
+                background,
+                map_style,
+                mode,
+                atmosphere,
+                &mut self.bg_cache,
+            );
+            render_vector_layers(&mut pixmap, cam, scene, time_s, mode);
+            render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, mode);
+        } else if a >= 1.0 - 1e-4 {
+            let mode = projection.to;
+            render_tiles_pass(
+                &mut pixmap,
+                cam,
+                basemap,
+                tiles,
+                rt,
+                cfg.draft,
+                background,
+                map_style,
+                mode,
+                atmosphere,
+                &mut self.bg_cache,
+            );
+            render_vector_layers(&mut pixmap, cam, scene, time_s, mode);
+            render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets, mode);
+        } else {
+            render_tiles_pass(
+                &mut pixmap,
+                cam,
+                basemap,
+                tiles,
+                rt,
+                cfg.draft,
+                background,
+                map_style,
+                projection.from,
+                atmosphere,
+                &mut self.bg_cache,
+            );
+            render_vector_layers(&mut pixmap, cam, scene, time_s, projection.from);
+            render_anchor_layers(
+                &mut pixmap,
+                cam,
+                scene,
+                time_s,
+                &mut self.assets,
+                projection.from,
+            );
+
+            let mut pixmap_to = Pixmap::new(w, h).expect("pixmap_to");
+            render_tiles_pass(
+                &mut pixmap_to,
+                cam,
+                basemap,
+                tiles,
+                rt,
+                cfg.draft,
+                background,
+                map_style,
+                projection.to,
+                atmosphere,
+                &mut self.bg_cache,
+            );
+            render_vector_layers(&mut pixmap_to, cam, scene, time_s, projection.to);
+            render_anchor_layers(
+                &mut pixmap_to,
+                cam,
+                scene,
+                time_s,
+                &mut self.assets,
+                projection.to,
+            );
+
+            blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
+        }
         render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
         render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
         render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
@@ -118,7 +215,7 @@ impl CpuFrameRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
-        projection: ProjectionMode,
+        projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Vec<u8> {
@@ -244,7 +341,7 @@ impl SceneRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
-        projection: ProjectionMode,
+        projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Pixmap {
@@ -373,7 +470,7 @@ impl SceneRenderer {
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
-        projection: ProjectionMode,
+        projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Result<Vec<u8>, RenderError> {

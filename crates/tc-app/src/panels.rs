@@ -2951,6 +2951,95 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         }
                     }
 
+                    let (common_proj, proj_combo_label) = common_camera_kf_projection(
+                        &app.active_scene().camera_keyframes,
+                        &app.selected_cam_kfs,
+                    );
+                    let first_override_blend = valid_sel
+                        .iter()
+                        .filter_map(|&i| app.active_scene().camera_keyframes.get(i))
+                        .find(|kf| kf.projection.is_some())
+                        .map(|kf| kf.projection_blend_s);
+                    let mut new_proj: Option<Option<ProjectionMode>> = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Projection:");
+                        egui::ComboBox::from_id_salt("cam_kf_projection_combo")
+                            .selected_text(proj_combo_label)
+                            .width(86.0)
+                            .show_ui(ui, |ui| {
+                                let options = [
+                                    (None, "Inherit"),
+                                    (Some(ProjectionMode::Mercator), "Flat"),
+                                    (Some(ProjectionMode::Globe), "3D Globe"),
+                                ];
+                                for (opt, label) in options {
+                                    let selected = common_proj == Some(opt);
+                                    if ui.selectable_label(selected, label).clicked()
+                                        && common_proj != Some(opt)
+                                    {
+                                        new_proj = Some(opt);
+                                    }
+                                }
+                            });
+                        if let Some(mut blend_s) = first_override_blend {
+                            ui.label("Blend (s):");
+                            let drag = ui
+                                .add(
+                                    egui::DragValue::new(&mut blend_s)
+                                        .range(0.0..=3.0)
+                                        .speed(0.05)
+                                        .fixed_decimals(2),
+                                )
+                                .on_hover_text("0.0s = instant cut");
+                            if drag.drag_started()
+                                && app.cam_kf_blend_drag_undo_snapshot.is_none()
+                            {
+                                app.cam_kf_blend_drag_undo_snapshot = Some(app.project.clone());
+                            }
+                            if drag.changed() {
+                                if !drag.dragged()
+                                    && app.cam_kf_blend_drag_undo_snapshot.is_none()
+                                {
+                                    let prev = app.project.clone();
+                                    let sel_set = app.selected_cam_kfs.clone();
+                                    if batch_apply_camera_kf_blend_s(
+                                        app.active_scene_mut(),
+                                        &sel_set,
+                                        blend_s,
+                                    ) {
+                                        app.record_snapshot(prev);
+                                    }
+                                } else {
+                                    let sel_set = app.selected_cam_kfs.clone();
+                                    batch_apply_camera_kf_blend_s(
+                                        app.active_scene_mut(),
+                                        &sel_set,
+                                        blend_s,
+                                    );
+                                }
+                            }
+                            if drag.drag_stopped() {
+                                if let Some(prev) = app.cam_kf_blend_drag_undo_snapshot.take() {
+                                    if prev.scenes != app.project.scenes {
+                                        app.record_snapshot(prev);
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    if let Some(proj) = new_proj {
+                        let prev = app.project.clone();
+                        let sel_set = app.selected_cam_kfs.clone();
+                        if batch_apply_camera_kf_projection(app.active_scene_mut(), &sel_set, proj)
+                        {
+                            app.record_snapshot(prev);
+                            app.status_msg = format!(
+                                "Keyframe projection set to {}",
+                                projection_override_label(proj)
+                            );
+                        }
+                    }
+
                     ui.add_space(6.0);
                     let current_pts = common_ease
                         .map(easing_to_bezier_points)
@@ -3068,6 +3157,66 @@ fn batch_apply_camera_kf_easing(
         if let Some(kf) = scene.camera_keyframes.get_mut(idx) {
             if kf.ease != ease {
                 kf.ease = ease;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn projection_override_label(proj: Option<ProjectionMode>) -> &'static str {
+    match proj {
+        None => "Inherit",
+        Some(ProjectionMode::Mercator) => "Flat",
+        Some(ProjectionMode::Globe) => "3D Globe",
+    }
+}
+
+pub(crate) fn common_camera_kf_projection(
+    keyframes: &[tc_core::project::CameraKeyframe],
+    selected: &std::collections::BTreeSet<usize>,
+) -> (Option<Option<ProjectionMode>>, &'static str) {
+    let mut iter = selected.iter().filter_map(|&idx| keyframes.get(idx));
+    let Some(first) = iter.next() else {
+        return (None, "None");
+    };
+    let common = first.projection;
+    for kf in iter {
+        if kf.projection != common {
+            return (None, "Mixed");
+        }
+    }
+    (Some(common), projection_override_label(common))
+}
+
+fn batch_apply_camera_kf_projection(
+    scene: &mut Scene,
+    selected: &std::collections::BTreeSet<usize>,
+    projection: Option<ProjectionMode>,
+) -> bool {
+    let mut changed = false;
+    for &idx in selected {
+        if let Some(kf) = scene.camera_keyframes.get_mut(idx) {
+            if kf.projection != projection {
+                kf.projection = projection;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn batch_apply_camera_kf_blend_s(
+    scene: &mut Scene,
+    selected: &std::collections::BTreeSet<usize>,
+    blend_s: f64,
+) -> bool {
+    let clamped = blend_s.clamp(0.0, 3.0);
+    let mut changed = false;
+    for &idx in selected {
+        if let Some(kf) = scene.camera_keyframes.get_mut(idx) {
+            if kf.projection.is_some() && (kf.projection_blend_s - clamped).abs() > 1e-6 {
+                kf.projection_blend_s = clamped;
                 changed = true;
             }
         }
@@ -3660,6 +3809,58 @@ mod tests {
         assert_eq!(
             common_camera_kf_easing(&scene.camera_keyframes, &sel),
             (Some(EasingKind::EaseInOut), "EaseInOut")
+        );
+    }
+
+    #[test]
+    fn batch_projection_override_and_mixed_detection() {
+        let mut scene = Scene::default_indonesia("Proj Test");
+        let base_kf = scene.camera_keyframes[0];
+        scene.camera_keyframes = vec![
+            tc_core::project::CameraKeyframe {
+                t: 0.0,
+                projection: Some(ProjectionMode::Globe),
+                projection_blend_s: 0.5,
+                ..base_kf
+            },
+            tc_core::project::CameraKeyframe {
+                t: 2.0,
+                projection: None,
+                projection_blend_s: 0.5,
+                ..base_kf
+            },
+            tc_core::project::CameraKeyframe {
+                t: 5.0,
+                projection: Some(ProjectionMode::Globe),
+                projection_blend_s: 0.5,
+                ..base_kf
+            },
+        ];
+
+        let mut sel = std::collections::BTreeSet::new();
+        sel.insert(0);
+        sel.insert(2);
+        assert_eq!(
+            common_camera_kf_projection(&scene.camera_keyframes, &sel),
+            (Some(Some(ProjectionMode::Globe)), "3D Globe")
+        );
+        sel.insert(1);
+        assert_eq!(
+            common_camera_kf_projection(&scene.camera_keyframes, &sel),
+            (None, "Mixed")
+        );
+        assert!(batch_apply_camera_kf_blend_s(&mut scene, &sel, 1.25));
+        assert!((scene.camera_keyframes[0].projection_blend_s - 1.25).abs() < 1e-6);
+        assert!((scene.camera_keyframes[1].projection_blend_s - 0.5).abs() < 1e-6);
+        assert!((scene.camera_keyframes[2].projection_blend_s - 1.25).abs() < 1e-6);
+        assert!(batch_apply_camera_kf_projection(
+            &mut scene,
+            &sel,
+            Some(ProjectionMode::Mercator)
+        ));
+        assert_eq!(
+            common_camera_kf_projection(&scene.camera_keyframes, &sel),
+            (Some(Some(ProjectionMode::Mercator)), "Flat")
         );
     }
 

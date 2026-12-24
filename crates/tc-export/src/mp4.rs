@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tc_anim::camera::evaluate_scene_camera;
+use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_audio::mix::mix_tracks_to_wav;
 use tc_core::project::{LayerKind, OrientationMode, Project, Scene};
 use tc_render::scene::{CpuFrameRenderer, RenderConfig};
@@ -149,17 +149,25 @@ pub async fn export_project_mp4(
             for f in 0..scene_frames {
                 let t = f as f64 / fps as f64;
                 let cam = evaluate_scene_camera(scene, t);
-                let frustum = frustum_for_camera(
-                    &cam,
-                    w,
-                    h,
-                    basemap.max_zoom,
+                let pb = evaluate_projection(
+                    &scene.camera_keyframes,
                     project.settings.projection,
+                    t,
                 );
+                let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.from);
                 for coord in visible_tiles_for_frustum(&frustum) {
                     needed.insert(coord);
                     for parent in parent_tiles(coord, 2) {
                         needed.insert(parent);
+                    }
+                }
+                if pb.is_blending() {
+                    let frustum_to = frustum_for_camera(&cam, w, h, basemap.max_zoom, pb.to);
+                    for coord in visible_tiles_for_frustum(&frustum_to) {
+                        needed.insert(coord);
+                        for parent in parent_tiles(coord, 2) {
+                            needed.insert(parent);
+                        }
                     }
                 }
             }
@@ -258,16 +266,25 @@ pub async fn export_project_mp4(
             let t = f as f64 / fps as f64;
             let global_t = scene_start_s + t;
             let cam = evaluate_scene_camera(scene, t);
+            let projection = evaluate_projection(
+                &scene.camera_keyframes,
+                project.settings.projection,
+                t,
+            );
 
             if settings.fetch_online_tiles {
-                let frustum = frustum_for_camera(
-                    &cam,
-                    w,
-                    h,
-                    basemap.max_zoom,
-                    project.settings.projection,
-                );
-                let coords = visible_tiles_for_frustum(&frustum);
+                let frustum = frustum_for_camera(&cam, w, h, basemap.max_zoom, projection.from);
+                let mut coords = visible_tiles_for_frustum(&frustum);
+                if projection.is_blending() {
+                    let frustum_to =
+                        frustum_for_camera(&cam, w, h, basemap.max_zoom, projection.to);
+                    let mut seen: HashSet<TileCoord> = coords.iter().copied().collect();
+                    for coord in visible_tiles_for_frustum(&frustum_to) {
+                        if seen.insert(coord) {
+                            coords.push(coord);
+                        }
+                    }
+                }
                 let _ = tiles
                     .ensure_tiles_for_view(basemap, &coords, settings.wait_for_tiles_timeout)
                     .await;
@@ -276,7 +293,6 @@ pub async fn export_project_mp4(
             let bg = scene.effective_background(&project.settings);
             let map_style = &project.settings.map_style;
             let post_fx = &project.settings.post_fx;
-            let projection = project.settings.projection;
             let atmosphere = &project.settings.globe_atmosphere;
             let frame_seed = global_frame as u32;
             let use_mb = post_fx.motion_blur_enabled && post_fx.motion_blur_samples >= 2;
@@ -294,6 +310,11 @@ pub async fn export_project_mp4(
                     let mut sub_frames = Vec::with_capacity(sample_ts.len());
                     for st in sample_ts {
                         let sub_cam = evaluate_scene_camera(scene, st);
+                        let sub_projection = evaluate_projection(
+                            &scene.camera_keyframes,
+                            project.settings.projection,
+                            st,
+                        );
                         let sub_global_t = scene_start_s + st;
                         let bytes = renderer.render_rgba_bytes(
                             scene,
@@ -308,7 +329,7 @@ pub async fn export_project_mp4(
                             &project.subtitles,
                             &project.subtitle_style,
                             sub_global_t,
-                            projection,
+                            sub_projection,
                             atmosphere,
                             cfg,
                         );
@@ -492,6 +513,8 @@ mod tests {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         }];
         s.layers.clear();
         s
@@ -515,6 +538,8 @@ mod tests {
             roll: 0.0,
             fov: 45.0,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         });
         assert!(frame_has_motion(&scene, ts[0], ts[3]));
 

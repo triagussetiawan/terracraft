@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor, project_anchor_globe};
-use tc_anim::camera::{evaluate_scene_camera, CameraState};
+use tc_anim::camera::{evaluate_projection, evaluate_scene_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::preset::{load_presets_from_dir, save_preset_to_dir, StylePreset};
 use tc_core::project::{
@@ -74,6 +74,7 @@ pub struct TerraCraftApp {
     pub kf_marquee_additive: bool,
     pub kf_marquee_base_sel: BTreeSet<usize>,
     pub graph_drag_undo_snapshot: Option<Project>,
+    pub cam_kf_blend_drag_undo_snapshot: Option<Project>,
     pub map_style_drag_undo_snapshot: Option<Project>,
     pub post_fx_drag_undo_snapshot: Option<Project>,
     pub globe_atmo_drag_undo_snapshot: Option<Project>,
@@ -195,6 +196,7 @@ impl TerraCraftApp {
             kf_marquee_additive: false,
             kf_marquee_base_sel: BTreeSet::new(),
             graph_drag_undo_snapshot: None,
+            cam_kf_blend_drag_undo_snapshot: None,
             map_style_drag_undo_snapshot: None,
             post_fx_drag_undo_snapshot: None,
             globe_atmo_drag_undo_snapshot: None,
@@ -1371,6 +1373,7 @@ impl eframe::App for TerraCraftApp {
                 && self.kf_drag_anchor_t.is_none()
                 && self.kf_marquee_start.is_none()
                 && self.graph_drag_undo_snapshot.is_none()
+                && self.cam_kf_blend_drag_undo_snapshot.is_none()
                 && self.subtitle_drag_undo_snapshot.is_none()
                 && !self.export.running
             {
@@ -1632,6 +1635,13 @@ impl eframe::App for TerraCraftApp {
             let mut pen_hover_target: Option<VertexDragTarget> = None;
             let mut pen_close_hover = false;
 
+            let projection_blend = evaluate_projection(
+                &self.active_scene().camera_keyframes,
+                self.project.settings.projection,
+                self.playhead_s,
+            );
+            let projection = projection_blend.dominant();
+
             // Compute screen-space anchored element hit-test helper
             let hit_test_anchors = |pos: egui::Pos2, app: &TerraCraftApp, cam: &CameraState| {
                 let scene_idx = app
@@ -1670,7 +1680,7 @@ impl eframe::App for TerraCraftApp {
                     eff.lon = wrap_lon(eff.lon + delta.0);
                     eff.lat += delta.1;
                     eff.height += delta.2;
-                    if let Some(tx) = if app.project.settings.projection == ProjectionMode::Globe {
+                    if let Some(tx) = if projection == ProjectionMode::Globe {
                         project_anchor_globe(cam, &eff, None, vw, vh)
                     } else {
                         project_anchor(cam, &eff, None, vw, vh)
@@ -1687,8 +1697,6 @@ impl eframe::App for TerraCraftApp {
                 }
                 hit.map(|(i, _)| i)
             };
-
-            let projection = self.project.settings.projection;
 
             // Scroll zoom + right/middle drag tilt/bearing always remain available.
             let orbit_zoom = handle_camera_orbit_and_zoom(ui, &response, &mut cam);
@@ -2070,7 +2078,7 @@ impl eframe::App for TerraCraftApp {
                 &self.project.subtitles,
                 &self.project.subtitle_style,
                 global_subtitle_t,
-                projection,
+                projection_blend,
                 atmosphere,
                 cfg,
             );
@@ -2350,6 +2358,8 @@ pub fn generate_orbit_keyframes(
             roll: start_cam.roll,
             fov: start_cam.fov,
             ease: EasingKind::Linear,
+            projection: None,
+            projection_blend_s: 0.5,
         });
     }
     out
@@ -2467,10 +2477,10 @@ pub fn upsert_camera_keyframe(
     t: f64,
     cam: CameraState,
 ) -> bool {
-    let existing_ease = keyframes
+    let existing = keyframes
         .iter()
         .find(|k| (k.t - t).abs() <= 0.03)
-        .map(|k| k.ease);
+        .copied();
     keyframes.retain(|k| (k.t - t).abs() > 0.03);
     keyframes.push(CameraKeyframe {
         t,
@@ -2481,10 +2491,12 @@ pub fn upsert_camera_keyframe(
         bearing: cam.bearing,
         roll: cam.roll,
         fov: cam.fov,
-        ease: existing_ease.unwrap_or(EasingKind::SmoothFlyTo),
+        ease: existing.map(|k| k.ease).unwrap_or(EasingKind::SmoothFlyTo),
+        projection: existing.and_then(|k| k.projection),
+        projection_blend_s: existing.map(|k| k.projection_blend_s).unwrap_or(0.5),
     });
     keyframes.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
-    existing_ease.is_some()
+    existing.is_some()
 }
 
 /// Insert or update a `LayerKeyframe` at `t` with `(lon, lat, height)`, preserving existing
@@ -2569,18 +2581,28 @@ pub fn collect_corridor_tiles(
     width: u32,
     height: u32,
     max_zoom: u8,
-    projection: ProjectionMode,
+    default_projection: ProjectionMode,
 ) -> Vec<TileCoord> {
     let dur = scene.duration_s.max(0.0);
     let max_step = (dur * 2.0).floor() as usize;
     let mut needed: HashSet<TileCoord> = HashSet::new();
     let mut sample_at = |t: f64| {
         let cam = evaluate_scene_camera(scene, t);
-        let frustum = frustum_for_camera(&cam, width, height, max_zoom, projection);
+        let pb = evaluate_projection(&scene.camera_keyframes, default_projection, t);
+        let frustum = frustum_for_camera(&cam, width, height, max_zoom, pb.from);
         for coord in visible_tiles_for_frustum(&frustum) {
             needed.insert(coord);
             for parent in parent_tiles(coord, 1) {
                 needed.insert(parent);
+            }
+        }
+        if pb.is_blending() {
+            let frustum_to = frustum_for_camera(&cam, width, height, max_zoom, pb.to);
+            for coord in visible_tiles_for_frustum(&frustum_to) {
+                needed.insert(coord);
+                for parent in parent_tiles(coord, 1) {
+                    needed.insert(parent);
+                }
             }
         }
     };
@@ -2732,6 +2754,8 @@ mod tests {
             roll: 0.0,
             fov: 50.0,
             ease,
+            projection: None,
+            projection_blend_s: 0.5,
         }
     }
 
