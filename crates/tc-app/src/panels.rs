@@ -171,6 +171,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
+    app.expanded_layers.clear();
     app.playhead_s = 0.0;
     app.playing = false;
     app.audio.stop();
@@ -371,9 +372,9 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
 pub fn draw_right_dock(app: &mut TerraCraftApp, ctx: &egui::Context) {
     egui::SidePanel::right("right_dock")
         .resizable(true)
-        .default_width(280.0)
-        .min_width(250.0)
-        .max_width(420.0)
+        .default_width(304.0)
+        .min_width(264.0)
+        .max_width(440.0)
         .frame(
             egui::Frame::NONE
                 .fill(theme::PANEL_FILL)
@@ -381,7 +382,16 @@ pub fn draw_right_dock(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 .inner_margin(Margin::symmetric(10, 8)),
         )
         .show(ctx, |ui| {
-            draw_map_and_search_section(app, ui);
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Map & Search")
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            )
+            .id_salt("map_and_search_header")
+            .default_open(true)
+            .show(ui, |ui| {
+                draw_map_and_search_section(app, ui);
+            });
             ui.add_space(6.0);
             ui.separator();
             ui.add_space(6.0);
@@ -390,12 +400,7 @@ pub fn draw_right_dock(app: &mut TerraCraftApp, ctx: &egui::Context) {
 }
 
 fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
-    ui.label(
-        egui::RichText::new("Map & Search")
-            .strong()
-            .color(theme::TEXT_PRIMARY),
-    );
-    ui.add_space(4.0);
+    ui.add_space(2.0);
 
     // Basemap + cache size + Clear
     ui.horizontal(|ui| {
@@ -823,15 +828,13 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
         .auto_shrink([false, false])
         .show(ui, |ui| match mode {
             PropertiesMode::Layer(idx) => {
-                let mut wants_layer_kf = false;
                 let mut wants_duplicate = false;
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut group_change: Option<Option<String>> = None;
-                let mut parent_change: Option<Option<String>> = None;
 
-                let (route_options, group_options, parent_options, cur_group_id, cur_parent_id, cur_has_anchor) = {
+                let (route_options, group_options, cur_group_id, cur_has_anchor, cur_layer_name, cur_layer_id) = {
                     let scene = app.active_scene();
                     let layer = &scene.layers[idx];
                     let routes: Vec<(String, String)> = scene
@@ -845,34 +848,21 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         .iter()
                         .map(|g| (g.id.clone(), g.name.clone()))
                         .collect();
-                    let parents: Vec<(String, String)> = scene
-                        .layers
-                        .iter()
-                        .filter(|cand| {
-                            cand.anchor().is_some()
-                                && !scene.would_create_parent_cycle(&layer.id, &cand.id)
-                        })
-                        .map(|cand| (cand.id.clone(), cand.name.clone()))
-                        .collect();
                     (
                         routes,
                         groups,
-                        parents,
                         layer.group_id.clone(),
-                        layer.parent_id.clone(),
                         layer.anchor().is_some(),
+                        layer.name.clone(),
+                        layer.id.clone(),
                     )
                 };
 
                 if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
                     let has_anchor = cur_has_anchor;
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Properties: Layer")
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
                             if ui
                                 .small_button("Camera")
                                 .on_hover_text("Switch to Camera properties")
@@ -881,235 +871,314 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                 wants_camera = true;
                             }
                             if ui
-                                .small_button("Duplicate")
+                                .small_button("Dup")
                                 .on_hover_text("Duplicate this layer (Ctrl+D)")
                                 .clicked()
                             {
                                 wants_duplicate = true;
                             }
-                            if has_anchor
-                                && ui
-                                    .small_button("+ KF")
-                                    .on_hover_text("Add position/height/scale keyframe")
-                                    .clicked()
-                            {
-                                wants_layer_kf = true;
-                            }
+                            let max_title_chars = ((ui.available_width() - 8.0).max(40.0) / 6.5) as usize;
+                            let title = format!(
+                                "Effect Controls: {}",
+                                truncate_chars(&cur_layer_name, max_title_chars.saturating_sub(17).max(6))
+                            );
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(title)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&cur_layer_name);
+                            });
                         });
                     });
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
-                    ui.add(
-                        egui::TextEdit::singleline(&mut layer.name)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Layer name"),
-                    );
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(&mut layer.in_s).speed(0.1).prefix("In: "));
-                        ui.add(egui::DragValue::new(&mut layer.out_s).speed(0.1).prefix("Out: "));
-                    });
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Animation:");
-                        ui.add(
-                            egui::DragValue::new(&mut layer.fade_in_s)
-                                .speed(0.05)
-                                .range(0.0..=10.0)
-                                .prefix("Fade In: ")
-                                .suffix("s"),
-                        );
-                        ui.add(
-                            egui::DragValue::new(&mut layer.fade_out_s)
-                                .speed(0.05)
-                                .range(0.0..=10.0)
-                                .prefix("Fade Out: ")
-                                .suffix("s"),
-                        );
-                        if has_anchor {
-                            ui.add(
-                                egui::DragValue::new(&mut layer.pop_in_s)
-                                    .speed(0.05)
-                                    .range(0.0..=3.0)
-                                    .prefix("Pop-In: ")
-                                    .suffix("s"),
-                            );
-                        }
-                    });
-
-                    // Group assignment selector
-                    let current_group_label = match cur_group_id.as_deref() {
-                        None => "None",
-                        Some(id) => group_options
-                            .iter()
-                            .find(|(gid, _)| gid == id)
-                            .map(|(_, gname)| gname.as_str())
-                            .unwrap_or("None"),
-                    };
-                    ui.horizontal(|ui| {
-                        ui.label("Group:");
-                        egui::ComboBox::from_id_salt("layer_group_combo")
-                            .selected_text(truncate_chars(current_group_label, 18))
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(cur_group_id.is_none(), "None")
-                                    .clicked()
-                                    && cur_group_id.is_some()
-                                {
-                                    group_change = Some(None);
-                                }
-                                for (gid, gname) in &group_options {
-                                    let selected = cur_group_id.as_deref() == Some(gid.as_str());
-                                    if ui.selectable_label(selected, gname).clicked() && !selected {
-                                        group_change = Some(Some(gid.clone()));
+                    // Card 1: Appearance (open by default)
+                    effect_card(
+                        ui,
+                        ("ec_appearance", &cur_layer_id),
+                        "Appearance",
+                        true,
+                        |ui| {
+                            egui::Grid::new(("ec_appearance_grid", &cur_layer_id))
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| match &mut layer.kind {
+                                    LayerKind::Polygon {
+                                        style, draw_on_s, ..
+                                    } => {
+                                        polygon_preset_prev = edit_polygon_style(
+                                            ui,
+                                            style,
+                                            draw_on_s,
+                                            layer.in_s,
+                                            layer.out_s,
+                                        );
                                     }
-                                }
-                            });
-                    });
-
-                    // Parenting selector (anchored layers only, cycle-safe)
-                    if has_anchor {
-                        let current_parent_label = match cur_parent_id.as_deref() {
-                            None => "None",
-                            Some(id) => parent_options
-                                .iter()
-                                .find(|(pid, _)| pid == id)
-                                .map(|(_, pname)| pname.as_str())
-                                .unwrap_or("Missing Layer"),
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label("Parent:");
-                            egui::ComboBox::from_id_salt("layer_parent_combo")
-                                .selected_text(truncate_chars(current_parent_label, 18))
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .selectable_label(cur_parent_id.is_none(), "None")
-                                        .clicked()
-                                        && cur_parent_id.is_some()
-                                    {
-                                        parent_change = Some(None);
+                                    LayerKind::Route {
+                                        style,
+                                        draw_on_s,
+                                        curved_arc,
+                                        ..
+                                    } => {
+                                        edit_route_style(
+                                            ui,
+                                            style,
+                                            draw_on_s,
+                                            layer.in_s,
+                                            layer.out_s,
+                                            curved_arc,
+                                        );
                                     }
-                                    for (pid, pname) in &parent_options {
-                                        let selected =
-                                            cur_parent_id.as_deref() == Some(pid.as_str());
-                                        if ui.selectable_label(selected, pname).clicked()
-                                            && !selected
-                                        {
-                                            parent_change = Some(Some(pid.clone()));
-                                        }
+                                    LayerKind::Text { text, style, .. } => {
+                                        prop_row(ui, "Text", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(text)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Label text"),
+                                            );
+                                        });
+                                        prop_row(ui, "Color", |ui| {
+                                            ui.color_edit_button_srgba_unmultiplied(
+                                                &mut style.color,
+                                            );
+                                        });
+                                        prop_row(ui, "Font Size", |ui| {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut style.font_size,
+                                                    8.0..=400.0,
+                                                )
+                                                .show_value(true),
+                                            );
+                                        });
+                                        prop_row(ui, "Stroke Color", |ui| {
+                                            ui.color_edit_button_srgba_unmultiplied(
+                                                &mut style.stroke_color,
+                                            );
+                                        });
+                                        prop_row(ui, "Stroke W", |ui| {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut style.stroke_width,
+                                                    0.0..=20.0,
+                                                )
+                                                .show_value(true),
+                                            );
+                                        });
+                                    }
+                                    LayerKind::Pin {
+                                        label,
+                                        color,
+                                        radius_px,
+                                        ..
+                                    } => {
+                                        prop_row(ui, "Label", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(label)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Pin label"),
+                                            );
+                                        });
+                                        prop_row(ui, "Color", |ui| {
+                                            ui.color_edit_button_srgba_unmultiplied(color);
+                                        });
+                                        prop_row(ui, "Radius", |ui| {
+                                            ui.add(
+                                                egui::Slider::new(radius_px, 4.0..=32.0)
+                                                    .show_value(true),
+                                            );
+                                        });
+                                    }
+                                    LayerKind::Image {
+                                        anchor,
+                                        width_px,
+                                        height_px,
+                                        path_layer_id,
+                                        ..
+                                    } => {
+                                        prop_row(ui, "Size", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::DragValue::new(width_px)
+                                                        .range(4.0..=2048.0)
+                                                        .prefix("W: "),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(height_px)
+                                                        .range(4.0..=2048.0)
+                                                        .prefix("H: "),
+                                                );
+                                            });
+                                        });
+                                        let current_route_label = match path_layer_id.as_deref() {
+                                            None => "None",
+                                            Some(id) => route_options
+                                                .iter()
+                                                .find(|(rid, _)| rid == id)
+                                                .map(|(_, rname)| rname.as_str())
+                                                .unwrap_or("Missing Route"),
+                                        };
+                                        prop_row(ui, "Follow Route", |ui| {
+                                            egui::ComboBox::from_id_salt(
+                                                "image_follow_route_combo",
+                                            )
+                                            .selected_text(truncate_chars(current_route_label, 18))
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(
+                                                        path_layer_id.is_none(),
+                                                        "None",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    image_route_prev = apply_image_follow_route(
+                                                        path_layer_id,
+                                                        anchor,
+                                                        None,
+                                                    );
+                                                }
+                                                for (rid, rname) in &route_options {
+                                                    let selected = path_layer_id.as_deref()
+                                                        == Some(rid.as_str());
+                                                    if ui
+                                                        .selectable_label(selected, rname)
+                                                        .clicked()
+                                                    {
+                                                        image_route_prev = apply_image_follow_route(
+                                                            path_layer_id,
+                                                            anchor,
+                                                            Some(rid.as_str()),
+                                                        );
+                                                    }
+                                                }
+                                            });
+                                        });
                                     }
                                 });
-                        });
+                        },
+                    );
+
+                    // Card 2: 3D & Anchor (open by default for anchored layers)
+                    if let Some(anchor) = layer.anchor_mut() {
+                        ui.add_space(6.0);
+                        effect_card(
+                            ui,
+                            ("ec_3d_anchor", &cur_layer_id),
+                            "3D & Anchor",
+                            true,
+                            |ui| {
+                                egui::Grid::new(("ec_3d_anchor_grid", &cur_layer_id))
+                                    .num_columns(2)
+                                    .spacing([8.0, 6.0])
+                                    .show(ui, |ui| {
+                                        edit_anchor(ui, anchor, cam.zoom);
+                                    });
+                            },
+                        );
                     }
 
-                    ui.add_space(4.0);
-                    match &mut layer.kind {
-                        LayerKind::Polygon {
-                            style, draw_on_s, ..
-                        } => {
-                            polygon_preset_prev =
-                                edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
-                        }
-                        LayerKind::Route {
-                            style,
-                            draw_on_s,
-                            curved_arc,
-                            ..
-                        } => {
-                            edit_route_style(
-                                ui,
-                                style,
-                                draw_on_s,
-                                layer.in_s,
-                                layer.out_s,
-                                curved_arc,
-                            );
-                        }
-                        LayerKind::Text {
-                            text,
-                            anchor,
-                            style,
-                        } => {
-                            ui.add(
-                                egui::TextEdit::singleline(text)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Label text"),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Color:");
-                                ui.color_edit_button_srgba_unmultiplied(&mut style.color);
-                            });
-                            ui.add(
-                                egui::Slider::new(&mut style.font_size, 8.0..=400.0).text("Size"),
-                            );
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                        LayerKind::Pin {
-                            label,
-                            anchor,
-                            color,
-                            radius_px,
-                        } => {
-                            ui.add(
-                                egui::TextEdit::singleline(label)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("Pin label"),
-                            );
-                            ui.horizontal(|ui| {
-                                ui.label("Color:");
-                                ui.color_edit_button_srgba_unmultiplied(color);
-                            });
-                            ui.add(egui::Slider::new(radius_px, 4.0..=32.0).text("Radius"));
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                        LayerKind::Image {
-                            anchor,
-                            width_px,
-                            height_px,
-                            path_layer_id,
-                            ..
-                        } => {
-                            ui.horizontal(|ui| {
-                                ui.add(egui::DragValue::new(width_px).prefix("W: "));
-                                ui.add(egui::DragValue::new(height_px).prefix("H: "));
-                            });
-                            let current_route_label = match path_layer_id.as_deref() {
-                                None => "None",
-                                Some(id) => route_options
-                                    .iter()
-                                    .find(|(rid, _)| rid == id)
-                                    .map(|(_, rname)| rname.as_str())
-                                    .unwrap_or("Missing Route"),
-                            };
-                            ui.horizontal(|ui| {
-                                ui.label("Follow Route:");
-                                egui::ComboBox::from_id_salt("image_follow_route_combo")
-                                    .selected_text(truncate_chars(current_route_label, 18))
-                                    .show_ui(ui, |ui| {
-                                        if ui
-                                            .selectable_label(path_layer_id.is_none(), "None")
-                                            .clicked()
-                                        {
-                                            image_route_prev = apply_image_follow_route(
-                                                path_layer_id,
-                                                anchor,
-                                                None,
+                    // Card 3: Group & Timing (collapsed by default)
+                    ui.add_space(6.0);
+                    effect_card(
+                        ui,
+                        ("ec_group_timing", &cur_layer_id),
+                        "Group & Timing",
+                        false,
+                        |ui| {
+                            egui::Grid::new(("ec_group_timing_grid", &cur_layer_id))
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    prop_row(ui, "Name", |ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut layer.name)
+                                                .desired_width(f32::INFINITY)
+                                                .hint_text("Layer name"),
+                                        );
+                                    });
+                                    let current_group_label = match cur_group_id.as_deref() {
+                                        None => "None",
+                                        Some(id) => group_options
+                                            .iter()
+                                            .find(|(gid, _)| gid == id)
+                                            .map(|(_, gname)| gname.as_str())
+                                            .unwrap_or("None"),
+                                    };
+                                    prop_row(ui, "Group", |ui| {
+                                        egui::ComboBox::from_id_salt("layer_group_combo")
+                                            .selected_text(truncate_chars(current_group_label, 18))
+                                            .show_ui(ui, |ui| {
+                                                if ui
+                                                    .selectable_label(cur_group_id.is_none(), "None")
+                                                    .clicked()
+                                                    && cur_group_id.is_some()
+                                                {
+                                                    group_change = Some(None);
+                                                }
+                                                for (gid, gname) in &group_options {
+                                                    let selected = cur_group_id.as_deref()
+                                                        == Some(gid.as_str());
+                                                    if ui
+                                                        .selectable_label(selected, gname)
+                                                        .clicked()
+                                                        && !selected
+                                                    {
+                                                        group_change = Some(Some(gid.clone()));
+                                                    }
+                                                }
+                                            });
+                                    });
+                                    prop_row(ui, "Timing", |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut layer.in_s)
+                                                    .speed(0.1)
+                                                    .prefix("In: ")
+                                                    .suffix("s"),
                                             );
-                                        }
-                                        for (rid, rname) in &route_options {
-                                            let selected =
-                                                path_layer_id.as_deref() == Some(rid.as_str());
-                                            if ui.selectable_label(selected, rname).clicked() {
-                                                image_route_prev = apply_image_follow_route(
-                                                    path_layer_id,
-                                                    anchor,
-                                                    Some(rid.as_str()),
+                                            ui.add(
+                                                egui::DragValue::new(&mut layer.out_s)
+                                                    .speed(0.1)
+                                                    .prefix("Out: ")
+                                                    .suffix("s"),
+                                            );
+                                        });
+                                    });
+                                    prop_row(ui, "Fade", |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.add(
+                                                egui::DragValue::new(&mut layer.fade_in_s)
+                                                    .speed(0.05)
+                                                    .range(0.0..=10.0)
+                                                    .prefix("In: ")
+                                                    .suffix("s"),
+                                            );
+                                            ui.add(
+                                                egui::DragValue::new(&mut layer.fade_out_s)
+                                                    .speed(0.05)
+                                                    .range(0.0..=10.0)
+                                                    .prefix("Out: ")
+                                                    .suffix("s"),
+                                            );
+                                            if has_anchor {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut layer.pop_in_s)
+                                                        .speed(0.05)
+                                                        .range(0.0..=3.0)
+                                                        .prefix("Pop-In: ")
+                                                        .suffix("s"),
                                                 );
                                             }
-                                        }
+                                        });
                                     });
-                            });
-                            edit_anchor(ui, anchor, cam.zoom);
-                        }
-                    }
+                                });
+                        },
+                    );
                 }
 
                 if let Some((old_mainland, old_ratio)) = polygon_preset_prev {
@@ -1150,20 +1219,11 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     }
                     app.record_snapshot(prev);
                 }
-                if let Some(new_pid) = parent_change {
-                    let prev = app.project.clone();
-                    if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
-                        layer.parent_id = new_pid;
-                    }
-                    app.record_snapshot(prev);
-                }
 
                 if wants_camera {
                     app.select_camera();
                 } else if wants_duplicate {
                     app.duplicate_selected_layer();
-                } else if wants_layer_kf {
-                    app.add_layer_keyframe();
                 }
             }
             PropertiesMode::Audio(idx) => {
@@ -1474,6 +1534,117 @@ fn friendly_category(cat: &str) -> &'static str {
     }
 }
 
+const EFFECT_LABEL_W: f32 = 88.0;
+
+fn prop_row(ui: &mut egui::Ui, label: &str, add_control: impl FnOnce(&mut egui::Ui)) {
+    ui.add_sized(
+        [EFFECT_LABEL_W, 18.0],
+        egui::Label::new(
+            egui::RichText::new(label)
+                .small()
+                .color(theme::TEXT_MUTED),
+        )
+        .truncate(),
+    );
+    add_control(ui);
+    ui.end_row();
+}
+
+fn effect_card(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    title: &str,
+    default_open: bool,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    let id = ui.make_persistent_id(id_salt);
+    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
+        ui.ctx(),
+        id,
+        default_open,
+    );
+    let is_open = state.is_open();
+
+    egui::Frame::NONE
+        .fill(theme::CARD_FILL)
+        .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(theme::ROUNDING))
+        .inner_margin(Margin::ZERO)
+        .show(ui, |ui| {
+            let hdr_resp = egui::Frame::NONE
+                .fill(theme::CARD_HEADER_FILL)
+                .corner_radius(if is_open {
+                    CornerRadius {
+                        nw: theme::ROUNDING,
+                        ne: theme::ROUNDING,
+                        sw: 0,
+                        se: 0,
+                    }
+                } else {
+                    CornerRadius::same(theme::ROUNDING)
+                })
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (chev_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(10.0, 12.0), egui::Sense::hover());
+                        let c = chev_rect.center();
+                        let chev_pts = if is_open {
+                            vec![
+                                egui::pos2(c.x - 3.5, c.y - 2.0),
+                                egui::pos2(c.x + 3.5, c.y - 2.0),
+                                egui::pos2(c.x, c.y + 3.0),
+                            ]
+                        } else {
+                            vec![
+                                egui::pos2(c.x - 2.0, c.y - 3.5),
+                                egui::pos2(c.x + 3.0, c.y),
+                                egui::pos2(c.x - 2.0, c.y + 3.5),
+                            ]
+                        };
+                        ui.painter().add(egui::Shape::convex_polygon(
+                            chev_pts,
+                            theme::TEXT_MUTED,
+                            Stroke::NONE,
+                        ));
+                        ui.label(
+                            egui::RichText::new(title)
+                                .small()
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+                })
+                .response;
+
+            let click_resp = ui.interact(hdr_resp.rect, id.with("hdr_click"), egui::Sense::click());
+            if click_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if click_resp.clicked() {
+                state.toggle(ui);
+                state.store(ui.ctx());
+            }
+
+            if state.is_open() {
+                let y = hdr_resp.rect.bottom();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(hdr_resp.rect.left(), y),
+                        egui::pos2(hdr_resp.rect.right(), y),
+                    ],
+                    Stroke::new(1.0_f32, theme::BORDER_SUBTLE),
+                );
+                egui::Frame::NONE
+                    .inner_margin(Margin::symmetric(8, 7))
+                    .show(ui, |ui| {
+                        add_body(ui);
+                    });
+            }
+        });
+}
+
 fn edit_polygon_style(
     ui: &mut egui::Ui,
     style: &mut PolygonStyle,
@@ -1482,83 +1653,93 @@ fn edit_polygon_style(
     out_s: f64,
 ) -> Option<(bool, f32)> {
     let mut preset_prev: Option<(bool, f32)> = None;
-    ui.horizontal(|ui| {
-        ui.label("Fill:");
-        ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
-        ui.separator();
-        ui.label("Border:");
-        ui.color_edit_button_srgba_unmultiplied(&mut style.stroke);
-    });
-    ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).text("Stroke W"));
-    ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).text("Glow"));
-    ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).text("Dim Outside"));
-    ui.add_space(2.0);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Islands:").small().color(theme::TEXT_MUTED));
-        let is_all = !style.mainland_only && style.min_island_ratio <= 0.0001;
-        let is_major = !style.mainland_only && (style.min_island_ratio - 0.03).abs() < 0.001;
-        let is_mainland = style.mainland_only;
-        let old = (style.mainland_only, style.min_island_ratio);
-        if ui
-            .selectable_label(is_all, "All")
-            .on_hover_text("Show all polygon rings")
-            .clicked()
-            && !is_all
-        {
-            style.mainland_only = false;
-            style.min_island_ratio = 0.0;
-            preset_prev = Some(old);
-        }
-        if ui
-            .selectable_label(is_major, "Major")
-            .on_hover_text("Hide islands smaller than 3% of the largest ring")
-            .clicked()
-            && !is_major
-        {
-            style.mainland_only = false;
-            style.min_island_ratio = 0.03;
-            preset_prev = Some(old);
-        }
-        if ui
-            .selectable_label(is_mainland, "Mainland")
-            .on_hover_text("Show only the single largest ring")
-            .clicked()
-            && !is_mainland
-        {
-            style.mainland_only = true;
-            preset_prev = Some(old);
-        }
-    });
-    let mut min_pct = (style.min_island_ratio.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
-    if ui
-        .add(
-            egui::Slider::new(&mut min_pct, 0.0..=100.0)
-                .fixed_decimals(1)
-                .suffix("%")
-                .text("Min Island %"),
-        )
-        .on_hover_text("Minimum ring area relative to the largest ring (0% = show all)")
-        .changed()
-    {
-        style.min_island_ratio = (min_pct / 100.0).clamp(0.0, 1.0);
-        if style.mainland_only {
-            style.mainland_only = false;
-        }
-    }
-    let mut anim = draw_on_s.is_some();
-    if ui.checkbox(&mut anim, "Animate Draw-On").changed() {
-        if anim {
-            *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
-        } else {
-            *draw_on_s = None;
-        }
-    }
-    if let Some((ref mut ds, ref mut de)) = draw_on_s {
+    prop_row(ui, "Fill / Border", |ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(ds).speed(0.1).prefix("Draw In: "));
-            ui.add(egui::DragValue::new(de).speed(0.1).prefix("Out: "));
+            ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
+            ui.color_edit_button_srgba_unmultiplied(&mut style.stroke);
         });
-    }
+    });
+    prop_row(ui, "Stroke W", |ui| {
+        ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).show_value(true));
+    });
+    prop_row(ui, "Glow", |ui| {
+        ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).show_value(true));
+    });
+    prop_row(ui, "Dim Outside", |ui| {
+        ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).show_value(true));
+    });
+    prop_row(ui, "Islands", |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let is_all = !style.mainland_only && style.min_island_ratio <= 0.0001;
+            let is_major = !style.mainland_only && (style.min_island_ratio - 0.03).abs() < 0.001;
+            let is_mainland = style.mainland_only;
+            let old = (style.mainland_only, style.min_island_ratio);
+            if ui
+                .selectable_label(is_all, "All")
+                .on_hover_text("Show all polygon rings")
+                .clicked()
+                && !is_all
+            {
+                style.mainland_only = false;
+                style.min_island_ratio = 0.0;
+                preset_prev = Some(old);
+            }
+            if ui
+                .selectable_label(is_major, "Major")
+                .on_hover_text("Hide islands smaller than 3% of the largest ring")
+                .clicked()
+                && !is_major
+            {
+                style.mainland_only = false;
+                style.min_island_ratio = 0.03;
+                preset_prev = Some(old);
+            }
+            if ui
+                .selectable_label(is_mainland, "Mainland")
+                .on_hover_text("Show only the single largest ring")
+                .clicked()
+                && !is_mainland
+            {
+                style.mainland_only = true;
+                preset_prev = Some(old);
+            }
+        });
+    });
+    prop_row(ui, "Min Island %", |ui| {
+        let mut min_pct = (style.min_island_ratio.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
+        if ui
+            .add(
+                egui::Slider::new(&mut min_pct, 0.0..=100.0)
+                    .fixed_decimals(1)
+                    .suffix("%")
+                    .show_value(true),
+            )
+            .on_hover_text("Minimum ring area relative to the largest ring (0% = show all)")
+            .changed()
+        {
+            style.min_island_ratio = (min_pct / 100.0).clamp(0.0, 1.0);
+            if style.mainland_only {
+                style.mainland_only = false;
+            }
+        }
+    });
+    prop_row(ui, "Draw-On", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut anim = draw_on_s.is_some();
+            if ui.checkbox(&mut anim, "Animate").changed() {
+                if anim {
+                    *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
+                } else {
+                    *draw_on_s = None;
+                }
+            }
+            if let Some((ref mut ds, ref mut de)) = draw_on_s {
+                ui.add(egui::DragValue::new(ds).speed(0.1).prefix("In: ").suffix("s"));
+                ui.add(egui::DragValue::new(de).speed(0.1).prefix("Out: ").suffix("s"));
+            }
+        });
+    });
     preset_prev
 }
 
@@ -1570,89 +1751,99 @@ fn edit_route_style(
     out_s: f64,
     curved_arc: &mut bool,
 ) {
-    ui.horizontal(|ui| {
-        ui.label("Route Color:");
+    prop_row(ui, "Color", |ui| {
         ui.color_edit_button_srgba_unmultiplied(&mut style.color);
     });
-    ui.add(egui::Slider::new(&mut style.width, 1.0..=16.0).text("Width"));
-    ui.checkbox(&mut style.dashed, "Dashed");
-    ui.checkbox(&mut style.arrow_head, "Arrow Head");
-    ui.checkbox(curved_arc, "Curved Arc");
-    let mut anim = draw_on_s.is_some();
-    if ui.checkbox(&mut anim, "Animate Draw-On").changed() {
-        if anim {
-            *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
-        } else {
-            *draw_on_s = None;
-        }
-    }
-    if let Some((ref mut ds, ref mut de)) = draw_on_s {
-        ui.horizontal(|ui| {
-            ui.add(egui::DragValue::new(ds).speed(0.1).prefix("Draw In: "));
-            ui.add(egui::DragValue::new(de).speed(0.1).prefix("Draw Out: "));
+    prop_row(ui, "Width", |ui| {
+        ui.add(egui::Slider::new(&mut style.width, 1.0..=16.0).show_value(true));
+    });
+    prop_row(ui, "Style", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut style.dashed, "Dashed");
+            ui.checkbox(&mut style.arrow_head, "Arrow");
+            ui.checkbox(curved_arc, "Curved");
         });
-    }
+    });
+    prop_row(ui, "Draw-On", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let mut anim = draw_on_s.is_some();
+            if ui.checkbox(&mut anim, "Animate").changed() {
+                if anim {
+                    *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
+                } else {
+                    *draw_on_s = None;
+                }
+            }
+            if let Some((ref mut ds, ref mut de)) = draw_on_s {
+                ui.add(egui::DragValue::new(ds).speed(0.1).prefix("In: ").suffix("s"));
+                ui.add(egui::DragValue::new(de).speed(0.1).prefix("Out: ").suffix("s"));
+            }
+        });
+    });
 }
 
 fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
-    ui.horizontal(|ui| {
-        ui.add(egui::DragValue::new(&mut anchor.lon).speed(0.05).prefix("Lon: "));
-        ui.add(egui::DragValue::new(&mut anchor.lat).speed(0.05).prefix("Lat: "));
+    prop_row(ui, "Orientation", |ui| {
+        let orient_label = match anchor.orientation {
+            OrientationMode::Billboard => "Billboard",
+            OrientationMode::FlatOnMap => "Flat on Map",
+            OrientationMode::FollowPath => "Follow Path",
+            OrientationMode::Standing3D => "Standing 3D",
+        };
+        egui::ComboBox::from_id_salt("orient_combo")
+            .selected_text(orient_label)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut anchor.orientation, OrientationMode::Billboard, "Billboard");
+                ui.selectable_value(
+                    &mut anchor.orientation,
+                    OrientationMode::FlatOnMap,
+                    "Flat on Map",
+                );
+                ui.selectable_value(
+                    &mut anchor.orientation,
+                    OrientationMode::FollowPath,
+                    "Follow Path",
+                );
+                ui.selectable_value(
+                    &mut anchor.orientation,
+                    OrientationMode::Standing3D,
+                    "Standing 3D",
+                );
+            });
     });
-    ui.add(egui::DragValue::new(&mut anchor.height).speed(1.0).prefix("Height: "));
-    let orient_label = match anchor.orientation {
-        OrientationMode::Billboard => "Billboard",
-        OrientationMode::FlatOnMap => "Flat on Map",
-        OrientationMode::FollowPath => "Follow Path",
-        OrientationMode::Standing3D => "Standing 3D",
-    };
-    egui::ComboBox::from_id_salt("orient_combo")
-        .selected_text(orient_label)
-        .show_ui(ui, |ui| {
-            ui.selectable_value(&mut anchor.orientation, OrientationMode::Billboard, "Billboard");
-            ui.selectable_value(
-                &mut anchor.orientation,
-                OrientationMode::FlatOnMap,
-                "Flat on Map",
-            );
-            ui.selectable_value(
-                &mut anchor.orientation,
-                OrientationMode::FollowPath,
-                "Follow Path",
-            );
-            ui.selectable_value(
-                &mut anchor.orientation,
-                OrientationMode::Standing3D,
-                "Standing 3D",
-            );
+    prop_row(ui, "Depth FX", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut anchor.show_shadow, "Ground Shadow")
+                .on_hover_text("Draw a soft drop shadow flat on the ground plane (z = 0)");
+            ui.checkbox(&mut anchor.show_stem, "Elevation Line")
+                .on_hover_text("Draw a vertical stem line down to the map when Height > 0");
         });
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut anchor.show_shadow, "Ground Shadow")
-            .on_hover_text("Draw a soft drop shadow flat on the ground plane (z = 0)");
-        ui.checkbox(&mut anchor.show_stem, "Elevation Line")
-            .on_hover_text("Draw a vertical stem line down to the map when Height > 0");
     });
-    ui.checkbox(&mut anchor.scale_with_zoom, "Scale with Zoom (stick to map)")
-        .on_hover_text("Shrinks when zooming out and grows when zooming in like After Effects");
-    if anchor.scale_with_zoom {
-        let mut rz = anchor.ref_zoom.unwrap_or(cam_zoom);
-        ui.horizontal(|ui| {
-            if ui
-                .add(
-                    egui::DragValue::new(&mut rz)
-                        .speed(0.1)
-                        .range(0.5..=20.0)
-                        .prefix("Ref Zoom: "),
-                )
-                .changed()
-            {
-                anchor.ref_zoom = Some(rz);
-            }
-            if ui.small_button("Use Current").clicked() {
-                anchor.ref_zoom = Some(cam_zoom);
+    prop_row(ui, "Scale", |ui| {
+        ui.vertical(|ui| {
+            ui.checkbox(&mut anchor.scale_with_zoom, "Scale with Zoom")
+                .on_hover_text("Shrinks when zooming out and grows when zooming in like After Effects");
+            if anchor.scale_with_zoom {
+                let mut rz = anchor.ref_zoom.unwrap_or(cam_zoom);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut rz)
+                                .speed(0.1)
+                                .range(0.5..=20.0)
+                                .prefix("Ref: "),
+                        )
+                        .changed()
+                    {
+                        anchor.ref_zoom = Some(rz);
+                    }
+                    if ui.small_button("Use Current").clicked() {
+                        anchor.ref_zoom = Some(cam_zoom);
+                    }
+                });
             }
         });
-    }
+    });
 }
 
 pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {

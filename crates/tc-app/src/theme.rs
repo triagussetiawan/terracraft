@@ -5,6 +5,8 @@ use tc_geo::search::SearchResult;
 pub const PANEL_FILL: Color32 = Color32::from_rgb(20, 24, 31); // #14181f
 pub const SURROUND_FILL: Color32 = Color32::from_rgb(15, 18, 23); // #0f1217
 pub const SURFACE_ELEVATED: Color32 = Color32::from_rgb(26, 31, 40); // #1a1f28
+pub const CARD_FILL: Color32 = Color32::from_rgb(25, 30, 39); // #191e27
+pub const CARD_HEADER_FILL: Color32 = Color32::from_rgb(30, 36, 47); // #1e242f
 pub const SURFACE_INPUT: Color32 = Color32::from_rgb(17, 21, 28); // #11151c
 pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(43, 50, 63); // #2b323f
 pub const BORDER_HOVER: Color32 = Color32::from_rgb(88, 100, 120); // #586478

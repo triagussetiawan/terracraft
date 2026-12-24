@@ -48,6 +48,13 @@ pub fn load_project(path: &Path) -> Result<Project, StorageError> {
 }
 
 pub fn autosave_path_for(project_path: &Path) -> PathBuf {
+    let fname = project_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if fname.ends_with(".autosave.json") {
+        return project_path.to_path_buf();
+    }
     let mut name = project_path
         .file_name()
         .map(|s| s.to_os_string())
@@ -86,4 +93,23 @@ fn tmp_path_for(path: &Path) -> PathBuf {
         .unwrap_or_default();
     name.push(".tmp");
     path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autosave_path_for_is_idempotent() {
+        let base = Path::new("projects/spain_9x16.terracraft.json");
+        let first = autosave_path_for(base);
+        assert_eq!(
+            first,
+            PathBuf::from("projects/spain_9x16.terracraft.json.autosave.json")
+        );
+        // Calling again on an existing .autosave.json path must not double-append.
+        assert_eq!(autosave_path_for(&first), first);
+        let stacked = Path::new("projects/demo.terracraft.json.autosave.json");
+        assert_eq!(autosave_path_for(stacked), stacked.to_path_buf());
+    }
 }

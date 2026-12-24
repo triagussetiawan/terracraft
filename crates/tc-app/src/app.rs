@@ -9,7 +9,7 @@ use crate::viewport::{
     VertexDragTarget, CLOSE_POLYGON_RADIUS_PX, DEFAULT_BEZIER_SEGMENTS,
 };
 use eframe::egui;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -93,6 +93,7 @@ pub struct TerraCraftApp {
     pub timeline_zoom: f32,
     pub timeline_scroll_s: f64,
     pub timeline_drag_layer_idx: Option<usize>,
+    pub expanded_layers: HashSet<String>,
     pub cached_tile_mb: f64,
     pub last_cache_check: Instant,
     pub last_disk_mtime: Option<SystemTime>,
@@ -183,6 +184,7 @@ impl TerraCraftApp {
             timeline_zoom: 1.0,
             timeline_scroll_s: 0.0,
             timeline_drag_layer_idx: None,
+            expanded_layers: HashSet::new(),
             cached_tile_mb,
             last_cache_check: Instant::now(),
             last_disk_mtime: None,
@@ -385,6 +387,30 @@ impl TerraCraftApp {
         }
     }
 
+    pub fn toggle_layer_expanded(&mut self, layer_id: &str) -> bool {
+        toggle_layer_expanded_set(&mut self.expanded_layers, layer_id)
+    }
+
+    pub fn toggle_layer_3d_switch(&mut self, idx: usize) -> bool {
+        let Some(layer) = self.active_scene().layers.get(idx) else {
+            return false;
+        };
+        if layer.anchor().is_none() {
+            return false;
+        }
+        let prev = self.project.clone();
+        let changed = self
+            .active_scene_mut()
+            .layers
+            .get_mut(idx)
+            .map(toggle_layer_3d_orientation)
+            .unwrap_or(false);
+        if changed {
+            self.record_snapshot(prev);
+        }
+        changed
+    }
+
     pub fn duplicate_selected_layer(&mut self) {
         let Some(idx) = self.selected_layer_idx else {
             return;
@@ -497,6 +523,7 @@ impl TerraCraftApp {
                 self.timeline_zoom = 1.0;
                 self.timeline_scroll_s = 0.0;
                 self.timeline_drag_layer_idx = None;
+                self.expanded_layers.clear();
                 self.playhead_s = 0.0;
                 self.playing = false;
                 self.audio.stop();
@@ -1819,6 +1846,27 @@ pub fn sort_camera_kfs_preserving_selection(
     new_selected
 }
 
+pub fn toggle_layer_expanded_set(expanded: &mut HashSet<String>, layer_id: &str) -> bool {
+    if expanded.contains(layer_id) {
+        expanded.remove(layer_id);
+        false
+    } else {
+        expanded.insert(layer_id.to_string());
+        true
+    }
+}
+
+pub fn toggle_layer_3d_orientation(layer: &mut Layer) -> bool {
+    let Some(anchor) = layer.anchor_mut() else {
+        return false;
+    };
+    anchor.orientation = match anchor.orientation {
+        OrientationMode::Standing3D => OrientationMode::FlatOnMap,
+        _ => OrientationMode::Standing3D,
+    };
+    true
+}
+
 pub fn move_layer_to_slot(
     layers: &mut Vec<Layer>,
     from_idx: usize,
@@ -2103,5 +2151,62 @@ mod tests {
         assert_eq!(move_layer_to_slot(&mut layers, 1, 1), (false, 1));
         assert_eq!(move_layer_to_slot(&mut layers, 1, 2), (false, 1));
         assert_eq!(move_layer_to_slot(&mut layers, 9, 0), (false, 9));
+    }
+
+    #[test]
+    fn toggle_layer_3d_orientation_switches_standing_and_flat_only_for_anchored() {
+        let mut pin = Layer::new(
+            "Pin",
+            5.0,
+            LayerKind::Pin {
+                label: "Pin".into(),
+                anchor: Anchor {
+                    lon: 106.8,
+                    lat: -6.2,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 0, 0, 255],
+                radius_px: 10.0,
+            },
+        );
+        // First toggle from Billboard enters Standing3D; subsequent toggles flip Standing3D <-> FlatOnMap.
+        assert!(toggle_layer_3d_orientation(&mut pin));
+        assert_eq!(pin.anchor().unwrap().orientation, OrientationMode::Standing3D);
+        assert!(toggle_layer_3d_orientation(&mut pin));
+        assert_eq!(pin.anchor().unwrap().orientation, OrientationMode::FlatOnMap);
+        assert!(toggle_layer_3d_orientation(&mut pin));
+        assert_eq!(pin.anchor().unwrap().orientation, OrientationMode::Standing3D);
+
+        // Non-anchored vector layer returns false and stays unchanged.
+        let mut route = Layer::new(
+            "Route",
+            5.0,
+            LayerKind::Route {
+                points: vec![[0.0, 0.0], [1.0, 1.0]],
+                style: RouteStyle::default(),
+                draw_on_s: None,
+                curved_arc: false,
+                bezier_nodes: Vec::new(),
+            },
+        );
+        assert!(!toggle_layer_3d_orientation(&mut route));
+    }
+
+    #[test]
+    fn toggle_layer_expanded_set_adds_and_removes_ids() {
+        let mut expanded = HashSet::new();
+        assert!(!expanded.contains("layer-a"));
+        assert!(toggle_layer_expanded_set(&mut expanded, "layer-a"));
+        assert!(expanded.contains("layer-a"));
+        assert!(toggle_layer_expanded_set(&mut expanded, "layer-b"));
+        assert_eq!(expanded.len(), 2);
+        assert!(!toggle_layer_expanded_set(&mut expanded, "layer-a"));
+        assert!(!expanded.contains("layer-a"));
+        assert!(expanded.contains("layer-b"));
     }
 }
