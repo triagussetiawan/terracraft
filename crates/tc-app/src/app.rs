@@ -1440,6 +1440,7 @@ impl eframe::App for TerraCraftApp {
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 self.playing = !self.playing;
                 if self.playing {
+                    self.last_tick = Instant::now();
                     self.camera_override = None;
                     self.audio.play_from(&self.project.audio_tracks, self.playhead_s);
                 } else {
@@ -1520,16 +1521,17 @@ impl eframe::App for TerraCraftApp {
             }
         }
 
-        // Advance playback clock
+        // Advance playback clock (clamp dt so idle pauses / spikes never jump across transitions)
+        let mut playback_keep_running = false;
         if self.playing {
             let dur = self.active_scene().duration_s.max(0.1);
-            self.playhead_s += dt;
+            self.playhead_s += dt.clamp(0.0, 0.1);
             if self.playhead_s >= dur {
                 self.playhead_s = 0.0;
                 self.playing = false;
                 self.audio.stop();
             } else {
-                ctx.request_repaint_after(Duration::from_millis(33));
+                playback_keep_running = true;
             }
         }
 
@@ -2064,7 +2066,39 @@ impl eframe::App for TerraCraftApp {
             let frame_seed = (global_subtitle_t.max(0.0) * self.project.meta.fps.max(1) as f64)
                 .round() as u32;
             let rt_handle = self.rt.handle();
-            let pixmap = self.renderer.compose_pixmap(
+            // Pre-warm upcoming projection tiles before crossfade starts during playback
+            if self.playing {
+                let lookahead_t = (self.playhead_s + 1.0).min(scene.duration_s.max(0.0));
+                let next_pb = evaluate_projection(
+                    &scene.camera_keyframes,
+                    self.project.settings.projection,
+                    lookahead_t,
+                );
+                let next_cam = evaluate_scene_camera(scene, lookahead_t);
+                let warm_mode = if next_pb.from != projection_blend.from
+                    && next_pb.from != projection_blend.to
+                {
+                    Some(next_pb.from)
+                } else if next_pb.is_blending()
+                    && next_pb.to != projection_blend.from
+                    && next_pb.to != projection_blend.to
+                {
+                    Some(next_pb.to)
+                } else {
+                    None
+                };
+                if let Some(mode) = warm_mode {
+                    let frustum = frustum_for_camera(&next_cam, rw, rh, basemap.max_zoom, mode);
+                    for coord in visible_tiles_for_frustum(&frustum) {
+                        let _ = self.tiles.get_or_request(basemap, coord, rt_handle);
+                    }
+                }
+            }
+            // Use stride-2 tile sampling only during live playback crossfades so dual-pass
+            // stays fast without flickering vignette, grain, subtitles, or watermark.
+            let tile_draft =
+                cfg.draft || (self.playing && projection_blend.is_blending());
+            let pixmap = self.renderer.compose_pixmap_tile_draft(
                 scene,
                 self.playhead_s,
                 &cam,
@@ -2081,6 +2115,7 @@ impl eframe::App for TerraCraftApp {
                 projection_blend,
                 atmosphere,
                 cfg,
+                tile_draft,
             );
 
             let color_img = egui::ColorImage::from_rgba_unmultiplied(
@@ -2191,7 +2226,21 @@ impl eframe::App for TerraCraftApp {
                 }
             }
         });
+
+        // Frame-paced playback repaint measured after rendering so slow frames never add an extra 33ms stall
+        if playback_keep_running {
+            match playback_repaint_delay(now.elapsed(), Duration::from_millis(33)) {
+                None => ctx.request_repaint(),
+                Some(delay) => ctx.request_repaint_after(delay),
+            }
+        }
     }
+}
+
+/// Compute remaining repaint delay for frame-paced playback.
+/// Returns `None` when the frame already exceeded `target` (repaint immediately).
+pub fn playback_repaint_delay(elapsed: Duration, target: Duration) -> Option<Duration> {
+    target.checked_sub(elapsed).filter(|d| !d.is_zero())
 }
 
 pub fn push_draft_node(
@@ -3123,5 +3172,19 @@ mod tests {
         assert_eq!(sel, BTreeSet::from([1, 2, 3]));
         assert!((existing[1].lon - 110.0).abs() < 1e-6);
         assert!((existing[4].t - 8.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn playback_repaint_delay_returns_remaining_budget_or_none_when_overrun() {
+        let target = Duration::from_millis(33);
+        assert_eq!(
+            playback_repaint_delay(Duration::from_millis(10), target),
+            Some(Duration::from_millis(23))
+        );
+        assert_eq!(playback_repaint_delay(target, target), None);
+        assert_eq!(
+            playback_repaint_delay(Duration::from_millis(50), target),
+            None
+        );
     }
 }

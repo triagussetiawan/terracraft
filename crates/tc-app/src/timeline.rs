@@ -432,6 +432,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     {
                         app.playing = !app.playing;
                         if app.playing {
+                            app.last_tick = std::time::Instant::now();
                             app.camera_override = None;
                             app.audio.play_from(&app.project.audio_tracks, app.playhead_s);
                         } else {

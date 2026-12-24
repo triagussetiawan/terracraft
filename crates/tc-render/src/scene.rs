@@ -70,6 +70,7 @@ pub fn blend_pixmaps_rgba(dst: &mut Pixmap, src: &Pixmap, alpha: f32) {
 pub struct CpuFrameRenderer {
     assets: AnchorAssets,
     bg_cache: BackgroundCache,
+    scratch_pixmap: Option<Pixmap>,
 }
 
 impl Default for CpuFrameRenderer {
@@ -83,6 +84,7 @@ impl CpuFrameRenderer {
         Self {
             assets: AnchorAssets::new(),
             bg_cache: BackgroundCache::default(),
+            scratch_pixmap: None,
         }
     }
 
@@ -106,6 +108,51 @@ impl CpuFrameRenderer {
         atmosphere: &GlobeAtmosphere,
         cfg: RenderConfig,
     ) -> Pixmap {
+        self.compose_pixmap_tile_draft(
+            scene,
+            time_s,
+            cam,
+            basemap,
+            tiles,
+            rt,
+            background,
+            map_style,
+            post_fx,
+            frame_seed,
+            subtitles,
+            subtitle_style,
+            subtitle_time_s,
+            projection,
+            atmosphere,
+            cfg,
+            cfg.draft,
+        )
+    }
+
+    /// Same as `compose_pixmap`, but allows using `stride = 2` (`tile_draft = true`) strictly on
+    /// the tile passes (e.g. during live playback crossfades) while keeping `vignette`, `grain`,
+    /// `subtitles`, and `watermark` matched to `cfg.draft` so overlays never flicker.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_pixmap_tile_draft(
+        &mut self,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        rt: Option<&tokio::runtime::Handle>,
+        background: &MapBackground,
+        map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
+        projection: ProjectionBlend,
+        atmosphere: &GlobeAtmosphere,
+        cfg: RenderConfig,
+        tile_draft: bool,
+    ) -> Pixmap {
         let w = cfg.width.max(1);
         let h = cfg.height.max(1);
         let mut pixmap = Pixmap::new(w, h).expect("pixmap");
@@ -118,7 +165,7 @@ impl CpuFrameRenderer {
                 basemap,
                 tiles,
                 rt,
-                cfg.draft,
+                tile_draft,
                 background,
                 map_style,
                 mode,
@@ -135,7 +182,7 @@ impl CpuFrameRenderer {
                 basemap,
                 tiles,
                 rt,
-                cfg.draft,
+                tile_draft,
                 background,
                 map_style,
                 mode,
@@ -151,7 +198,7 @@ impl CpuFrameRenderer {
                 basemap,
                 tiles,
                 rt,
-                cfg.draft,
+                tile_draft,
                 background,
                 map_style,
                 projection.from,
@@ -168,14 +215,18 @@ impl CpuFrameRenderer {
                 projection.from,
             );
 
-            let mut pixmap_to = Pixmap::new(w, h).expect("pixmap_to");
+            let mut pixmap_to = self
+                .scratch_pixmap
+                .take()
+                .filter(|p| p.width() == w && p.height() == h)
+                .unwrap_or_else(|| Pixmap::new(w, h).expect("pixmap_to"));
             render_tiles_pass(
                 &mut pixmap_to,
                 cam,
                 basemap,
                 tiles,
                 rt,
-                cfg.draft,
+                tile_draft,
                 background,
                 map_style,
                 projection.to,
@@ -193,6 +244,7 @@ impl CpuFrameRenderer {
             );
 
             blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);
+            self.scratch_pixmap = Some(pixmap_to);
         }
         render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
         render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
@@ -362,6 +414,48 @@ impl SceneRenderer {
             projection,
             atmosphere,
             cfg,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compose_pixmap_tile_draft(
+        &mut self,
+        scene: &Scene,
+        time_s: f64,
+        cam: &CameraState,
+        basemap: &'static BasemapSpec,
+        tiles: &TileManager,
+        rt: Option<&tokio::runtime::Handle>,
+        background: &MapBackground,
+        map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
+        subtitles: &[SubtitleCue],
+        subtitle_style: &SubtitleStyle,
+        subtitle_time_s: f64,
+        projection: ProjectionBlend,
+        atmosphere: &GlobeAtmosphere,
+        cfg: RenderConfig,
+        tile_draft: bool,
+    ) -> Pixmap {
+        self.cpu.compose_pixmap_tile_draft(
+            scene,
+            time_s,
+            cam,
+            basemap,
+            tiles,
+            rt,
+            background,
+            map_style,
+            post_fx,
+            frame_seed,
+            subtitles,
+            subtitle_style,
+            subtitle_time_s,
+            projection,
+            atmosphere,
+            cfg,
+            tile_draft,
         )
     }
 
