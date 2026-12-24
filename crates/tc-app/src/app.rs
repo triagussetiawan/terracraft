@@ -1,7 +1,12 @@
 use crate::audio_play::PreviewAudio;
 use crate::panels;
 use crate::theme;
-use crate::viewport::{handle_viewport_interactions, screen_to_lonlat, DrawTool};
+use crate::viewport::{
+    apply_handle_drag, handle_camera_orbit_and_zoom, hit_test_vertices_and_handles,
+    layer_display_nodes, mutate_bezier_nodes_and_resample, paint_anchor_highlight,
+    paint_edit_vertices_overlay, paint_pen_overlay, pan_camera, project_lonlat, screen_to_lonlat,
+    DrawTool, PenKind, VertexDragTarget, CLOSE_POLYGON_RADIUS_PX, DEFAULT_BEZIER_SEGMENTS,
+};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,10 +16,10 @@ use tc_anim::anchor::{evaluate_layer_keyframe, project_anchor};
 use tc_anim::camera::{evaluate_camera, CameraState};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    Anchor, CameraKeyframe, EasingKind, Layer, LayerKeyframe, LayerKind, OrientationMode,
-    PolygonStyle, Project, RouteStyle, Scene,
+    sample_bezier_path, Anchor, BezierNode, CameraKeyframe, EasingKind, Layer, LayerKeyframe,
+    LayerKind, OrientationMode, PolygonStyle, Project, RouteStyle, Scene,
 };
-use tc_core::storage::{load_project, save_project_atomic, write_autosave};
+use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
 use tc_export::mp4::{export_project_mp4, ExportProgress, ExportSettings};
 use tc_geo::formats::{import_geo_file, GeoGeometry};
 use tc_geo::search::{SearchClient, SearchResult};
@@ -41,13 +46,21 @@ pub struct TerraCraftApp {
     pub active_scene_idx: usize,
     pub selected_layer_idx: Option<usize>,
     pub selected_kf_idx: Option<usize>,
+    pub selected_audio_idx: Option<usize>,
+    pub pending_autosave_recovery: Option<(PathBuf, PathBuf)>,
     pub playhead_s: f64,
     pub playing: bool,
     pub last_tick: Instant,
     pub last_autosave: Instant,
     pub camera_override: Option<CameraState>,
     pub tool: DrawTool,
-    pub draft_points: Vec<[f64; 2]>,
+    pub pen_kind: PenKind,
+    pub draft_nodes: Vec<BezierNode>,
+    pub pen_dragging_node: Option<usize>,
+    pub pen_press_pos: Option<egui::Pos2>,
+    pub active_vertex_idx: Option<usize>,
+    pub dragging_vertex: Option<VertexDragTarget>,
+    pub pending_undo_snapshot: Option<Project>,
     pub tiles: TileManager,
     pub search_client: SearchClient,
     pub search_query: String,
@@ -103,13 +116,21 @@ impl TerraCraftApp {
             active_scene_idx: 0,
             selected_layer_idx: None,
             selected_kf_idx: None,
+            selected_audio_idx: None,
+            pending_autosave_recovery: None,
             playhead_s: 0.0,
             playing: false,
             last_tick: Instant::now(),
             last_autosave: Instant::now(),
             camera_override: None,
-            tool: DrawTool::Navigate,
-            draft_points: Vec::new(),
+            tool: DrawTool::Select,
+            pen_kind: PenKind::Route,
+            draft_nodes: Vec::new(),
+            pen_dragging_node: None,
+            pen_press_pos: None,
+            active_vertex_idx: None,
+            dragging_vertex: None,
+            pending_undo_snapshot: None,
             tiles,
             search_client,
             search_query: String::new(),
@@ -161,6 +182,61 @@ impl TerraCraftApp {
     pub fn record_snapshot(&mut self, prev: Project) {
         let next = self.project.clone();
         self.history.push(prev, next);
+    }
+
+    pub fn select_layer(&mut self, idx: usize) {
+        if self.selected_layer_idx != Some(idx) {
+            self.active_vertex_idx = None;
+            self.dragging_vertex = None;
+        }
+        self.selected_layer_idx = Some(idx);
+        self.selected_audio_idx = None;
+    }
+
+    pub fn select_audio(&mut self, idx: usize) {
+        self.selected_audio_idx = Some(idx);
+        self.selected_layer_idx = None;
+        self.selected_kf_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+    }
+
+    pub fn select_camera(&mut self) {
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+    }
+
+    pub fn select_camera_kf(&mut self, idx: usize) {
+        self.selected_kf_idx = Some(idx);
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+    }
+
+    pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
+        match load_project(source_path) {
+            Ok(p) => {
+                self.project = p;
+                self.project_path = Some(orig_path.clone());
+                self.last_disk_mtime = std::fs::metadata(&orig_path)
+                    .and_then(|m| m.modified())
+                    .ok();
+                self.last_mtime_check = Instant::now();
+                self.active_scene_idx = 0;
+                self.selected_layer_idx = None;
+                self.selected_kf_idx = None;
+                self.selected_audio_idx = None;
+                self.playhead_s = 0.0;
+                self.playing = false;
+                self.audio.stop();
+                self.camera_override = None;
+                self.status_msg = status;
+            }
+            Err(e) => self.status_msg = format!("Open failed: {e}"),
+        }
     }
 
     pub fn add_camera_keyframe(&mut self) {
@@ -328,6 +404,7 @@ impl TerraCraftApp {
                                     rings,
                                     style: PolygonStyle::default(),
                                     draw_on_s: Some((0.0, dur.min(3.0))),
+                                    bezier_nodes: Vec::new(),
                                 },
                             ),
                             GeoGeometry::LineString(points) => Layer::new(
@@ -338,6 +415,7 @@ impl TerraCraftApp {
                                     style: RouteStyle::default(),
                                     draw_on_s: Some((0.0, dur.min(3.0))),
                                     curved_arc: false,
+                                    bezier_nodes: Vec::new(),
                                 },
                             ),
                             GeoGeometry::Point(pt) => Layer::new(
@@ -395,19 +473,12 @@ impl TerraCraftApp {
             .add_filter("TerraCraft Project", &["terracraft.json", "json"])
             .pick_file()
         {
-            match load_project(&path) {
-                Ok(p) => {
-                    self.project = p;
-                    self.project_path = Some(path.clone());
-                    self.last_disk_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    self.last_mtime_check = Instant::now();
-                    self.active_scene_idx = 0;
-                    self.selected_layer_idx = None;
-                    self.playhead_s = 0.0;
-                    self.camera_override = None;
-                    self.status_msg = format!("Opened {}", path.display());
-                }
-                Err(e) => self.status_msg = format!("Open failed: {e}"),
+            if let Some(autosave_path) = detect_newer_autosave(&path) {
+                self.pending_autosave_recovery = Some((path, autosave_path));
+                self.status_msg = "Newer auto-save found".into();
+            } else {
+                let status = format!("Opened {}", path.display());
+                self.load_project_from_path(path.clone(), &path, status);
             }
         }
     }
@@ -445,39 +516,56 @@ impl TerraCraftApp {
     }
 
     pub fn finish_draft_shape(&mut self) {
-        if self.draft_points.len() < 2 {
-            self.draft_points.clear();
+        let min_pts = self.pen_kind.min_points();
+        if self.draft_nodes.len() < min_pts {
+            let label = match self.pen_kind {
+                PenKind::Polygon => "polygon",
+                PenKind::Route => "route",
+            };
+            self.status_msg = format!("Need at least {min_pts} points for a {label}");
             return;
         }
         let prev = self.project.clone();
         let dur = self.active_scene().duration_s;
-        let pts = std::mem::take(&mut self.draft_points);
-        let layer = match self.tool {
-            DrawTool::DrawPolygon if pts.len() >= 3 => Layer::new(
-                "Custom Polygon",
-                dur,
-                LayerKind::Polygon {
-                    rings: vec![pts],
-                    style: PolygonStyle::default(),
-                    draw_on_s: None,
-                },
-            ),
-            DrawTool::DrawRoute => Layer::new(
-                "Custom Route",
-                dur,
-                LayerKind::Route {
-                    points: pts,
-                    style: RouteStyle::default(),
-                    draw_on_s: Some((0.0, dur.min(3.0))),
-                    curved_arc: false,
-                },
-            ),
-            _ => return,
+        let nodes = std::mem::take(&mut self.draft_nodes);
+        let layer = match self.pen_kind {
+            PenKind::Polygon => {
+                let rings = vec![sample_bezier_path(&nodes, true, DEFAULT_BEZIER_SEGMENTS)];
+                Layer::new(
+                    "Custom Polygon",
+                    dur,
+                    LayerKind::Polygon {
+                        rings,
+                        style: PolygonStyle::default(),
+                        draw_on_s: None,
+                        bezier_nodes: nodes,
+                    },
+                )
+            }
+            PenKind::Route => {
+                let points = sample_bezier_path(&nodes, false, DEFAULT_BEZIER_SEGMENTS);
+                Layer::new(
+                    "Custom Route",
+                    dur,
+                    LayerKind::Route {
+                        points,
+                        style: RouteStyle::default(),
+                        draw_on_s: Some((0.0, dur.min(3.0))),
+                        curved_arc: false,
+                        bezier_nodes: nodes,
+                    },
+                )
+            }
         };
+        let label = layer.name.clone();
         self.active_scene_mut().layers.push(layer);
-        self.tool = DrawTool::Navigate;
+        let new_idx = self.active_scene().layers.len() - 1;
+        self.select_layer(new_idx);
+        self.tool = DrawTool::Select;
+        self.pen_dragging_node = None;
+        self.pen_press_pos = None;
         self.record_snapshot(prev);
-        self.status_msg = "Added drawn shape".into();
+        self.status_msg = format!("Added {label}");
     }
 }
 
@@ -499,6 +587,7 @@ impl eframe::App for TerraCraftApp {
                     rings,
                     style: PolygonStyle::default(),
                     draw_on_s: None,
+                    bezier_nodes: Vec::new(),
                 },
             ));
             self.record_snapshot(prev);
@@ -532,7 +621,12 @@ impl eframe::App for TerraCraftApp {
         }
         // Poll for external .terracraft.json edits (e.g. from tc-mcp) every ~1.0s when idle
         if let Some(ref p) = self.project_path {
-            if !self.playing && self.dragging_layer_idx.is_none() && !self.export.running {
+            if !self.playing
+                && self.dragging_layer_idx.is_none()
+                && self.dragging_vertex.is_none()
+                && self.pen_dragging_node.is_none()
+                && !self.export.running
+            {
                 if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
                     self.last_mtime_check = now;
                     if let Ok(mtime) = std::fs::metadata(p).and_then(|m| m.modified()) {
@@ -561,6 +655,23 @@ impl eframe::App for TerraCraftApp {
                                     None
                                 } else {
                                     self.selected_layer_idx.map(|i| i.min(layer_count - 1))
+                                };
+                                let audio_count = self.project.audio_tracks.len();
+                                self.selected_audio_idx = if audio_count == 0 {
+                                    None
+                                } else {
+                                    self.selected_audio_idx.map(|i| i.min(audio_count - 1))
+                                };
+                                let kf_count = self
+                                    .project
+                                    .scenes
+                                    .get(self.active_scene_idx)
+                                    .map(|s| s.camera_keyframes.len())
+                                    .unwrap_or(0);
+                                self.selected_kf_idx = if kf_count == 0 {
+                                    None
+                                } else {
+                                    self.selected_kf_idx.map(|i| i.min(kf_count - 1))
                                 };
                                 self.status_msg = "Reloaded external changes".into();
                             }
@@ -591,6 +702,37 @@ impl eframe::App for TerraCraftApp {
                 cam.bearing = 0.0;
                 cam.pitch = 0.0;
                 self.camera_override = Some(cam);
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::V)) {
+                self.tool = DrawTool::Select;
+                self.pen_dragging_node = None;
+                self.pen_press_pos = None;
+            }
+            if ctx.input(|i| i.key_pressed(egui::Key::P)) {
+                self.tool = DrawTool::Pen;
+                self.dragging_vertex = None;
+                self.dragging_layer_idx = None;
+                self.pending_undo_snapshot = None;
+            }
+            if self.tool == DrawTool::Pen
+                && !self.export.open_dialog
+                && self.pending_autosave_recovery.is_none()
+            {
+                if ctx.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                    self.draft_nodes.pop();
+                    self.pen_dragging_node = None;
+                    self.pen_press_pos = None;
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.finish_draft_shape();
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.draft_nodes.clear();
+                    self.pen_dragging_node = None;
+                    self.pen_press_pos = None;
+                    self.tool = DrawTool::Select;
+                    self.status_msg = "Cancelled draft".into();
+                }
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::S)) {
                 self.save_project(false);
@@ -627,6 +769,7 @@ impl eframe::App for TerraCraftApp {
         panels::draw_right_dock(self, ctx);
         crate::timeline::draw_bottom_timeline(self, ctx);
         panels::draw_export_modal(self, ctx);
+        panels::draw_autosave_recovery_modal(self, ctx);
 
         // Central interactive map viewport (ALWAYS centered for both 9:16 and 16:9)
         egui::CentralPanel::default()
@@ -648,79 +791,337 @@ impl eframe::App for TerraCraftApp {
             );
 
             let mut cam = self.current_camera();
-
-            // Direct manipulation: drag any anchored Pin/Text/Image right on the canvas
-            // (in Move mode for selected layer, OR in Pan mode when grabbing directly on an element!)
-            let mut dragged_layer = false;
-            let primary_down = ui.input(|i| i.pointer.primary_down());
+            let (primary_down, primary_pressed, alt_held, pointer_pos, pointer_delta) =
+                ui.input(|i| {
+                    (
+                        i.pointer.primary_down(),
+                        i.pointer.primary_pressed(),
+                        i.modifiers.alt,
+                        i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                        i.pointer.delta(),
+                    )
+                });
             if !primary_down {
                 self.dragging_layer_idx = None;
+                self.dragging_vertex = None;
+                self.pen_dragging_node = None;
+                self.pen_press_pos = None;
+                self.pending_undo_snapshot = None;
             }
-            if response.drag_started_by(egui::PointerButton::Primary) {
-                if self.tool == DrawTool::MoveLayer {
-                    self.dragging_layer_idx = self.selected_layer_idx;
-                } else if self.tool == DrawTool::Navigate {
-                    if let Some(pos) = response.interact_pointer_pos() {
-                        let scene_idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
-                        let scene = &self.project.scenes[scene_idx];
-                        let mut hit: Option<(usize, f32)> = None;
-                        for (i, layer) in scene.layers.iter().enumerate() {
-                            if !layer.visible || layer.locked || self.playhead_s < layer.in_s || self.playhead_s > layer.out_s {
-                                continue;
-                            }
-                            let Some(base_anchor) = layer.anchor() else { continue };
-                            let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
-                                Anchor {
-                                    lon: kf.lon,
-                                    lat: kf.lat,
-                                    height: kf.height,
-                                    orientation: base_anchor.orientation,
-                                    ref_zoom: base_anchor.ref_zoom,
-                                    scale_with_zoom: base_anchor.scale_with_zoom,
-                                }
-                            } else {
-                                *base_anchor
-                            };
-                            if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
-                                let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
-                                let dist = sp.distance(pos);
-                                if dist <= 28.0 && hit.map(|(_, best)| dist < best).unwrap_or(true) {
-                                    hit = Some((i, dist));
-                                }
-                            }
+
+            // Snapshot editable vertex geometry for the currently selected Route/Polygon layer.
+            let editable_geom: Option<(usize, Vec<BezierNode>, bool)> = if !self.playing {
+                self.selected_layer_idx.and_then(|idx| {
+                    let scene_idx = self
+                        .active_scene_idx
+                        .min(self.project.scenes.len().saturating_sub(1));
+                    let layer = self.project.scenes[scene_idx].layers.get(idx)?;
+                    if !layer.visible || layer.locked {
+                        return None;
+                    }
+                    let (nodes, closed) = layer_display_nodes(&layer.kind)?;
+                    Some((idx, nodes, closed))
+                })
+            } else {
+                None
+            };
+            if let Some((_, ref nodes, _)) = editable_geom {
+                if self.active_vertex_idx.map(|i| i >= nodes.len()).unwrap_or(false) {
+                    self.active_vertex_idx = None;
+                }
+            }
+
+            let mut hovered_vertex_target: Option<VertexDragTarget> = None;
+            let mut hovered_anchor_idx: Option<usize> = None;
+            let mut pen_close_hover = false;
+
+            // Compute screen-space anchored element hit-test helper
+            let hit_test_anchors = |pos: egui::Pos2, app: &TerraCraftApp, cam: &CameraState| {
+                let scene_idx = app
+                    .active_scene_idx
+                    .min(app.project.scenes.len().saturating_sub(1));
+                let scene = &app.project.scenes[scene_idx];
+                let mut hit: Option<(usize, f32)> = None;
+                for (i, layer) in scene.layers.iter().enumerate() {
+                    if !layer.visible
+                        || layer.locked
+                        || app.playhead_s < layer.in_s
+                        || app.playhead_s > layer.out_s
+                    {
+                        continue;
+                    }
+                    let Some(base_anchor) = layer.anchor() else {
+                        continue;
+                    };
+                    let eff = if let Some(kf) =
+                        evaluate_layer_keyframe(&layer.keyframes, app.playhead_s)
+                    {
+                        Anchor {
+                            lon: kf.lon,
+                            lat: kf.lat,
+                            height: kf.height,
+                            orientation: base_anchor.orientation,
+                            ref_zoom: base_anchor.ref_zoom,
+                            scale_with_zoom: base_anchor.scale_with_zoom,
                         }
-                        if let Some((i, _)) = hit {
-                            self.selected_layer_idx = Some(i);
-                            self.dragging_layer_idx = Some(i);
+                    } else {
+                        *base_anchor
+                    };
+                    if let Some(tx) = project_anchor(cam, &eff, None, vw, vh) {
+                        let sp = egui::pos2(
+                            rect.left() + tx.screen_pos.x,
+                            rect.top() + tx.screen_pos.y,
+                        );
+                        let dist = sp.distance(pos);
+                        if dist <= 28.0 && hit.map(|(_, best)| dist < best).unwrap_or(true) {
+                            hit = Some((i, dist));
                         }
                     }
                 }
-            }
-            if let (Some(idx), true, Some(pos)) = (
-                self.dragging_layer_idx,
-                response.dragged_by(egui::PointerButton::Primary),
-                response.interact_pointer_pos(),
-            ) {
-                if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
-                    let t = self.playhead_s;
-                    if let Some(layer) = self.active_scene_mut().layers.get_mut(idx) {
-                        if let Some(anchor) = layer.anchor_mut() {
-                            anchor.lon = lon;
-                            anchor.lat = lat;
-                            dragged_layer = true;
-                        }
-                        if let Some(kf) = layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08) {
-                            kf.lon = lon;
-                            kf.lat = lat;
-                        }
-                    }
-                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
-                }
-            }
-            if !dragged_layer
-                && handle_viewport_interactions(ui, rect, &response, &mut cam, self.tool, &mut self.draft_points)
-            {
+                hit.map(|(i, _)| i)
+            };
+
+            // Scroll zoom + right/middle drag tilt/bearing always remain available.
+            if handle_camera_orbit_and_zoom(ui, &response, &mut cam) {
                 self.camera_override = Some(cam);
+            }
+
+            match self.tool {
+                DrawTool::Select => {
+                    // Hover detection for cursor & highlights
+                    if let Some(pos) = pointer_pos {
+                        if response.hovered()
+                            && self.dragging_vertex.is_none()
+                            && self.dragging_layer_idx.is_none()
+                            && !alt_held
+                        {
+                            if let Some((_, ref nodes, _)) = editable_geom {
+                                hovered_vertex_target = hit_test_vertices_and_handles(
+                                    pos,
+                                    rect,
+                                    &cam,
+                                    nodes,
+                                    self.active_vertex_idx,
+                                );
+                            }
+                            if hovered_vertex_target.is_none() {
+                                hovered_anchor_idx = hit_test_anchors(pos, self, &cam);
+                            }
+                            if hovered_vertex_target.is_some() || hovered_anchor_idx.is_some() {
+                                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                            }
+                        }
+                    }
+
+                    // Right-click a vertex to delete it (keeping min 2 for Route / min 3 for Polygon)
+                    if response.secondary_clicked() {
+                        if let (Some(pos), Some((layer_idx, ref nodes, closed))) =
+                            (response.interact_pointer_pos(), editable_geom.as_ref())
+                        {
+                            if let Some(VertexDragTarget::Node(vidx)) =
+                                hit_test_vertices_and_handles(
+                                    pos,
+                                    rect,
+                                    &cam,
+                                    nodes,
+                                    self.active_vertex_idx,
+                                )
+                            {
+                                let min_nodes = if *closed { 3 } else { 2 };
+                                if nodes.len() > min_nodes {
+                                    let prev = self.project.clone();
+                                    let layer_idx = *layer_idx;
+                                    if let Some(layer) =
+                                        self.active_scene_mut().layers.get_mut(layer_idx)
+                                    {
+                                        mutate_bezier_nodes_and_resample(
+                                            &mut layer.kind,
+                                            |bn, _| {
+                                                if vidx < bn.len() {
+                                                    bn.remove(vidx);
+                                                }
+                                            },
+                                        );
+                                    }
+                                    self.active_vertex_idx = None;
+                                    self.record_snapshot(prev);
+                                    self.status_msg = "Deleted vertex".into();
+                                } else {
+                                    self.status_msg = format!(
+                                        "Minimum {min_nodes} vertices required"
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    // Primary press: Alt+Drag always pans; otherwise try vertex/handle, then anchor.
+                    if primary_pressed && response.hovered() && !alt_held {
+                        if let Some(pos) = pointer_pos {
+                            if let Some((_, ref nodes, _)) = editable_geom {
+                                if let Some(target) = hit_test_vertices_and_handles(
+                                    pos,
+                                    rect,
+                                    &cam,
+                                    nodes,
+                                    self.active_vertex_idx,
+                                ) {
+                                    self.active_vertex_idx = Some(target.node_index());
+                                    self.dragging_vertex = Some(target);
+                                    self.pending_undo_snapshot = Some(self.project.clone());
+                                }
+                            }
+                            if self.dragging_vertex.is_none() {
+                                if let Some(i) = hit_test_anchors(pos, self, &cam) {
+                                    self.select_layer(i);
+                                    self.dragging_layer_idx = Some(i);
+                                    self.pending_undo_snapshot = Some(self.project.clone());
+                                }
+                            }
+                        }
+                    }
+
+                    // Active vertex or handle drag
+                    let mut consumed_drag = false;
+                    if let (Some(target), true, Some(pos)) =
+                        (self.dragging_vertex, primary_down, pointer_pos)
+                    {
+                        consumed_drag = true;
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if pointer_delta.length_sq() > 0.01 {
+                            if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
+                                if let Some(prev) = self.pending_undo_snapshot.take() {
+                                    self.record_snapshot(prev);
+                                }
+                                if let Some(layer_idx) = self.selected_layer_idx {
+                                    if let Some(layer) =
+                                        self.active_scene_mut().layers.get_mut(layer_idx)
+                                    {
+                                        mutate_bezier_nodes_and_resample(
+                                            &mut layer.kind,
+                                            |nodes, _| match target {
+                                                VertexDragTarget::Node(i) => {
+                                                    if let Some(node) = nodes.get_mut(i) {
+                                                        node.pos = lonlat;
+                                                    }
+                                                }
+                                                VertexDragTarget::Handle(i, side) => {
+                                                    if let Some(node) = nodes.get_mut(i) {
+                                                        apply_handle_drag(
+                                                            node,
+                                                            side,
+                                                            lonlat,
+                                                            alt_held,
+                                                        );
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    } else if let (Some(idx), true, Some(pos)) =
+                        (self.dragging_layer_idx, primary_down, pointer_pos)
+                    {
+                        consumed_drag = true;
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if pointer_delta.length_sq() > 0.01 {
+                            if let Some([lon, lat]) = screen_to_lonlat(pos, rect, &cam) {
+                                if let Some(prev) = self.pending_undo_snapshot.take() {
+                                    self.record_snapshot(prev);
+                                }
+                                let t = self.playhead_s;
+                                if let Some(layer) =
+                                    self.active_scene_mut().layers.get_mut(idx)
+                                {
+                                    if let Some(anchor) = layer.anchor_mut() {
+                                        anchor.lon = lon;
+                                        anchor.lat = lat;
+                                    }
+                                    if let Some(kf) =
+                                        layer.keyframes.iter_mut().find(|k| (k.t - t).abs() < 0.08)
+                                    {
+                                        kf.lon = lon;
+                                        kf.lat = lat;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Empty map drag OR Alt + Left Drag always pans the camera.
+                    if !consumed_drag && response.dragged_by(egui::PointerButton::Primary) {
+                        pan_camera(&mut cam, rect, response.drag_delta());
+                        self.camera_override = Some(cam);
+                    }
+                }
+                DrawTool::Pen => {
+                    // Check if hovering first vertex to close a Polygon (>= 3 nodes)
+                    if let Some(pos) = pointer_pos {
+                        if self.pen_kind == PenKind::Polygon && self.draft_nodes.len() >= 3 {
+                            if let Some(first_sp) = project_lonlat(
+                                self.draft_nodes[0].pos[0],
+                                self.draft_nodes[0].pos[1],
+                                rect,
+                                &cam,
+                            ) {
+                                if first_sp.distance(pos) <= CLOSE_POLYGON_RADIUS_PX {
+                                    pen_close_hover = true;
+                                }
+                            }
+                        }
+                        if response.hovered() {
+                            ctx.set_cursor_icon(if pen_close_hover {
+                                egui::CursorIcon::PointingHand
+                            } else {
+                                egui::CursorIcon::Crosshair
+                            });
+                        }
+                    }
+
+                    if alt_held {
+                        if response.dragged_by(egui::PointerButton::Primary) {
+                            pan_camera(&mut cam, rect, response.drag_delta());
+                            self.camera_override = Some(cam);
+                        }
+                    } else {
+                        // Pointer down appends a new BezierNode immediately (or closes Polygon).
+                        if primary_pressed && response.hovered() {
+                            if let Some(pos) = pointer_pos {
+                                if pen_close_hover {
+                                    self.finish_draft_shape();
+                                } else if let Some(lonlat) = screen_to_lonlat(pos, rect, &cam) {
+                                    self.draft_nodes.push(BezierNode::sharp(lonlat));
+                                    let idx = self.draft_nodes.len() - 1;
+                                    self.pen_dragging_node = Some(idx);
+                                    self.pen_press_pos = Some(pos);
+                                }
+                            }
+                        }
+
+                        // Holding and dragging right after pointer down pulls symmetric Bezier handles.
+                        if let (Some(node_idx), true, Some(pos), Some(press_pos)) = (
+                            self.pen_dragging_node,
+                            primary_down,
+                            pointer_pos,
+                            self.pen_press_pos,
+                        ) {
+                            if pos.distance(press_pos) >= 3.0 {
+                                if let Some(cur) = screen_to_lonlat(pos, rect, &cam) {
+                                    if let Some(node) = self.draft_nodes.get_mut(node_idx) {
+                                        apply_handle_drag(
+                                            node,
+                                            crate::viewport::HandleSide::Out,
+                                            cur,
+                                            false,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             let rw = (vw as u32).clamp(160, 1280);
@@ -751,6 +1152,7 @@ impl eframe::App for TerraCraftApp {
                                 min_island_ratio: 0.0,
                             },
                             draw_on_s: None,
+                            bezier_nodes: Vec::new(),
                         },
                     ));
                     preview_scene_opt = Some(cloned);
@@ -800,30 +1202,65 @@ impl eframe::App for TerraCraftApp {
                 egui::StrokeKind::Outside,
             );
 
-            // Show anchor crosshair ONLY when Move tool is active or while actively dragging an element
-            let show_crosshair = (self.tool == DrawTool::MoveLayer || self.dragging_layer_idx.is_some()) && !self.playing;
-            if show_crosshair {
-                if let Some(idx) = self.selected_layer_idx {
-                    if let Some(layer) = self.active_scene().layers.get(idx) {
-                        if let Some(base_anchor) = layer.anchor() {
-                            let eff = if let Some(kf) = evaluate_layer_keyframe(&layer.keyframes, self.playhead_s) {
-                                Anchor {
-                                    lon: kf.lon,
-                                    lat: kf.lat,
-                                    height: kf.height,
-                                    orientation: base_anchor.orientation,
-                                    ref_zoom: base_anchor.ref_zoom,
-                                    scale_with_zoom: base_anchor.scale_with_zoom,
+            // Interactive overlays painted on top of the viewport frame
+            if !self.playing {
+                if self.tool == DrawTool::Pen {
+                    let cursor_lonlat = pointer_pos
+                        .filter(|p| rect.contains(*p))
+                        .and_then(|p| screen_to_lonlat(p, rect, &cam));
+                    paint_pen_overlay(
+                        painter,
+                        rect,
+                        &cam,
+                        &self.draft_nodes,
+                        self.pen_kind,
+                        cursor_lonlat,
+                        self.pen_dragging_node,
+                        pen_close_hover,
+                    );
+                } else {
+                    // Draw editable vertex dots & Bezier handles for selected manual Route/Polygon
+                    if let Some((_, ref nodes, _)) = editable_geom {
+                        paint_edit_vertices_overlay(
+                            painter,
+                            rect,
+                            &cam,
+                            nodes,
+                            self.active_vertex_idx,
+                            hovered_vertex_target.or(self.dragging_vertex),
+                        );
+                    }
+
+                    // Draw subtle highlight ring for hovered or actively dragged anchored element
+                    let highlight_idx = self.dragging_layer_idx.or(hovered_anchor_idx);
+                    if let Some(idx) = highlight_idx {
+                        if let Some(layer) = self.active_scene().layers.get(idx) {
+                            if let Some(base_anchor) = layer.anchor() {
+                                let eff = if let Some(kf) =
+                                    evaluate_layer_keyframe(&layer.keyframes, self.playhead_s)
+                                {
+                                    Anchor {
+                                        lon: kf.lon,
+                                        lat: kf.lat,
+                                        height: kf.height,
+                                        orientation: base_anchor.orientation,
+                                        ref_zoom: base_anchor.ref_zoom,
+                                        scale_with_zoom: base_anchor.scale_with_zoom,
+                                    }
+                                } else {
+                                    *base_anchor
+                                };
+                                if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
+                                    let sp = egui::pos2(
+                                        rect.left() + tx.screen_pos.x,
+                                        rect.top() + tx.screen_pos.y,
+                                    );
+                                    paint_anchor_highlight(
+                                        painter,
+                                        sp,
+                                        self.dragging_layer_idx.is_some(),
+                                    );
                                 }
-                            } else {
-                                *base_anchor
-                            };
-                            if let Some(tx) = project_anchor(&cam, &eff, None, vw, vh) {
-                                let sp = egui::pos2(rect.left() + tx.screen_pos.x, rect.top() + tx.screen_pos.y);
-                                let col = egui::Color32::from_rgb(90, 225, 255);
-                                painter.circle_stroke(sp, 14.0, egui::Stroke::new(1.5_f32, col));
-                                painter.line_segment([sp + egui::vec2(-18.0, 0.0), sp + egui::vec2(18.0, 0.0)], egui::Stroke::new(1.0_f32, col));
-                                painter.line_segment([sp + egui::vec2(0.0, -18.0), sp + egui::vec2(0.0, 18.0)], egui::Stroke::new(1.0_f32, col));
                             }
                         }
                     }

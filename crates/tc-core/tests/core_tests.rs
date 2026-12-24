@@ -2,7 +2,8 @@ use std::fs;
 use std::time::{Duration, SystemTime};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    AspectRatio, BackgroundMode, LayerKind, MapBackground, PolygonStyle, Project, Scene,
+    sample_bezier_path, AspectRatio, BackgroundMode, BezierNode, LayerKind, MapBackground,
+    PolygonStyle, Project, Scene,
 };
 use tc_core::storage::{
     autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
@@ -189,4 +190,102 @@ fn legacy_polygon_style_without_island_filter_fields_deserializes_with_defaults(
     let defaults = PolygonStyle::default();
     assert!(!defaults.mainland_only);
     assert_eq!(defaults.min_island_ratio, 0.0);
+}
+
+#[test]
+fn sample_bezier_path_straight_curved_and_closed_ring() {
+    // Straight open segment emits exact endpoints without extra subdivisions.
+    let straight = vec![BezierNode::sharp([0.0, 0.0]), BezierNode::sharp([10.0, 0.0])];
+    let sampled_straight = sample_bezier_path(&straight, false, 20);
+    assert_eq!(sampled_straight, vec![[0.0, 0.0], [10.0, 0.0]]);
+
+    // Curved open segment emits 21 points and midpoint bows upward toward handles.
+    let curved = vec![
+        BezierNode {
+            pos: [0.0, 0.0],
+            handle_in: [0.0, 0.0],
+            handle_out: [0.0, 4.0],
+        },
+        BezierNode {
+            pos: [10.0, 0.0],
+            handle_in: [0.0, 4.0],
+            handle_out: [0.0, 0.0],
+        },
+    ];
+    let sampled_curved = sample_bezier_path(&curved, false, 20);
+    assert_eq!(sampled_curved.len(), 21);
+    assert_eq!(sampled_curved[0], [0.0, 0.0]);
+    assert_eq!(sampled_curved[20], [10.0, 0.0]);
+    let mid = sampled_curved[10];
+    assert!((mid[0] - 5.0).abs() < 1e-6);
+    assert!((mid[1] - 3.0).abs() < 1e-6);
+
+    // Closed polygon ring closes cleanly (first == last).
+    let tri = vec![
+        BezierNode::sharp([0.0, 0.0]),
+        BezierNode::sharp([10.0, 0.0]),
+        BezierNode::sharp([5.0, 8.0]),
+    ];
+    let sampled_tri = sample_bezier_path(&tri, true, 20);
+    assert_eq!(sampled_tri.len(), 4);
+    assert_eq!(sampled_tri.first(), sampled_tri.last());
+    assert_eq!(sampled_tri[0], [0.0, 0.0]);
+
+    // Closed curved ring still enforces exact closure.
+    let curved_tri = vec![
+        BezierNode {
+            pos: [0.0, 0.0],
+            handle_in: [-1.0, 0.0],
+            handle_out: [2.0, 3.0],
+        },
+        BezierNode::sharp([10.0, 0.0]),
+        BezierNode::sharp([5.0, 8.0]),
+    ];
+    let sampled_ctri = sample_bezier_path(&curved_tri, true, 20);
+    // start (1) + seg0 curved (20) + seg1 straight (1) + seg2 curved (20) = 42
+    assert_eq!(sampled_ctri.len(), 42);
+    assert_eq!(sampled_ctri.first(), sampled_ctri.last());
+}
+
+#[test]
+fn legacy_polygon_and_route_without_bezier_nodes_deserialize_cleanly() {
+    let legacy_poly = r#"{
+        "type": "polygon",
+        "rings": [[[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 0.0]]],
+        "style": {
+            "fill": [255, 118, 128, 72],
+            "stroke": [255, 118, 128, 255],
+            "stroke_width": 4.0
+        }
+    }"#;
+    let poly: LayerKind = serde_json::from_str(legacy_poly).expect("legacy polygon loads");
+    match poly {
+        LayerKind::Polygon { bezier_nodes, rings, .. } => {
+            assert!(bezier_nodes.is_empty());
+            assert_eq!(rings[0].len(), 4);
+        }
+        other => panic!("expected Polygon, got {other:?}"),
+    }
+
+    let legacy_route = r#"{
+        "type": "route",
+        "points": [[106.8, -6.2], [112.7, -7.2]],
+        "style": {
+            "color": [255, 218, 92, 255],
+            "width": 5.0
+        }
+    }"#;
+    let route: LayerKind = serde_json::from_str(legacy_route).expect("legacy route loads");
+    match route {
+        LayerKind::Route { bezier_nodes, points, .. } => {
+            assert!(bezier_nodes.is_empty());
+            assert_eq!(points.len(), 2);
+        }
+        other => panic!("expected Route, got {other:?}"),
+    }
+
+    // BezierNode with omitted handles defaults to [0.0, 0.0].
+    let node: BezierNode = serde_json::from_str(r#"{"pos": [1.0, 2.0]}"#).expect("node loads");
+    assert_eq!(node.handle_in, [0.0, 0.0]);
+    assert_eq!(node.handle_out, [0.0, 0.0]);
 }

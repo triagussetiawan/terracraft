@@ -23,6 +23,7 @@ fn make_test_project(duration_s: f64) -> Project {
             ]],
             style: PolygonStyle::default(),
             draw_on_s: Some((0.0, duration_s * 0.5)),
+            bezier_nodes: Vec::new(),
         },
     ));
     p

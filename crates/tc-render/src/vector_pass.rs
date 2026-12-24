@@ -22,6 +22,7 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, layers: &[La
                 rings,
                 style,
                 draw_on_s,
+                ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
                 draw_polygon_layer(pixmap, cam, vp, rings, style, progress);
@@ -31,6 +32,7 @@ pub fn render_vector_layers(pixmap: &mut Pixmap, cam: &CameraState, layers: &[La
                 style,
                 draw_on_s,
                 curved_arc,
+                ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
                 draw_route_layer(pixmap, cam, vp, points, style, progress, *curved_arc);

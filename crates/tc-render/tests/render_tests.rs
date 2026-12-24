@@ -38,6 +38,7 @@ fn make_scene_with_box(dim_outside: f32) -> (Scene, CameraState) {
                 min_island_ratio: 0.0,
             },
             draw_on_s: None,
+            bezier_nodes: Vec::new(),
         },
     ));
     let cam = CameraState {
@@ -517,6 +518,7 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
                     min_island_ratio: 0.0,
                 },
                 draw_on_s: None,
+                bezier_nodes: Vec::new(),
             },
         );
         render_vector_layers(&mut pixmap, &cam, &[layer], 0.0);

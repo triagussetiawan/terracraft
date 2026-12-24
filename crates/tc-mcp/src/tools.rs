@@ -270,6 +270,7 @@ pub fn tool_definitions() -> Value {
                     "width_px": { "type": "number", "exclusiveMinimum": 0 },
                     "height_px": { "type": "number", "exclusiveMinimum": 0 },
                     "orientation": { "type": "string", "enum": ["flat_on_map", "billboard", "follow_path"] },
+                    "path_layer_id": { "type": "string" },
                     "scale_with_zoom": { "type": "boolean" },
                     "ref_zoom": { "type": "number" },
                     "in_s": { "type": "number", "minimum": 0 },
@@ -714,6 +715,7 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
             rings,
             style,
             draw_on_s,
+            bezier_nodes: Vec::new(),
         },
     );
     layer.in_s = in_s;
@@ -900,6 +902,7 @@ fn tool_add_route_layer(args: &Value) -> Result<Value, String> {
             style,
             draw_on_s,
             curved_arc,
+            bezier_nodes: Vec::new(),
         },
     );
     layer.in_s = in_s;
@@ -931,7 +934,18 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
         Some(_) => return Err("Parameter 'height_px' must be > 0".into()),
         None => 96.0,
     };
-    let orientation = parse_orientation(opt_str(args, "orientation"))?;
+    let path_layer_id = match opt_str(args, "path_layer_id") {
+        Some(s) if s.trim().is_empty() => {
+            return Err("Parameter 'path_layer_id' must be a non-empty string".into());
+        }
+        Some(s) => Some(s.to_string()),
+        None => None,
+    };
+    let orientation = match opt_str(args, "orientation") {
+        Some(explicit) => parse_orientation(Some(explicit))?,
+        None if path_layer_id.is_some() => OrientationMode::FollowPath,
+        None => OrientationMode::Billboard,
+    };
     let scale_with_zoom = opt_bool(args, "scale_with_zoom")?.unwrap_or(false);
     let ref_zoom = opt_f64(args, "ref_zoom")?;
 
@@ -961,7 +975,7 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
             },
             width_px,
             height_px,
-            path_layer_id: None,
+            path_layer_id: path_layer_id.clone(),
         },
     );
     layer.in_s = in_s;
@@ -970,9 +984,17 @@ fn tool_add_image_layer(args: &Value) -> Result<Value, String> {
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
+    let orientation_str = match orientation {
+        OrientationMode::FlatOnMap => "flat_on_map",
+        OrientationMode::Billboard => "billboard",
+        OrientationMode::FollowPath => "follow_path",
+    };
+
     Ok(json!({
         "layer_id": layer_id,
-        "name": name
+        "name": name,
+        "orientation": orientation_str,
+        "path_layer_id": path_layer_id
     }))
 }
 

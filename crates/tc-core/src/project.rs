@@ -331,6 +331,94 @@ impl Layer {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BezierNode {
+    /// Anchor position in `[lon, lat]`.
+    pub pos: [f64; 2],
+    /// Incoming control handle offset relative to `pos` in `[dlon, dlat]` (`[0.0, 0.0]` = sharp corner).
+    #[serde(default)]
+    pub handle_in: [f64; 2],
+    /// Outgoing control handle offset relative to `pos` in `[dlon, dlat]` (`[0.0, 0.0]` = sharp corner).
+    #[serde(default)]
+    pub handle_out: [f64; 2],
+}
+
+impl BezierNode {
+    pub fn sharp(pos: [f64; 2]) -> Self {
+        Self {
+            pos,
+            handle_in: [0.0, 0.0],
+            handle_out: [0.0, 0.0],
+        }
+    }
+
+    pub fn has_handle_in(&self) -> bool {
+        self.handle_in[0].abs() >= 1e-9 || self.handle_in[1].abs() >= 1e-9
+    }
+
+    pub fn has_handle_out(&self) -> bool {
+        self.handle_out[0].abs() >= 1e-9 || self.handle_out[1].abs() >= 1e-9
+    }
+}
+
+pub fn eval_cubic_bezier(n0: &BezierNode, n1: &BezierNode, t: f64) -> [f64; 2] {
+    let p0 = n0.pos;
+    let p1 = [n0.pos[0] + n0.handle_out[0], n0.pos[1] + n0.handle_out[1]];
+    let p2 = [n1.pos[0] + n1.handle_in[0], n1.pos[1] + n1.handle_in[1]];
+    let p3 = n1.pos;
+    let u = 1.0 - t;
+    let b0 = u * u * u;
+    let b1 = 3.0 * u * u * t;
+    let b2 = 3.0 * u * t * t;
+    let b3 = t * t * t;
+    [
+        b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+        b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1],
+    ]
+}
+
+/// Sample a Cubic Bezier path of `BezierNode`s into `[lon, lat]` polyline points.
+/// Emits straight segment endpoints when both handles are zero (`< 1e-9`).
+/// When `closed == true`, closes the ring cleanly (`first == last`).
+pub fn sample_bezier_path(
+    nodes: &[BezierNode],
+    closed: bool,
+    segments_per_curve: usize,
+) -> Vec<[f64; 2]> {
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    if nodes.len() == 1 {
+        return vec![nodes[0].pos];
+    }
+
+    let steps = segments_per_curve.max(1);
+    let seg_count = if closed { nodes.len() } else { nodes.len() - 1 };
+    let mut out = Vec::with_capacity(seg_count * 2 + 1);
+    out.push(nodes[0].pos);
+
+    for i in 0..seg_count {
+        let n0 = &nodes[i];
+        let n1 = &nodes[(i + 1) % nodes.len()];
+        if !n0.has_handle_out() && !n1.has_handle_in() {
+            out.push(n1.pos);
+        } else {
+            for s in 1..=steps {
+                let t = s as f64 / steps as f64;
+                out.push(eval_cubic_bezier(n0, n1, t));
+            }
+        }
+    }
+
+    if closed {
+        let first = out[0];
+        if let Some(last) = out.last_mut() {
+            *last = first;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
@@ -339,6 +427,8 @@ pub enum LayerKind {
         style: PolygonStyle,
         #[serde(default)]
         draw_on_s: Option<(f64, f64)>,
+        #[serde(default)]
+        bezier_nodes: Vec<BezierNode>,
     },
     Route {
         points: Vec<[f64; 2]>,
@@ -347,6 +437,8 @@ pub enum LayerKind {
         draw_on_s: Option<(f64, f64)>,
         #[serde(default)]
         curved_arc: bool,
+        #[serde(default)]
+        bezier_nodes: Vec<BezierNode>,
     },
     Text {
         text: String,

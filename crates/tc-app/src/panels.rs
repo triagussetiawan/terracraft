@@ -3,11 +3,11 @@ use crate::theme::{
     self, active_properties_mode, aspect_fps_label, camera_with_reset_view,
     filter_and_rank_search_results, primary_cta_button, truncate_chars, PropertiesMode,
 };
-use crate::viewport::DrawTool;
+use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, Layer, LayerKind, OrientationMode,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, EasingKind, Layer, LayerKind, OrientationMode,
     PolygonStyle, Project, RouteStyle, Scene, TextStyle,
 };
 use tc_tiles::basemap::BASEMAPS;
@@ -107,6 +107,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 app.active_scene_idx = i;
                                 app.selected_layer_idx = None;
                                 app.selected_kf_idx = None;
+                                app.selected_audio_idx = None;
                                 app.playhead_s = 0.0;
                                 app.camera_override = None;
                             }
@@ -124,6 +125,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     app.active_scene_idx = app.project.scenes.len() - 1;
                     app.selected_layer_idx = None;
                     app.selected_kf_idx = None;
+                    app.selected_audio_idx = None;
                     app.playhead_s = 0.0;
                     app.camera_override = None;
                     app.status_msg = format!("Added Scene {n}");
@@ -166,11 +168,17 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.active_scene_idx = 0;
     app.selected_layer_idx = None;
     app.selected_kf_idx = None;
+    app.selected_audio_idx = None;
     app.playhead_s = 0.0;
     app.playing = false;
     app.audio.stop();
     app.camera_override = None;
-    app.draft_points.clear();
+    app.draft_nodes.clear();
+    app.pen_dragging_node = None;
+    app.pen_press_pos = None;
+    app.dragging_vertex = None;
+    app.active_vertex_idx = None;
+    app.pending_undo_snapshot = None;
     app.status_msg = msg.into();
 }
 
@@ -187,36 +195,69 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
 
-                // Mode tools
-                ui.selectable_value(&mut app.tool, DrawTool::Navigate, "Pan")
-                    .on_hover_text("Pan and zoom map, or drag anchored elements directly");
-                ui.selectable_value(&mut app.tool, DrawTool::MoveLayer, "Move")
-                    .on_hover_text("Drag selected Pin, Text, or Image on the map");
-                ui.selectable_value(&mut app.tool, DrawTool::DrawPolygon, "Poly")
-                    .on_hover_text("Click points on the map to draw a polygon");
-                ui.selectable_value(&mut app.tool, DrawTool::DrawRoute, "Route")
-                    .on_hover_text("Click points on the map to draw a route line");
+                // Mode tools (Select [V] & Pen [P])
+                if ui
+                    .selectable_label(app.tool == DrawTool::Select, "Select (V)")
+                    .on_hover_text(
+                        "Pan/zoom map, drag Pin/Text/Image directly, Alt+Drag to force pan, or edit Route/Polygon vertices & Bezier handles",
+                    )
+                    .clicked()
+                {
+                    app.tool = DrawTool::Select;
+                    app.pen_dragging_node = None;
+                    app.pen_press_pos = None;
+                }
+                if ui
+                    .selectable_label(app.tool == DrawTool::Pen, "Pen (P)")
+                    .on_hover_text(
+                        "Click to place corners, click-and-drag for Cubic Bezier curves (Backspace undo, Enter finish, Esc cancel)",
+                    )
+                    .clicked()
+                {
+                    app.tool = DrawTool::Pen;
+                    app.dragging_vertex = None;
+                    app.dragging_layer_idx = None;
+                }
 
-                if matches!(app.tool, DrawTool::DrawPolygon | DrawTool::DrawRoute) {
+                if app.tool == DrawTool::Pen {
+                    ui.separator();
+                    ui.selectable_value(&mut app.pen_kind, PenKind::Route, "Route")
+                        .on_hover_text("Draw an open route or arrow path");
+                    ui.selectable_value(&mut app.pen_kind, PenKind::Polygon, "Polygon")
+                        .on_hover_text("Draw a closed polygon shape");
                     ui.separator();
                     ui.label(
-                        egui::RichText::new(format!("{} pts", app.draft_points.len()))
+                        egui::RichText::new(format!("{} pts", app.draft_nodes.len()))
                             .small()
                             .color(theme::ACCENT_AMBER),
                     );
-                    if ui.small_button("Finish").clicked() {
+                    if ui
+                        .add_enabled(!app.draft_nodes.is_empty(), egui::Button::new("Undo Pt").small())
+                        .on_hover_text("Remove last placed point (Backspace)")
+                        .clicked()
+                    {
+                        app.draft_nodes.pop();
+                        app.pen_dragging_node = None;
+                        app.pen_press_pos = None;
+                    }
+                    let can_finish = app.draft_nodes.len() >= app.pen_kind.min_points();
+                    if ui
+                        .add_enabled(can_finish, egui::Button::new("Finish").small())
+                        .on_hover_text("Complete shape (Enter)")
+                        .clicked()
+                    {
                         app.finish_draft_shape();
                     }
-                    if ui.small_button("Cancel").clicked() {
-                        app.draft_points.clear();
-                        app.tool = DrawTool::Navigate;
+                    if ui
+                        .small_button("Cancel")
+                        .on_hover_text("Discard draft and return to Select (Esc)")
+                        .clicked()
+                    {
+                        app.draft_nodes.clear();
+                        app.pen_dragging_node = None;
+                        app.pen_press_pos = None;
+                        app.tool = DrawTool::Select;
                     }
-                } else if app.tool == DrawTool::MoveLayer {
-                    ui.label(
-                        egui::RichText::new("Drag selected element on map")
-                            .small()
-                            .color(theme::TEXT_MUTED),
-                    );
                 }
 
                 ui.separator();
@@ -244,7 +285,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         },
                     ));
                     let new_idx = app.active_scene().layers.len() - 1;
-                    app.selected_layer_idx = Some(new_idx);
+                    app.select_layer(new_idx);
                     app.record_snapshot(prev);
                     app.status_msg = "Added Pin layer".into();
                 }
@@ -267,7 +308,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         },
                     ));
                     let new_idx = app.active_scene().layers.len() - 1;
-                    app.selected_layer_idx = Some(new_idx);
+                    app.select_layer(new_idx);
                     app.record_snapshot(prev);
                     app.status_msg = "Added Text layer".into();
                 }
@@ -296,7 +337,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             },
                         ));
                         let new_idx = app.active_scene().layers.len() - 1;
-                        app.selected_layer_idx = Some(new_idx);
+                        app.select_layer(new_idx);
                         app.record_snapshot(prev);
                         app.status_msg = "Added Image layer".into();
                     }
@@ -515,7 +556,7 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                                     },
                                 ));
                                 let new_idx = app.active_scene().layers.len() - 1;
-                                app.selected_layer_idx = Some(new_idx);
+                                app.select_layer(new_idx);
                                 app.record_snapshot(prev);
                                 app.status_msg = format!("Added label '{short_label}'");
                                 hovered_query = None;
@@ -770,7 +811,13 @@ fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
 
 fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     let layer_count = app.active_scene().layers.len();
-    let mode = active_properties_mode(app.selected_layer_idx, layer_count);
+    let audio_count = app.project.audio_tracks.len();
+    let mode = active_properties_mode(
+        app.selected_layer_idx,
+        layer_count,
+        app.selected_audio_idx,
+        audio_count,
+    );
     let cam = app.current_camera();
 
     egui::ScrollArea::vertical()
@@ -781,6 +828,14 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut wants_layer_kf = false;
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
+                let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
+                let route_options: Vec<(String, String)> = app
+                    .active_scene()
+                    .layers
+                    .iter()
+                    .filter(|l| matches!(l.kind, LayerKind::Route { .. }))
+                    .map(|l| (l.id.clone(), l.name.clone()))
+                    .collect();
 
                 if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
                     let has_anchor = layer.anchor().is_some();
@@ -829,9 +884,19 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                 edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
                         }
                         LayerKind::Route {
-                            style, curved_arc, ..
+                            style,
+                            draw_on_s,
+                            curved_arc,
+                            ..
                         } => {
-                            edit_route_style(ui, style, curved_arc);
+                            edit_route_style(
+                                ui,
+                                style,
+                                draw_on_s,
+                                layer.in_s,
+                                layer.out_s,
+                                curved_arc,
+                            );
                         }
                         LayerKind::Text {
                             text,
@@ -874,11 +939,48 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                             anchor,
                             width_px,
                             height_px,
+                            path_layer_id,
                             ..
                         } => {
                             ui.horizontal(|ui| {
                                 ui.add(egui::DragValue::new(width_px).prefix("W: "));
                                 ui.add(egui::DragValue::new(height_px).prefix("H: "));
+                            });
+                            let current_route_label = match path_layer_id.as_deref() {
+                                None => "None",
+                                Some(id) => route_options
+                                    .iter()
+                                    .find(|(rid, _)| rid == id)
+                                    .map(|(_, rname)| rname.as_str())
+                                    .unwrap_or("Missing Route"),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label("Follow Route:");
+                                egui::ComboBox::from_id_salt("image_follow_route_combo")
+                                    .selected_text(truncate_chars(current_route_label, 18))
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(path_layer_id.is_none(), "None")
+                                            .clicked()
+                                        {
+                                            image_route_prev = apply_image_follow_route(
+                                                path_layer_id,
+                                                anchor,
+                                                None,
+                                            );
+                                        }
+                                        for (rid, rname) in &route_options {
+                                            let selected =
+                                                path_layer_id.as_deref() == Some(rid.as_str());
+                                            if ui.selectable_label(selected, rname).clicked() {
+                                                image_route_prev = apply_image_follow_route(
+                                                    path_layer_id,
+                                                    anchor,
+                                                    Some(rid.as_str()),
+                                                );
+                                            }
+                                        }
+                                    });
                             });
                             edit_anchor(ui, anchor, cam.zoom);
                         }
@@ -898,11 +1000,110 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     }
                     app.record_snapshot(prev);
                 }
+                if let Some((old_path_id, old_orient)) = image_route_prev {
+                    let mut prev = app.project.clone();
+                    if let Some(LayerKind::Image {
+                        path_layer_id,
+                        anchor,
+                        ..
+                    }) = prev
+                        .scenes
+                        .get_mut(app.active_scene_idx)
+                        .and_then(|s| s.layers.get_mut(idx))
+                        .map(|l| &mut l.kind)
+                    {
+                        *path_layer_id = old_path_id;
+                        anchor.orientation = old_orient;
+                    }
+                    app.record_snapshot(prev);
+                }
 
                 if wants_camera {
-                    app.selected_layer_idx = None;
+                    app.select_camera();
                 } else if wants_layer_kf {
                     app.add_layer_keyframe();
+                }
+            }
+            PropertiesMode::Audio(idx) => {
+                let mut wants_camera = false;
+                let mut wants_delete = false;
+                if let Some(track) = app.project.audio_tracks.get_mut(idx) {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Properties: Audio")
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Camera")
+                                .on_hover_text("Switch to Camera properties")
+                                .clicked()
+                            {
+                                wants_camera = true;
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+
+                    ui.add(
+                        egui::TextEdit::singleline(&mut track.name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Track name"),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.label("Role:");
+                        egui::ComboBox::from_id_salt("audio_role_combo")
+                            .selected_text(audio_role_label(track.role))
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut track.role,
+                                    AudioRole::Voiceover,
+                                    "Voiceover",
+                                );
+                                ui.selectable_value(&mut track.role, AudioRole::Bgm, "Bgm");
+                                ui.selectable_value(&mut track.role, AudioRole::Sfx, "Sfx");
+                            });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Start (s):");
+                        ui.add(
+                            egui::DragValue::new(&mut track.start_s)
+                                .speed(0.1)
+                                .range(0.0..=3600.0)
+                                .suffix("s"),
+                        );
+                    });
+                    ui.add(egui::Slider::new(&mut track.volume, 0.0..=2.0).text("Volume"));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut track.fade_in_s)
+                                .speed(0.05)
+                                .range(0.0..=60.0)
+                                .prefix("Fade In: ")
+                                .suffix("s"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut track.fade_out_s)
+                                .speed(0.05)
+                                .range(0.0..=60.0)
+                                .prefix("Fade Out: ")
+                                .suffix("s"),
+                        );
+                    });
+                    ui.add_space(6.0);
+                    if ui.button("Delete Track").clicked() {
+                        wants_delete = true;
+                    }
+                }
+                if wants_delete {
+                    let prev = app.project.clone();
+                    let removed_name = app.project.audio_tracks.remove(idx).name;
+                    app.selected_audio_idx = None;
+                    app.record_snapshot(prev);
+                    app.status_msg = format!("Deleted audio track '{removed_name}'");
+                } else if wants_camera {
+                    app.select_camera();
                 }
             }
             PropertiesMode::Camera => {
@@ -955,8 +1156,126 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 if changed {
                     app.camera_override = Some(edited);
                 }
+
+                if let Some(kf_idx) = app.selected_kf_idx {
+                    if let Some((kf_t, current_ease)) = app
+                        .active_scene()
+                        .camera_keyframes
+                        .get(kf_idx)
+                        .map(|kf| (kf.t, kf.ease))
+                    {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("Selected Keyframe (t = {:.2}s)", kf_t))
+                                .small()
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let mut new_ease: Option<EasingKind> = None;
+                        ui.horizontal(|ui| {
+                            ui.label("Easing:");
+                            egui::ComboBox::from_id_salt("cam_kf_easing_combo")
+                                .selected_text(easing_label(current_ease))
+                                .show_ui(ui, |ui| {
+                                    for option in SELECTABLE_EASINGS {
+                                        if ui
+                                            .selectable_label(
+                                                current_ease == option,
+                                                easing_label(option),
+                                            )
+                                            .clicked()
+                                            && current_ease != option
+                                        {
+                                            new_ease = Some(option);
+                                        }
+                                    }
+                                });
+                        });
+                        if let Some(ease) = new_ease {
+                            let prev = app.project.clone();
+                            if apply_camera_kf_easing(app.active_scene_mut(), kf_idx, ease) {
+                                app.record_snapshot(prev);
+                                app.status_msg =
+                                    format!("Keyframe easing set to {}", easing_label(ease));
+                            }
+                        }
+                    }
+                }
             }
         });
+}
+
+pub(crate) const SELECTABLE_EASINGS: [EasingKind; 5] = [
+    EasingKind::Linear,
+    EasingKind::EaseIn,
+    EasingKind::EaseOut,
+    EasingKind::EaseInOut,
+    EasingKind::SmoothFlyTo,
+];
+
+pub(crate) fn easing_label(ease: EasingKind) -> &'static str {
+    match ease {
+        EasingKind::Linear => "Linear",
+        EasingKind::EaseIn => "EaseIn",
+        EasingKind::EaseOut => "EaseOut",
+        EasingKind::EaseInOut => "EaseInOut",
+        EasingKind::SmoothFlyTo => "SmoothFlyTo",
+        EasingKind::CubicBezier(_) => "CubicBezier",
+    }
+}
+
+fn audio_role_label(role: AudioRole) -> &'static str {
+    match role {
+        AudioRole::Voiceover => "Voiceover",
+        AudioRole::Bgm => "Bgm",
+        AudioRole::Sfx => "Sfx",
+    }
+}
+
+fn apply_camera_kf_easing(scene: &mut Scene, kf_idx: usize, ease: EasingKind) -> bool {
+    let Some(kf) = scene.camera_keyframes.get_mut(kf_idx) else {
+        return false;
+    };
+    if kf.ease == ease {
+        return false;
+    }
+    kf.ease = ease;
+    true
+}
+
+fn apply_image_follow_route(
+    path_layer_id: &mut Option<String>,
+    anchor: &mut Anchor,
+    new_route_id: Option<&str>,
+) -> Option<(Option<String>, OrientationMode)> {
+    if path_layer_id.as_deref() == new_route_id {
+        return None;
+    }
+    let prev = (path_layer_id.clone(), anchor.orientation);
+    match new_route_id {
+        Some(rid) => {
+            *path_layer_id = Some(rid.to_string());
+            anchor.orientation = OrientationMode::FollowPath;
+        }
+        None => {
+            *path_layer_id = None;
+        }
+    }
+    Some(prev)
+}
+
+fn resolve_autosave_choice<'a>(
+    orig_path: &'a std::path::Path,
+    autosave_path: &'a std::path::Path,
+    restore: bool,
+) -> (&'a std::path::Path, String) {
+    if restore {
+        (autosave_path, "Restored from auto-save".into())
+    } else {
+        (orig_path, format!("Opened {}", orig_path.display()))
+    }
 }
 
 fn friendly_category(cat: &str) -> &'static str {
@@ -1063,7 +1382,14 @@ fn edit_polygon_style(
     preset_prev
 }
 
-fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut bool) {
+fn edit_route_style(
+    ui: &mut egui::Ui,
+    style: &mut RouteStyle,
+    draw_on_s: &mut Option<(f64, f64)>,
+    in_s: f64,
+    out_s: f64,
+    curved_arc: &mut bool,
+) {
     ui.horizontal(|ui| {
         ui.label("Route Color:");
         ui.color_edit_button_srgba_unmultiplied(&mut style.color);
@@ -1072,6 +1398,20 @@ fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut 
     ui.checkbox(&mut style.dashed, "Dashed");
     ui.checkbox(&mut style.arrow_head, "Arrow Head");
     ui.checkbox(curved_arc, "Curved Arc");
+    let mut anim = draw_on_s.is_some();
+    if ui.checkbox(&mut anim, "Animate Draw-On").changed() {
+        if anim {
+            *draw_on_s = Some((in_s, (in_s + 2.5).min(out_s.max(in_s + 0.2))));
+        } else {
+            *draw_on_s = None;
+        }
+    }
+    if let Some((ref mut ds, ref mut de)) = draw_on_s {
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(ds).speed(0.1).prefix("Draw In: "));
+            ui.add(egui::DragValue::new(de).speed(0.1).prefix("Draw Out: "));
+        });
+    }
 }
 
 fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
@@ -1169,4 +1509,127 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 });
             }
         });
+}
+
+pub fn draw_autosave_recovery_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
+    let Some((orig_path, autosave_path)) = app.pending_autosave_recovery.clone() else {
+        return;
+    };
+    let mut action: Option<bool> = None; // true = restore, false = keep saved
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        action = Some(false);
+    }
+    egui::Window::new("Newer Auto-Save Found")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            let file_name = orig_path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| orig_path.to_string_lossy().to_string());
+            ui.label(format!(
+                "A newer auto-save file was found for '{file_name}'."
+            ));
+            ui.label(
+                egui::RichText::new("Restore the auto-save or keep the last saved file?")
+                    .small()
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_cta_button("Restore Auto-Save")).clicked() {
+                    action = Some(true);
+                }
+                if ui.button("Keep Saved File").clicked() {
+                    action = Some(false);
+                }
+            });
+        });
+
+    if let Some(restore) = action {
+        app.pending_autosave_recovery = None;
+        let (source, status) = resolve_autosave_choice(&orig_path, &autosave_path, restore);
+        app.load_project_from_path(orig_path.clone(), source, status);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn selectable_easings_cover_five_ui_modes_and_labels() {
+        assert_eq!(SELECTABLE_EASINGS.len(), 5);
+        assert_eq!(easing_label(EasingKind::Linear), "Linear");
+        assert_eq!(easing_label(EasingKind::EaseIn), "EaseIn");
+        assert_eq!(easing_label(EasingKind::EaseOut), "EaseOut");
+        assert_eq!(easing_label(EasingKind::EaseInOut), "EaseInOut");
+        assert_eq!(easing_label(EasingKind::SmoothFlyTo), "SmoothFlyTo");
+        assert_eq!(
+            easing_label(EasingKind::CubicBezier([0.4, 0.0, 0.2, 1.0])),
+            "CubicBezier"
+        );
+    }
+
+    #[test]
+    fn apply_camera_kf_easing_updates_valid_kf_and_ignores_oob_or_noop() {
+        let mut scene = Scene::default_indonesia("Test");
+        assert_eq!(scene.camera_keyframes[0].ease, EasingKind::SmoothFlyTo);
+        assert!(!apply_camera_kf_easing(&mut scene, 0, EasingKind::SmoothFlyTo));
+        assert!(apply_camera_kf_easing(&mut scene, 0, EasingKind::EaseIn));
+        assert_eq!(scene.camera_keyframes[0].ease, EasingKind::EaseIn);
+        assert!(!apply_camera_kf_easing(&mut scene, 99, EasingKind::Linear));
+    }
+
+    #[test]
+    fn apply_image_follow_route_switches_orientation_and_returns_undo_state() {
+        let mut path_id: Option<String> = None;
+        let mut anchor = Anchor {
+            lon: 106.8,
+            lat: -6.2,
+            height: 0.0,
+            orientation: OrientationMode::Billboard,
+            ref_zoom: None,
+            scale_with_zoom: false,
+        };
+
+        assert_eq!(apply_image_follow_route(&mut path_id, &mut anchor, None), None);
+        let prev = apply_image_follow_route(&mut path_id, &mut anchor, Some("route-1"));
+        assert_eq!(prev, Some((None, OrientationMode::Billboard)));
+        assert_eq!(path_id.as_deref(), Some("route-1"));
+        assert_eq!(anchor.orientation, OrientationMode::FollowPath);
+
+        assert_eq!(
+            apply_image_follow_route(&mut path_id, &mut anchor, Some("route-1")),
+            None
+        );
+        let prev_clear = apply_image_follow_route(&mut path_id, &mut anchor, None);
+        assert_eq!(
+            prev_clear,
+            Some((Some("route-1".into()), OrientationMode::FollowPath))
+        );
+        assert_eq!(path_id, None);
+    }
+
+    #[test]
+    fn resolve_autosave_choice_selects_source_and_status() {
+        let orig = Path::new("demo.terracraft.json");
+        let auto = Path::new("demo.terracraft.json.autosave.json");
+        let (src, status) = resolve_autosave_choice(orig, auto, true);
+        assert_eq!(src, auto);
+        assert_eq!(status, "Restored from auto-save");
+
+        let (src2, status2) = resolve_autosave_choice(orig, auto, false);
+        assert_eq!(src2, orig);
+        assert_eq!(status2, "Opened demo.terracraft.json");
+    }
+
+    #[test]
+    fn audio_role_labels_match_ui_spec() {
+        assert_eq!(audio_role_label(AudioRole::Voiceover), "Voiceover");
+        assert_eq!(audio_role_label(AudioRole::Bgm), "Bgm");
+        assert_eq!(audio_role_label(AudioRole::Sfx), "Sfx");
+    }
 }

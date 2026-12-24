@@ -460,3 +460,139 @@ fn border_layer_and_update_persist_island_filter_without_mutating_rings() {
     assert_eq!(summary["scenes"][0]["layers"][0]["mainland_only"], false);
     assert!((summary["scenes"][0]["layers"][0]["min_island_ratio"].as_f64().unwrap() - 0.03).abs() < 1e-6);
 }
+
+#[test]
+fn add_image_layer_persists_path_layer_id_and_defaults_to_follow_path() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("follow_route.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    // Schema must expose path_layer_id on add_image_layer only (not add_label_layer).
+    let list = call_rpc(
+        &ctx,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let img_tool = tools.iter().find(|t| t["name"] == "add_image_layer").unwrap();
+    assert!(img_tool["inputSchema"]["properties"].get("path_layer_id").is_some());
+    let lbl_tool = tools.iter().find(|t| t["name"] == "add_label_layer").unwrap();
+    assert!(lbl_tool["inputSchema"]["properties"].get("path_layer_id").is_none());
+
+    let (is_err, _) = call_tool(&ctx, 2, "create_project", json!({ "path": proj_str }));
+    assert!(!is_err);
+
+    let (is_err, route) = call_tool(
+        &ctx,
+        3,
+        "add_route_layer",
+        json!({
+            "path": proj_str,
+            "name": "Ship Route",
+            "points": [[106.8, -6.2], [112.7, -7.2]]
+        }),
+    );
+    assert!(!is_err, "add_route_layer failed: {route}");
+    let route_id = route["layer_id"].as_str().unwrap().to_string();
+
+    // With path_layer_id and no orientation -> defaults to follow_path.
+    let (is_err, img_auto) = call_tool(
+        &ctx,
+        4,
+        "add_image_layer",
+        json!({
+            "path": proj_str,
+            "image_path": "ship.png",
+            "lon": 106.8,
+            "lat": -6.2,
+            "path_layer_id": route_id
+        }),
+    );
+    assert!(!is_err, "add_image_layer (auto follow_path) failed: {img_auto}");
+    assert_eq!(img_auto["path_layer_id"], route_id);
+    assert_eq!(img_auto["orientation"], "follow_path");
+
+    // With path_layer_id and explicit orientation -> honors explicit orientation.
+    let (is_err, img_explicit) = call_tool(
+        &ctx,
+        5,
+        "add_image_layer",
+        json!({
+            "path": proj_str,
+            "image_path": "ship_flat.png",
+            "lon": 106.8,
+            "lat": -6.2,
+            "path_layer_id": route_id,
+            "orientation": "flat_on_map"
+        }),
+    );
+    assert!(!is_err, "add_image_layer (explicit) failed: {img_explicit}");
+    assert_eq!(img_explicit["path_layer_id"], route_id);
+    assert_eq!(img_explicit["orientation"], "flat_on_map");
+
+    // Without path_layer_id -> defaults to billboard and None.
+    let (is_err, img_plain) = call_tool(
+        &ctx,
+        6,
+        "add_image_layer",
+        json!({
+            "path": proj_str,
+            "image_path": "marker.png",
+            "lon": 106.8,
+            "lat": -6.2
+        }),
+    );
+    assert!(!is_err, "add_image_layer (plain) failed: {img_plain}");
+    assert!(img_plain["path_layer_id"].is_null());
+    assert_eq!(img_plain["orientation"], "billboard");
+
+    // Empty path_layer_id -> rejected.
+    let (is_err, _) = call_tool(
+        &ctx,
+        7,
+        "add_image_layer",
+        json!({
+            "path": proj_str,
+            "image_path": "bad.png",
+            "lon": 106.8,
+            "lat": -6.2,
+            "path_layer_id": "   "
+        }),
+    );
+    assert!(is_err, "blank path_layer_id should return error");
+
+    let saved = tc_core::storage::load_project(&proj_path).unwrap();
+    match &saved.scenes[0].layers[1].kind {
+        tc_core::project::LayerKind::Image {
+            anchor,
+            path_layer_id,
+            ..
+        } => {
+            assert_eq!(path_layer_id.as_deref(), Some(route_id.as_str()));
+            assert_eq!(anchor.orientation, tc_core::project::OrientationMode::FollowPath);
+        }
+        other => panic!("expected Image layer, got {other:?}"),
+    }
+    match &saved.scenes[0].layers[2].kind {
+        tc_core::project::LayerKind::Image {
+            anchor,
+            path_layer_id,
+            ..
+        } => {
+            assert_eq!(path_layer_id.as_deref(), Some(route_id.as_str()));
+            assert_eq!(anchor.orientation, tc_core::project::OrientationMode::FlatOnMap);
+        }
+        other => panic!("expected Image layer, got {other:?}"),
+    }
+    match &saved.scenes[0].layers[3].kind {
+        tc_core::project::LayerKind::Image {
+            anchor,
+            path_layer_id,
+            ..
+        } => {
+            assert_eq!(*path_layer_id, None);
+            assert_eq!(anchor.orientation, tc_core::project::OrientationMode::Billboard);
+        }
+        other => panic!("expected Image layer, got {other:?}"),
+    }
+}

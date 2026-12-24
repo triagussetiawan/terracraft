@@ -181,7 +181,8 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
 
                     // --- ROW 0: Camera Keyframes ---
                     let cam_y = area_rect.top() + RULER_H;
-                    let cam_selected = app.selected_layer_idx.is_none();
+                    let cam_selected =
+                        app.selected_layer_idx.is_none() && app.selected_audio_idx.is_none();
                     let cam_hdr_rect = Rect::from_min_size(
                         Pos2::new(area_rect.left(), cam_y),
                         Vec2::new(HEADER_W, ROW_H),
@@ -209,7 +210,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if cam_hdr_resp.clicked() {
-                        app.selected_layer_idx = None;
+                        app.select_camera();
                     }
                     painter.line_segment(
                         [Pos2::new(area_rect.left(), cam_y + ROW_H), Pos2::new(area_rect.right(), cam_y + ROW_H)],
@@ -256,7 +257,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         );
 
                         if resp.clicked() {
-                            app.selected_kf_idx = Some(i);
+                            app.select_camera_kf(i);
                             app.playhead_s = kf_t;
                             app.camera_override = None;
                         }
@@ -267,7 +268,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             if let Some(pos) = resp.interact_pointer_pos() {
                                 let new_t = x_to_time(pos.x);
                                 app.active_scene_mut().camera_keyframes[i].t = new_t;
-                                app.selected_kf_idx = Some(i);
+                                app.select_camera_kf(i);
                                 app.playhead_s = new_t;
                                 app.camera_override = None;
                             }
@@ -455,7 +456,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 Sense::click(),
                             );
                             if name_resp.clicked() {
-                                app.selected_layer_idx = Some(i);
+                                app.select_layer(i);
                             }
                             let label_col = if visible {
                                 Color32::from_rgb(220, 226, 236)
@@ -553,16 +554,16 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 let dt = (l_resp.drag_delta().x as f64 / track_w as f64) * dur;
                                 let l = &mut app.active_scene_mut().layers[i];
                                 l.in_s = (l.in_s + dt).clamp(0.0, (l.out_s - 0.1).max(0.0));
-                                app.selected_layer_idx = Some(i);
+                                app.select_layer(i);
                             }
                             if r_resp.dragged() {
                                 let dt = (r_resp.drag_delta().x as f64 / track_w as f64) * dur;
                                 let l = &mut app.active_scene_mut().layers[i];
                                 l.out_s = (l.out_s + dt).clamp((l.in_s + 0.1).min(dur), dur);
-                                app.selected_layer_idx = Some(i);
+                                app.select_layer(i);
                             }
                             if m_resp.clicked() {
-                                app.selected_layer_idx = Some(i);
+                                app.select_layer(i);
                             }
                             if m_resp.dragged() {
                                 let dt = (m_resp.drag_delta().x as f64 / track_w as f64) * dur;
@@ -571,7 +572,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 let new_in = (l.in_s + dt).clamp(0.0, (dur - len_s).max(0.0));
                                 l.in_s = new_in;
                                 l.out_s = (new_in + len_s).min(dur);
-                                app.selected_layer_idx = Some(i);
+                                app.select_layer(i);
                             }
 
                             // Draw & drag layer keyframe diamonds (cyan)
@@ -589,7 +590,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                     Sense::click_and_drag(),
                                 );
                                 if kresp.clicked() {
-                                    app.selected_layer_idx = Some(i);
+                                    app.select_layer(i);
                                     app.playhead_s = kt;
                                     app.camera_override = None;
                                 }
@@ -651,16 +652,53 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let audio_y0 = layers_y0 + layer_count.max(1) as f32 * ROW_H;
                     for a in 0..audio_count {
                         let ry = audio_y0 + a as f32 * ROW_H;
+                        let is_audio_sel = app.selected_audio_idx == Some(a);
+                        if is_audio_sel {
+                            painter.rect_filled(
+                                Rect::from_min_size(
+                                    Pos2::new(area_rect.left(), ry),
+                                    Vec2::new(total_w, ROW_H),
+                                ),
+                                0.0,
+                                theme::accent_amber_soft(),
+                            );
+                        }
+                        painter.line_segment(
+                            [Pos2::new(area_rect.left(), ry + ROW_H), Pos2::new(area_rect.right(), ry + ROW_H)],
+                            Stroke::new(1.0_f32, Color32::from_rgb(42, 46, 54)),
+                        );
+
                         let (name, start_s) = {
                             let t = &app.project.audio_tracks[a];
                             (t.name.clone(), t.start_s)
                         };
+                        let audio_hdr_rect = Rect::from_min_size(
+                            Pos2::new(area_rect.left(), ry),
+                            Vec2::new(HEADER_W, ROW_H),
+                        );
+                        let audio_hdr_resp = ui
+                            .interact(
+                                audio_hdr_rect,
+                                ui.make_persistent_id(("audio_hdr", a)),
+                                Sense::click(),
+                            )
+                            .on_hover_text("Click to inspect Audio track properties");
+                        if audio_hdr_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if audio_hdr_resp.clicked() {
+                            app.select_audio(a);
+                        }
                         painter.text(
                             Pos2::new(area_rect.left() + 8.0, ry + ROW_H * 0.5),
                             egui::Align2::LEFT_CENTER,
                             truncate_chars(&format!("Audio: {name}"), 19),
                             egui::FontId::proportional(11.5),
-                            Color32::from_rgb(138, 212, 168),
+                            if is_audio_sel {
+                                theme::ACCENT_AMBER
+                            } else {
+                                Color32::from_rgb(138, 212, 168)
+                            },
                         );
                         let ax0 = time_to_x(start_s);
                         let audio_bar = Rect::from_min_max(
@@ -668,15 +706,27 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             Pos2::new((track_x0 + track_w).max(ax0 + 24.0), ry + ROW_H - 5.0),
                         );
                         painter.rect_filled(audio_bar, 3.0, Color32::from_rgb(56, 128, 92));
+                        if is_audio_sel {
+                            painter.rect_stroke(
+                                audio_bar,
+                                3.0,
+                                Stroke::new(1.5_f32, theme::ACCENT_AMBER),
+                                egui::StrokeKind::Inside,
+                            );
+                        }
                         let a_resp = ui.interact(
                             audio_bar,
                             ui.make_persistent_id(("audio_move", a)),
-                            Sense::drag(),
+                            Sense::click_and_drag(),
                         );
+                        if a_resp.clicked() {
+                            app.select_audio(a);
+                        }
                         if a_resp.dragged() {
                             let dt = (a_resp.drag_delta().x as f64 / track_w as f64) * dur;
                             let t = &mut app.project.audio_tracks[a];
                             t.start_s = (t.start_s + dt).clamp(0.0, dur);
+                            app.select_audio(a);
                         }
                     }
 
