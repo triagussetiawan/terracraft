@@ -1484,6 +1484,9 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                             LayerKind::Image { .. } => {
                                                 (Color32::from_rgb(138, 118, 206), None)
                                             }
+                                            LayerKind::Callout { .. } => {
+                                                (Color32::from_rgb(198, 152, 74), None)
+                                            }
                                         };
                                         let p_name = l.parent_id.as_deref().and_then(|pid| {
                                             scene

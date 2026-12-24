@@ -9,7 +9,9 @@ use tc_anim::anchor::{
     viewport_scale,
 };
 use tc_anim::camera::CameraState;
-use tc_core::project::{Anchor, Layer, LayerKind, OrientationMode, Scene, TextStyle};
+use tc_core::project::{
+    Anchor, CalloutPreset, CalloutStyle, Layer, LayerKind, OrientationMode, Scene, TextStyle,
+};
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
@@ -323,6 +325,46 @@ pub fn render_anchor_layers(
                     );
                 }
             }
+            LayerKind::Callout {
+                title,
+                subtitle,
+                anchor,
+                style,
+            } => {
+                let eff = apply_delta(override_anchor(anchor));
+                let zs = zoom_scale(&eff);
+                if let Some(tx) = project_anchor(cam, &eff, None, w, h) {
+                    let s = tx.scale * eff_scale_mul * zs * rs;
+                    if s > 0.01 && s <= 12.0 * rs.max(1.0) {
+                        draw_shadow_and_stem(
+                            pixmap,
+                            cam,
+                            vp,
+                            &eff,
+                            10.0 * s,
+                            eff_opacity,
+                            w,
+                            h,
+                            rs,
+                        );
+                        let progress = ((time_s - layer.in_s)
+                            / (layer.out_s - layer.in_s).max(1e-6))
+                        .clamp(0.0, 1.0);
+                        draw_callout_layer(
+                            pixmap,
+                            assets.font.as_ref(),
+                            tx.screen_pos.x,
+                            tx.screen_pos.y,
+                            title,
+                            subtitle,
+                            style,
+                            s,
+                            eff_opacity,
+                            progress,
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -504,6 +546,523 @@ fn resolve_path_anchor(
         );
     }
     (*anchor, None)
+}
+
+/// Smoothly interpolates `start -> end` over `progress` in `[0.0, 1.0]` with ease-out cubic
+/// and formats the value using `decimals` (`0..=2`), `prefix`, and `suffix`.
+pub fn format_callout_counter(
+    start: f64,
+    end: f64,
+    decimals: u8,
+    prefix: &str,
+    suffix: &str,
+    progress: f64,
+) -> String {
+    let p = progress.clamp(0.0, 1.0);
+    let eased = 1.0 - (1.0 - p).powi(3);
+    let raw = start + (end - start) * eased;
+    let dec = decimals.min(2) as usize;
+    let threshold = 0.5 * 10_f64.powi(-(dec as i32));
+    let val = if raw.abs() < threshold { 0.0 } else { raw };
+    format!("{prefix}{val:.dec$}{suffix}")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_callout_layer(
+    pixmap: &mut Pixmap,
+    font: Option<&FontArc>,
+    ax: f32,
+    ay: f32,
+    title: &str,
+    subtitle: &str,
+    style: &CalloutStyle,
+    s: f32,
+    opacity: f32,
+    progress: f64,
+) {
+    let mod_a = |c: [u8; 4], mul: f32| -> [u8; 4] {
+        [
+            c[0],
+            c[1],
+            c[2],
+            (c[3] as f32 * opacity * mul).clamp(0.0, 255.0) as u8,
+        ]
+    };
+    let bg = mod_a(style.bg_color, 1.0);
+    let accent = mod_a(style.accent_color, 1.0);
+    let text_col = mod_a(style.text_color, 1.0);
+    let sub_col = mod_a(style.text_color, 0.78);
+    let shadow_col = [0, 0, 0, (190.0 * opacity).clamp(0.0, 255.0) as u8];
+    let ox = style.offset_px[0] * s;
+    let oy = style.offset_px[1] * s;
+    let ex = ax + ox;
+    let ey = ay + oy;
+    let offset_len = style.offset_px[0].hypot(style.offset_px[1]);
+    let line_w = (2.0 * s).max(1.25);
+    let dot_r = (4.5 * s).max(2.5);
+    let side_dir = if ox >= 0.0 { 1.0 } else { -1.0 };
+
+    match style.preset {
+        CalloutPreset::Card => {
+            let fs = (style.font_size * s).max(6.0);
+            let sub_fs = (fs * 0.68).max(5.0);
+            let pad_x = fs * 0.62;
+            let pad_y = fs * 0.44;
+            let bar_w = (3.5 * s).max(2.0);
+            let title_w = measure_text_width(font, title, fs);
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let content_w = title_w.max(sub_w).max(fs * 2.4);
+            let card_w = content_w + pad_x * 2.0 + bar_w;
+            let gap = if subtitle.is_empty() { 0.0 } else { fs * 0.24 };
+            let sub_h = if subtitle.is_empty() { 0.0 } else { sub_fs * 1.1 };
+            let card_h = pad_y * 2.0 + fs * 1.05 + gap + sub_h;
+            let radius = (fs * 0.26).clamp(2.0, card_h * 0.3);
+
+            draw_elbow_leader(pixmap, ax, ay, ex, ey, side_dir, line_w, accent);
+            draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
+
+            let card_x = if side_dir >= 0.0 { ex } else { ex - card_w };
+            let card_y = ey - card_h * 0.5;
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (1.0 * s).max(0.75),
+                mod_a(style.accent_color, 0.35),
+            );
+            // Left-side accent strip anchors the elbow leader directly to the card edge.
+            let bar_x = if side_dir >= 0.0 {
+                card_x
+            } else {
+                card_x + card_w - bar_w
+            };
+            fill_rounded_rect(
+                pixmap,
+                bar_x,
+                card_y + radius * 0.35,
+                bar_w,
+                (card_h - radius * 0.7).max(2.0),
+                (bar_w * 0.45).max(1.0),
+                accent,
+            );
+
+            let tx_left = if side_dir >= 0.0 {
+                card_x + bar_w + pad_x
+            } else {
+                card_x + pad_x
+            };
+            let title_base_y = card_y + pad_y + fs * 0.80;
+            draw_text_aligned(pixmap, font, title, tx_left, title_base_y, fs, text_col, false);
+            if !subtitle.is_empty() {
+                let sub_base_y = title_base_y + gap + sub_fs * 0.82;
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    subtitle,
+                    tx_left,
+                    sub_base_y,
+                    sub_fs,
+                    sub_col,
+                    false,
+                );
+            }
+        }
+        CalloutPreset::LeaderLabel => {
+            let fs = (style.font_size * s).max(6.0);
+            let sub_fs = (fs * 0.66).max(5.0);
+            let title_w = measure_text_width(font, title, fs);
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let rule_w = title_w.max(sub_w).max(fs * 2.5) + fs * 0.5;
+            let rule_end_x = ex + side_dir * rule_w;
+            let text_left = if side_dir >= 0.0 {
+                ex + fs * 0.12
+            } else {
+                rule_end_x + fs * 0.12
+            };
+
+            draw_elbow_leader(pixmap, ax, ay, ex, ey, side_dir, line_w, accent);
+            draw_line_segment(pixmap, ex, ey, rule_end_x, ey, (2.2 * s).max(1.5), accent);
+            draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
+
+            let title_base_y = ey - fs * 0.28;
+            draw_text_aligned(
+                pixmap,
+                font,
+                title,
+                text_left + (1.0 * s).max(0.7),
+                title_base_y + (1.0 * s).max(0.7),
+                fs,
+                shadow_col,
+                false,
+            );
+            draw_text_aligned(pixmap, font, title, text_left, title_base_y, fs, text_col, false);
+            if !subtitle.is_empty() {
+                let sub_base_y = ey + sub_fs * 1.05;
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    subtitle,
+                    text_left + (1.0 * s).max(0.7),
+                    sub_base_y + (1.0 * s).max(0.7),
+                    sub_fs,
+                    shadow_col,
+                    false,
+                );
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    subtitle,
+                    text_left,
+                    sub_base_y,
+                    sub_fs,
+                    sub_col,
+                    false,
+                );
+            }
+        }
+        CalloutPreset::EraBadge => {
+            let fs = (style.font_size * 1.6 * s).max(8.0);
+            let sub_fs = (style.font_size * 0.72 * s).max(6.0);
+            let pad_x = fs * 0.65;
+            let pad_y = fs * 0.36;
+            let title_w = measure_text_width(font, title, fs);
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let card_w = title_w.max(sub_w).max(fs * 2.2) + pad_x * 2.0;
+            let gap = if subtitle.is_empty() { 0.0 } else { sub_fs * 0.35 };
+            let sub_h = if subtitle.is_empty() { 0.0 } else { sub_fs * 1.05 };
+            let card_h = pad_y * 2.0 + fs * 0.96 + gap + sub_h;
+            let radius = (card_h * 0.26).clamp(4.0, 48.0 * s.max(1.0));
+            let card_x = ex - card_w * 0.5;
+            let card_y = ey - card_h * 0.5;
+
+            if offset_len > 20.0 {
+                let join_x = ex.clamp(card_x, card_x + card_w);
+                let join_y = if ay > ey { card_y + card_h } else { card_y };
+                draw_line_segment(
+                    pixmap,
+                    ax,
+                    ay,
+                    join_x,
+                    join_y,
+                    (1.5 * s).max(1.0),
+                    mod_a(style.accent_color, 0.75),
+                );
+                draw_callout_anchor_dot(pixmap, ax, ay, dot_r * 0.85, accent, bg);
+            }
+
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (2.2 * s).max(1.5),
+                accent,
+            );
+            let title_base_y = card_y + pad_y + fs * 0.76;
+            draw_text_aligned(pixmap, font, title, ex, title_base_y, fs, text_col, true);
+            if !subtitle.is_empty() {
+                let sub_base_y = title_base_y + gap + sub_fs * 0.85;
+                draw_text_aligned(pixmap, font, subtitle, ex, sub_base_y, sub_fs, sub_col, true);
+            }
+        }
+        CalloutPreset::Counter => {
+            let value_str = format_callout_counter(
+                style.counter_start,
+                style.counter_end,
+                style.counter_decimals,
+                &style.counter_prefix,
+                &style.counter_suffix,
+                progress,
+            );
+            let val_fs = (style.font_size * 1.5 * s).max(8.0);
+            let title_fs = (style.font_size * 0.78 * s).max(6.0);
+            let sub_fs = (style.font_size * 0.62 * s).max(5.0);
+            let pad_x = val_fs * 0.62;
+            let pad_y = val_fs * 0.38;
+            let val_w = measure_text_width(font, &value_str, val_fs);
+            let title_w = if title.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, title, title_fs)
+            };
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let card_w = val_w.max(title_w).max(sub_w).max(val_fs * 2.2) + pad_x * 2.0;
+            let title_gap = if title.is_empty() { 0.0 } else { title_fs * 0.32 };
+            let title_h = if title.is_empty() { 0.0 } else { title_fs * 1.05 };
+            let sub_gap = if subtitle.is_empty() { 0.0 } else { sub_fs * 0.25 };
+            let sub_h = if subtitle.is_empty() { 0.0 } else { sub_fs * 1.05 };
+            let bar_h = (3.5 * s).max(2.0);
+            let card_h = bar_h + pad_y * 2.0 + val_fs * 0.96 + title_gap + title_h + sub_gap + sub_h;
+            let radius = (val_fs * 0.22).clamp(3.0, card_h * 0.25);
+            let card_x = ex - card_w * 0.5;
+            let card_y = ey - card_h * 0.5;
+
+            if offset_len > 20.0 {
+                let join_x = if side_dir >= 0.0 {
+                    card_x
+                } else {
+                    card_x + card_w
+                };
+                draw_elbow_leader(pixmap, ax, ay, join_x, ey, side_dir, line_w, accent);
+                draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
+            }
+
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (1.2 * s).max(0.8),
+                mod_a(style.accent_color, 0.45),
+            );
+            fill_rounded_rect(
+                pixmap,
+                card_x + radius * 0.5,
+                card_y,
+                (card_w - radius).max(2.0),
+                bar_h,
+                (bar_h * 0.45).max(1.0),
+                accent,
+            );
+
+            let val_base_y = card_y + bar_h + pad_y + val_fs * 0.78;
+            draw_text_aligned(pixmap, font, &value_str, ex, val_base_y, val_fs, text_col, true);
+            let mut cur_y = val_base_y;
+            if !title.is_empty() {
+                cur_y += title_gap + title_fs * 0.85;
+                draw_text_aligned(pixmap, font, title, ex, cur_y, title_fs, accent, true);
+            }
+            if !subtitle.is_empty() {
+                cur_y += sub_gap + sub_fs * 0.85;
+                draw_text_aligned(pixmap, font, subtitle, ex, cur_y, sub_fs, sub_col, true);
+            }
+        }
+    }
+}
+
+fn draw_callout_anchor_dot(
+    pixmap: &mut Pixmap,
+    ax: f32,
+    ay: f32,
+    radius: f32,
+    accent: [u8; 4],
+    bg: [u8; 4],
+) {
+    if let Some(outer) = PathBuilder::from_circle(ax, ay, radius * 1.45) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(bg[0], bg[1], bg[2], accent[3]));
+        p.anti_alias = true;
+        pixmap.fill_path(&outer, &p, FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(inner) = PathBuilder::from_circle(ax, ay, radius) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], accent[3]));
+        p.anti_alias = true;
+        pixmap.fill_path(&inner, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_elbow_leader(
+    pixmap: &mut Pixmap,
+    ax: f32,
+    ay: f32,
+    tx: f32,
+    ty: f32,
+    side_dir: f32,
+    width: f32,
+    color: [u8; 4],
+) {
+    let dx = (tx - ax).abs();
+    let dy = (ty - ay).abs();
+    let knee_run = (dx * 0.35).min(dy.max(18.0));
+    let mut pb = PathBuilder::new();
+    pb.move_to(ax, ay);
+    if dx > knee_run + 6.0 && dy > 4.0 {
+        pb.line_to(tx - side_dir * knee_run, ty);
+    }
+    pb.line_to(tx, ty);
+    if let Some(path) = pb.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+}
+
+fn draw_line_segment(
+    pixmap: &mut Pixmap,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    width: f32,
+    color: [u8; 4],
+) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.clamp(0.0, w.min(h) * 0.5);
+    let k = r * 0.5522848;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, color: [u8; 4]) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    width: f32,
+    color: [u8; 4],
+) {
+    if let Some(path) = rounded_rect_path(x, y, w, h, r) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        let stroke = Stroke {
+            width,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+}
+
+fn measure_text_width(font: Option<&FontArc>, text: &str, font_size: f32) -> f32 {
+    let Some(font) = font else {
+        return text.chars().count() as f32 * font_size * 0.56;
+    };
+    let scale = PxScale::from(font_size);
+    let scaled = font.as_scaled(scale);
+    text.chars()
+        .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+        .sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_text_aligned(
+    pixmap: &mut Pixmap,
+    font: Option<&FontArc>,
+    text: &str,
+    anchor_x: f32,
+    baseline_y: f32,
+    font_size: f32,
+    color: [u8; 4],
+    centered: bool,
+) {
+    let Some(font) = font else { return };
+    if text.is_empty() || color[3] == 0 {
+        return;
+    }
+    let scale = PxScale::from(font_size);
+    let scaled = font.as_scaled(scale);
+    let total_w: f32 = text
+        .chars()
+        .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+        .sum();
+    let mut x = if centered {
+        anchor_x - total_w * 0.5
+    } else {
+        anchor_x
+    };
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+    let alpha_scale = color[3] as f32 / 255.0;
+
+    for ch in text.chars() {
+        let gid = scaled.glyph_id(ch);
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(x, baseline_y));
+        x += scaled.h_advance(gid);
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, cov| {
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                if px < 0 || py < 0 || px >= w || py >= h {
+                    return;
+                }
+                let a = (cov * alpha_scale).clamp(0.0, 1.0);
+                let idx = ((py * w + px) * 4) as usize;
+                let inv = 1.0 - a;
+                data[idx] = (data[idx] as f32 * inv + color[0] as f32 * a) as u8;
+                data[idx + 1] = (data[idx + 1] as f32 * inv + color[1] as f32 * a) as u8;
+                data[idx + 2] = (data[idx + 2] as f32 * inv + color[2] as f32 * a) as u8;
+                data[idx + 3] = 255;
+            });
+        }
+    }
 }
 
 fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4], opacity: f32) {

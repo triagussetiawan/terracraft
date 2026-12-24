@@ -472,7 +472,8 @@ impl Layer {
         match &self.kind {
             LayerKind::Text { anchor, .. }
             | LayerKind::Pin { anchor, .. }
-            | LayerKind::Image { anchor, .. } => Some(anchor),
+            | LayerKind::Image { anchor, .. }
+            | LayerKind::Callout { anchor, .. } => Some(anchor),
             _ => None,
         }
     }
@@ -481,7 +482,8 @@ impl Layer {
         match &mut self.kind {
             LayerKind::Text { anchor, .. }
             | LayerKind::Pin { anchor, .. }
-            | LayerKind::Image { anchor, .. } => Some(anchor),
+            | LayerKind::Image { anchor, .. }
+            | LayerKind::Callout { anchor, .. } => Some(anchor),
             _ => None,
         }
     }
@@ -615,6 +617,96 @@ pub enum LayerKind {
         #[serde(default)]
         path_layer_id: Option<String>,
     },
+    Callout {
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        anchor: Anchor,
+        #[serde(default)]
+        style: CalloutStyle,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CalloutPreset {
+    #[default]
+    Card,
+    LeaderLabel,
+    EraBadge,
+    Counter,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalloutStyle {
+    #[serde(default)]
+    pub preset: CalloutPreset,
+    #[serde(default = "default_callout_bg")]
+    pub bg_color: [u8; 4],
+    #[serde(default = "default_callout_accent")]
+    pub accent_color: [u8; 4],
+    #[serde(default = "default_callout_text")]
+    pub text_color: [u8; 4],
+    #[serde(default = "default_callout_font_size")]
+    pub font_size: f32,
+    #[serde(default = "default_callout_offset")]
+    pub offset_px: [f32; 2],
+    #[serde(default = "default_callout_counter_start")]
+    pub counter_start: f64,
+    #[serde(default = "default_callout_counter_end")]
+    pub counter_end: f64,
+    #[serde(default)]
+    pub counter_decimals: u8,
+    #[serde(default)]
+    pub counter_prefix: String,
+    #[serde(default)]
+    pub counter_suffix: String,
+}
+
+fn default_callout_bg() -> [u8; 4] {
+    [20, 24, 31, 225]
+}
+
+fn default_callout_accent() -> [u8; 4] {
+    [229, 160, 77, 255]
+}
+
+fn default_callout_text() -> [u8; 4] {
+    [240, 244, 248, 255]
+}
+
+fn default_callout_font_size() -> f32 {
+    24.0
+}
+
+fn default_callout_offset() -> [f32; 2] {
+    [90.0, -70.0]
+}
+
+fn default_callout_counter_start() -> f64 {
+    1492.0
+}
+
+fn default_callout_counter_end() -> f64 {
+    1815.0
+}
+
+impl Default for CalloutStyle {
+    fn default() -> Self {
+        Self {
+            preset: CalloutPreset::Card,
+            bg_color: default_callout_bg(),
+            accent_color: default_callout_accent(),
+            text_color: default_callout_text(),
+            font_size: default_callout_font_size(),
+            offset_px: default_callout_offset(),
+            counter_start: default_callout_counter_start(),
+            counter_end: default_callout_counter_end(),
+            counter_decimals: 0,
+            counter_prefix: String::new(),
+            counter_suffix: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

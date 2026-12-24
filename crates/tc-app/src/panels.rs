@@ -8,8 +8,8 @@ use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, EasingKind, Layer, LayerKind, MapStyle,
-    OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind, Layer,
+    LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -340,6 +340,35 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.record_snapshot(prev);
                         app.status_msg = "Added Image layer".into();
                     }
+                }
+                if ui.small_button("+ Callout").clicked() {
+                    let prev = app.project.clone();
+                    let mut layer = Layer::new(
+                        "Callout",
+                        dur,
+                        LayerKind::Callout {
+                            title: "Callout Title".into(),
+                            subtitle: "Historical detail".into(),
+                            anchor: Anchor {
+                                lon: cam.lon,
+                                lat: cam.lat,
+                                height: 0.0,
+                                orientation: OrientationMode::Billboard,
+                                ref_zoom: Some(cam.zoom),
+                                scale_with_zoom: false,
+                                show_shadow: false,
+                                show_stem: false,
+                            },
+                            style: CalloutStyle::default(),
+                        },
+                    );
+                    layer.pop_in_s = 0.35;
+                    layer.fade_out_s = 0.25;
+                    app.active_scene_mut().layers.push(layer);
+                    let new_idx = app.active_scene().layers.len() - 1;
+                    app.select_layer(new_idx);
+                    app.record_snapshot(prev);
+                    app.status_msg = "Added Callout layer".into();
                 }
                 if ui.small_button("Import Geo").clicked() {
                     app.import_geo_dialog();
@@ -1334,6 +1363,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
+                let mut callout_preset_prev: Option<CalloutPreset> = None;
                 let mut group_change: Option<Option<String>> = None;
 
                 let (route_options, group_options, cur_group_id, cur_has_anchor, cur_layer_name, cur_layer_id) = {
@@ -1561,6 +1591,146 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             });
                                         });
                                     }
+                                    LayerKind::Callout {
+                                        title,
+                                        subtitle,
+                                        style,
+                                        ..
+                                    } => {
+                                        let preset_label = |p: CalloutPreset| match p {
+                                            CalloutPreset::Card => "Card",
+                                            CalloutPreset::LeaderLabel => "Leader Label",
+                                            CalloutPreset::EraBadge => "Era Badge",
+                                            CalloutPreset::Counter => "Counter",
+                                        };
+                                        prop_row(ui, "Preset", |ui| {
+                                            egui::ComboBox::from_id_salt("callout_preset_combo")
+                                                .selected_text(preset_label(style.preset))
+                                                .show_ui(ui, |ui| {
+                                                    for p in [
+                                                        CalloutPreset::Card,
+                                                        CalloutPreset::LeaderLabel,
+                                                        CalloutPreset::EraBadge,
+                                                        CalloutPreset::Counter,
+                                                    ] {
+                                                        let selected = style.preset == p;
+                                                        if ui
+                                                            .selectable_label(
+                                                                selected,
+                                                                preset_label(p),
+                                                            )
+                                                            .clicked()
+                                                            && !selected
+                                                        {
+                                                            callout_preset_prev =
+                                                                Some(style.preset);
+                                                            style.preset = p;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                        prop_row(ui, "Title", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(title)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Callout title"),
+                                            );
+                                        });
+                                        prop_row(ui, "Subtitle", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(subtitle)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Optional subtitle"),
+                                            );
+                                        });
+                                        if style.preset == CalloutPreset::Counter {
+                                            prop_row(ui, "Range", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut style.counter_start,
+                                                        )
+                                                        .speed(1.0)
+                                                        .prefix("Start: "),
+                                                    );
+                                                    ui.add(
+                                                        egui::DragValue::new(
+                                                            &mut style.counter_end,
+                                                        )
+                                                        .speed(1.0)
+                                                        .prefix("End: "),
+                                                    );
+                                                });
+                                            });
+                                            prop_row(ui, "Decimals", |ui| {
+                                                ui.add(
+                                                    egui::DragValue::new(
+                                                        &mut style.counter_decimals,
+                                                    )
+                                                    .range(0..=2),
+                                                );
+                                            });
+                                            prop_row(ui, "Prefix", |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut style.counter_prefix,
+                                                    )
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("e.g. $"),
+                                                );
+                                            });
+                                            prop_row(ui, "Suffix", |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut style.counter_suffix,
+                                                    )
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("e.g. M"),
+                                                );
+                                            });
+                                        }
+                                        prop_row(ui, "Offset", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::DragValue::new(&mut style.offset_px[0])
+                                                        .range(-400.0..=400.0)
+                                                        .speed(2.0)
+                                                        .prefix("X: "),
+                                                );
+                                                ui.add(
+                                                    egui::DragValue::new(&mut style.offset_px[1])
+                                                        .range(-400.0..=400.0)
+                                                        .speed(2.0)
+                                                        .prefix("Y: "),
+                                                );
+                                            });
+                                        });
+                                        prop_row(ui, "Font Size", |ui| {
+                                            ui.add(
+                                                egui::Slider::new(
+                                                    &mut style.font_size,
+                                                    12.0..=96.0,
+                                                )
+                                                .show_value(true),
+                                            );
+                                        });
+                                        prop_row(ui, "Colors", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("BG");
+                                                ui.color_edit_button_srgba_unmultiplied(
+                                                    &mut style.bg_color,
+                                                );
+                                                ui.label("Accent");
+                                                ui.color_edit_button_srgba_unmultiplied(
+                                                    &mut style.accent_color,
+                                                );
+                                                ui.label("Text");
+                                                ui.color_edit_button_srgba_unmultiplied(
+                                                    &mut style.text_color,
+                                                );
+                                            });
+                                        });
+                                    }
                                 });
                         },
                     );
@@ -1710,6 +1880,18 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     {
                         *path_layer_id = old_path_id;
                         anchor.orientation = old_orient;
+                    }
+                    app.record_snapshot(prev);
+                }
+                if let Some(old_preset) = callout_preset_prev {
+                    let mut prev = app.project.clone();
+                    if let Some(LayerKind::Callout { style, .. }) = prev
+                        .scenes
+                        .get_mut(app.active_scene_idx)
+                        .and_then(|s| s.layers.get_mut(idx))
+                        .map(|l| &mut l.kind)
+                    {
+                        style.preset = old_preset;
                     }
                     app.record_snapshot(prev);
                 }

@@ -2,8 +2,9 @@ use std::fs;
 use std::time::{Duration, SystemTime};
 use tc_core::history::HistoryStack;
 use tc_core::project::{
-    sample_bezier_path, Anchor, AspectRatio, BackgroundMode, BezierNode, Layer, LayerGroup,
-    LayerKind, MapBackground, OrientationMode, PolygonStyle, Project, Scene, TextStyle,
+    sample_bezier_path, Anchor, AspectRatio, BackgroundMode, BezierNode, CalloutPreset,
+    CalloutStyle, Layer, LayerGroup, LayerKind, MapBackground, OrientationMode, PolygonStyle,
+    Project, Scene, TextStyle,
 };
 use tc_core::storage::{
     autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
@@ -520,4 +521,102 @@ fn legacy_scene_without_camera_follow_layer_id_deserializes_to_none() {
     }"#;
     let project: Project = serde_json::from_str(legacy_json).expect("legacy project loads");
     assert_eq!(project.scenes[0].camera_follow_layer_id, None);
+}
+
+#[test]
+fn callout_layer_serde_roundtrip_defaults_and_anchor_accessors() {
+    let anchor = Anchor {
+        lon: 112.75,
+        lat: -7.25,
+        height: 15.0,
+        orientation: OrientationMode::Billboard,
+        ref_zoom: Some(6.0),
+        scale_with_zoom: false,
+        show_shadow: false,
+        show_stem: false,
+    };
+
+    let mut layer = Layer::new(
+        "Majapahit",
+        8.0,
+        LayerKind::Callout {
+            title: "Majapahit".into(),
+            subtitle: "1293 - 1527".into(),
+            anchor,
+            style: CalloutStyle {
+                preset: CalloutPreset::Counter,
+                counter_start: 1492.0,
+                counter_end: 1815.0,
+                counter_decimals: 1,
+                counter_prefix: "$".into(),
+                counter_suffix: "M".into(),
+                ..CalloutStyle::default()
+            },
+        },
+    );
+    assert_eq!(layer.anchor(), Some(&anchor));
+    if let Some(a) = layer.anchor_mut() {
+        a.height = 42.0;
+    }
+    assert_eq!(layer.anchor().unwrap().height, 42.0);
+
+    let json = serde_json::to_string_pretty(&layer).expect("serialize callout");
+    let decoded: Layer = serde_json::from_str(&json).expect("deserialize callout");
+    assert_eq!(decoded, layer);
+
+    // Minimal Callout JSON omitting defaulted subtitle and style
+    let minimal = r#"{
+        "type": "callout",
+        "title": "Trade Route",
+        "anchor": {
+            "lon": 100.0,
+            "lat": 2.0,
+            "height": 0.0,
+            "orientation": "billboard"
+        }
+    }"#;
+    let decoded_min: LayerKind = serde_json::from_str(minimal).expect("minimal callout loads");
+    match decoded_min {
+        LayerKind::Callout {
+            title,
+            subtitle,
+            style,
+            ..
+        } => {
+            assert_eq!(title, "Trade Route");
+            assert_eq!(subtitle, "");
+            assert_eq!(style, CalloutStyle::default());
+        }
+        other => panic!("expected Callout, got {other:?}"),
+    }
+
+    // Legacy JSON without any Callout layers continues to load cleanly
+    let legacy = r#"{
+        "schema_version": 1,
+        "meta": { "title": "Pre-Callout", "aspect": "16:9", "width": 1920, "height": 1080, "fps": 30 },
+        "settings": { "basemap_id": "carto_dark", "cache_limit_mb": 1024, "draft_preview": false },
+        "scenes": [{
+            "id": "s1",
+            "name": "Scene 1",
+            "duration_s": 5.0,
+            "camera_keyframes": [],
+            "layers": [{
+                "id": "l1",
+                "name": "Old Label",
+                "visible": true,
+                "in_s": 0.0,
+                "out_s": 5.0,
+                "kind": {
+                    "type": "text",
+                    "text": "Java",
+                    "anchor": { "lon": 110.0, "lat": -7.5, "height": 0.0, "orientation": "flat_on_map" },
+                    "style": { "color": [255,255,255,255], "font_size": 32.0, "stroke_color": [0,0,0,220], "stroke_width": 3.0 }
+                }
+            }]
+        }],
+        "audio_tracks": []
+    }"#;
+    let proj: Project = serde_json::from_str(legacy).expect("legacy project without callout loads");
+    assert_eq!(proj.scenes[0].layers.len(), 1);
+    assert!(matches!(proj.scenes[0].layers[0].kind, LayerKind::Text { .. }));
 }

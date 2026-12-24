@@ -462,6 +462,7 @@ fn layer_summary(layer: &Layer) -> Value {
         LayerKind::Text { .. } => ("text", 1, None),
         LayerKind::Pin { .. } => ("pin", 1, None),
         LayerKind::Image { .. } => ("image", 1, None),
+        LayerKind::Callout { .. } => ("callout", 1, None),
     };
     let mut obj = json!({
         "id": layer.id,

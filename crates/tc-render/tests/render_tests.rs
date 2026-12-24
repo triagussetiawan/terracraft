@@ -3,11 +3,14 @@ use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, BackgroundMode, Layer, LayerGroup, LayerKeyframe, LayerKind, MapBackground, MapStyle,
-    OrientationMode, PolygonStyle, RouteStyle, Scene, TextStyle,
+    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, Layer, LayerGroup, LayerKeyframe,
+    LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle, RouteStyle, Scene,
+    TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
-use tc_render::anchor_pass::{render_anchor_layers, resolve_parent_delta, AnchorAssets};
+use tc_render::anchor_pass::{
+    format_callout_counter, render_anchor_layers, resolve_parent_delta, AnchorAssets,
+};
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
@@ -940,4 +943,88 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
     let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
+}
+
+#[test]
+fn format_callout_counter_interpolates_with_ease_out_and_formats_affixes() {
+    assert_eq!(
+        format_callout_counter(1492.0, 1815.0, 0, "", "", 0.0),
+        "1492"
+    );
+    // Ease-out cubic at 0.5 -> 0.875: 1492 + 323 * 0.875 = 1774.625 -> 1775
+    assert_eq!(
+        format_callout_counter(1492.0, 1815.0, 0, "", "", 0.5),
+        "1775"
+    );
+    assert_eq!(
+        format_callout_counter(1492.0, 1815.0, 0, "", "", 1.0),
+        "1815"
+    );
+    // Decimal with prefix and suffix + progress clamping
+    assert_eq!(format_callout_counter(0.0, 1.5, 1, "$", "M", -0.2), "$0.0M");
+    assert_eq!(format_callout_counter(0.0, 1.5, 1, "$", "M", 0.5), "$1.3M");
+    assert_eq!(format_callout_counter(0.0, 1.5, 1, "$", "M", 1.4), "$1.5M");
+}
+
+#[test]
+fn callout_presets_render_pixels_and_respect_fade() {
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let anchor = Anchor {
+        lon: 114.5,
+        lat: 0.0,
+        height: 0.0,
+        orientation: OrientationMode::Billboard,
+        ref_zoom: Some(5.0),
+        scale_with_zoom: false,
+        show_shadow: false,
+        show_stem: false,
+    };
+    let mut assets = AnchorAssets::new();
+
+    for preset in [
+        CalloutPreset::Card,
+        CalloutPreset::LeaderLabel,
+        CalloutPreset::EraBadge,
+        CalloutPreset::Counter,
+    ] {
+        let mut scene = Scene::default_indonesia("Callout Test");
+        let mut layer = Layer::new(
+            "Callout",
+            10.0,
+            LayerKind::Callout {
+                title: "Spice Trade".into(),
+                subtitle: "Maluku Islands".into(),
+                anchor,
+                style: CalloutStyle {
+                    preset,
+                    ..CalloutStyle::default()
+                },
+            },
+        );
+        layer.fade_in_s = 1.0;
+        scene.layers.push(layer);
+
+        let mut faded = Pixmap::new(640, 360).expect("pixmap");
+        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets);
+        assert!(
+            faded.data().iter().all(|&b| b == 0),
+            "expected no pixels at fade-in start for {preset:?}"
+        );
+
+        let mut visible = Pixmap::new(640, 360).expect("pixmap");
+        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets);
+        let nz = visible.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(
+            nz > 100,
+            "expected callout pixels for {preset:?}, got {nz}"
+        );
+    }
 }
