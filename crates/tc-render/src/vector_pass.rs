@@ -3,6 +3,7 @@ use tc_anim::anchor::{
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{Layer, LayerKind, PolygonStyle, RouteStyle};
+use tc_geo::projection::shortest_lon_delta;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
 };
@@ -85,6 +86,65 @@ fn ring_intersects_viewport(ring: &[(f32, f32)], w: f32, h: f32, pad: f32) -> bo
     maxx >= -pad && minx <= w + pad && maxy >= -pad && miny <= h + pad
 }
 
+fn ring_area_cos_corrected(ring: &[[f64; 2]]) -> f64 {
+    if ring.len() < 3 {
+        return 0.0;
+    }
+    let mut unwrapped_x = Vec::with_capacity(ring.len());
+    let mut cur_lon = ring[0][0];
+    let mut lat_sum = ring[0][1];
+    unwrapped_x.push(cur_lon);
+    for pt in &ring[1..] {
+        cur_lon += shortest_lon_delta(cur_lon, pt[0]);
+        unwrapped_x.push(cur_lon);
+        lat_sum += pt[1];
+    }
+    let mean_lat = (lat_sum / ring.len() as f64).clamp(-89.9, 89.9);
+    let cos_lat = mean_lat.to_radians().cos().abs();
+
+    let mut sum = 0.0_f64;
+    let n = ring.len();
+    for i in 0..n {
+        let j = (i + 1) % n;
+        sum += unwrapped_x[i] * ring[j][1] - unwrapped_x[j] * ring[i][1];
+    }
+    (0.5 * sum).abs() * cos_lat
+}
+
+pub fn filter_polygon_rings<'a>(
+    rings: &'a [Vec<[f64; 2]>],
+    style: &PolygonStyle,
+) -> Vec<&'a Vec<[f64; 2]>> {
+    if rings.is_empty() {
+        return Vec::new();
+    }
+    if !style.mainland_only && !(style.min_island_ratio > 0.0) {
+        return rings.iter().collect();
+    }
+
+    let areas: Vec<f64> = rings.iter().map(|r| ring_area_cos_corrected(r)).collect();
+    let mut max_idx = 0usize;
+    let mut max_area = areas[0];
+    for (i, &area) in areas.iter().enumerate().skip(1) {
+        if area > max_area {
+            max_area = area;
+            max_idx = i;
+        }
+    }
+
+    if style.mainland_only {
+        return vec![&rings[max_idx]];
+    }
+
+    let threshold = max_area * (style.min_island_ratio.clamp(0.0, 1.0) as f64);
+    rings
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i == max_idx || areas[i] >= threshold)
+        .map(|(_, r)| r)
+        .collect()
+}
+
 fn draw_polygon_layer(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -93,14 +153,18 @@ fn draw_polygon_layer(
     style: &PolygonStyle,
     progress: f32,
 ) {
+    let filtered = filter_polygon_rings(rings, style);
+    if filtered.is_empty() {
+        return;
+    }
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
     let stroke_w = style.stroke_width * rs;
     let glow_w = style.glow * rs;
     let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
-    let projected: Vec<Vec<(f32, f32)>> = rings
-        .iter()
+    let projected: Vec<Vec<(f32, f32)>> = filtered
+        .into_iter()
         .map(|r| project_ring(cam, vp, r, w, h))
         .filter(|r| r.len() >= 3 && ring_intersects_viewport(r, w, h, pad))
         .collect();

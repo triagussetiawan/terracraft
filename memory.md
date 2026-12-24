@@ -52,10 +52,11 @@
 
 - `RND-01` (2026-12-24): Added `BackgroundMode` (`Solid`, `Gradient`, `Image`), `MapBackground` (`color_top`, `color_bottom`, `image_path`, `edge_fade`), `ProjectSettings::default_background`, `Scene::background` (`None` inherits project default), and `Scene::effective_background` in `tc-core` with `#[serde(default)]` backward compatibility. Replaced polar Mercator vertical-streak clamping (`my.clamp(0.0005, 0.9995)`) in `tc-render/src/tiles_pass.rs` with custom background rendering (`BackgroundCache` keyed by `(path, modified_time)` for cover-fit bilinear images with `color_top` fallback) and smoothstep `polar_edge_alpha` fading over `[0.0, 1.0]`. Wired `effective_background` identically in `tc-app` preview and `tc-export` MP4 export, and added a compact collapsible `Background` section inside `Map & Search` with `Override for this scene`, mode selector, RGBA color pickers, image pick/clear, `Edge Fade` slider, and discrete undo/redo snapshots. Added 5 unit tests (49/49 debug & release passed).
 - `MCP-01` (2026-12-24): Added `crates/tc-mcp` (`terracraft-mcp.exe`) stdio JSON-RPC 2.0 MCP server (`initialize`, `notifications/initialized`, `tools/list`, `tools/call`) with 14 brand-neutral tools covering project setup, summary, settings/background, location search, camera keyframes, border/label/pin/route/image/audio layers, update/remove layer, offline/online `render_frame_png` (using `tc-render`'s public CPU passes matching `SceneRenderer::compose_pixmap` without requiring a GPU device), and `export_mp4`. Added non-intrusive ~1s external `.terracraft.json` auto-reload in `tc-app` (`last_disk_mtime`/`last_mtime_check`, skipped during playback/drag/export, silent retry on mid-write errors). Added 3 integration tests in `tc-mcp` (52/52 workspace tests passed).
+- `GEO-01` (2026-12-24): Added `#[serde(default)] mainland_only: bool` and `min_island_ratio: f32` to `PolygonStyle` in `tc-core` (non-destructive, original `rings` preserved on disk). Added antimeridian-safe, cosine-latitude-corrected `filter_polygon_rings` in `tc-render/src/vector_pass.rs` applied consistently across fill, stroke, glow, `dim_outside` mask, and draw-on animation (WYSIWYG across preview, `render_frame_png`, and MP4 export). Added `Islands: All | Major | Mainland` active-highlight buttons (with undo/redo snapshots) and `Min Island %` slider in `tc-app/src/panels.rs`. Extended `tc-mcp` `add_border_layer` and `update_or_remove_layer` schemas/handlers (clamped `0.0..=1.0`, surfaced in `get_project_summary`). Added 4 unit/integration tests (56/56 debug & release passed; both release exes rebuilt).
 
 ## 6. Known Issues & Technical Debt
 - `terracraft.exe` does not yet have a `--version` CLI flag.
-- Pending owner manual verification of `MCP-01` (connecting `terracraft-mcp.exe` to an MCP client, running tool authoring + `render_frame_png`, and confirming `tc-app` auto-reload status).
+- Pending owner manual verification of `GEO-01` (island filtering in UI/undo-redo and MCP parity across preview, `render_frame_png`, and MP4 export).
 
 ## 7. External Data Sources & Limits
 - Free/open sources only (no paid API keys): Esri World Imagery, OSM Standard, CARTO Dark/Light, Photon (autocomplete, `lang=en`), Nominatim (`polygon_geojson=1`, respect ~1 req/s + local disk cache), Natural Earth 10m offline coastlines.
@@ -68,11 +69,11 @@
 - **Single `memory.md` hub + fresh-session execution** adopted via `RULES.md`.
 
 ## 9. Active / Next Task
-- **Next up:** Owner manual check of `MCP-01`, then begin Phase 2 (v1.5) planning (timeline horizontal zoom/scroll or Graph Editor / Style Presets).
+- **Next up:** Owner manual check of `GEO-01`, then begin Phase 2 (v1.5) planning (timeline horizontal zoom/scroll or Graph Editor / Style Presets).
 
 ## 10. Roadmap
 - **Phase 1 (v1.0 MVP):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix (`passed`), `RND-01` Custom Map Background + Polar Edge Fade (`passed`).
-- **Phase 1.5 (AI/MCP Foundation):** `MCP-01` File-Based `tc-mcp` stdio server + `tc-app` auto-reload (`done`, pending owner check).
+- **Phase 1.5 (Border Quality & MCP Parity):** `MCP-01` File-Based `tc-mcp` stdio server + `tc-app` auto-reload (`passed`), `GEO-01` Non-Destructive Polygon Island Filter (`done`, pending owner check).
 - **Phase 2 (v1.5 Creative, History & Automation):** Graph Editor Bezier, Auto-Keyframe, Camera Orbit/Auto-Follow, Historical Borders Browser, Custom Map Styling, Callout templates + Auto-SFX, `.srt` Subtitles, 2D Overlays & Post-FX, Style Presets, Smart Corridor Prefetch, `.kmz`/`.shp` import.
 - **Phase 3 (v2.0 3D & Cloud Render):** 3D Globe Mode, 3D Terrain (Terrarium), `.glb/.gltf` + `standing 3D`, local PMTiles, Google Colab Render Bundle (`.zip` + `.ipynb` + Linux headless runner).
 
@@ -80,4 +81,5 @@
 - `UI-01` Option C layout: **passed** (owner reported missing right-side tiles & flickering in MP4 export -> tracked as `EXP-01`).
 - `EXP-01`: missing/flickering tiles resolved per owner check; owner requested custom background to replace polar vertical streak clamping -> tracked as `RND-01`.
 - `RND-01`: **passed** (2026-12-24).
-- `MCP-01` implemented on 2026-12-24 (`cargo test --workspace`: 52 passed; release exes rebuilt). Pending owner check: stdio MCP client hookup, 14-tool authoring + `render_frame_png`, and `tc-app` external auto-reload.
+- `MCP-01`: **passed** (2026-12-24; registered in Antigravity `mcp_config.json`, owner tested creating and revising a project via MCP + auto-reload successfully).
+- `GEO-01`: implemented on 2026-12-24 (56/56 debug & release tests passed; release exes rebuilt). Pending owner check: UI presets (`All`/`Major`/`Mainland`), `Min Island %` slider, Undo/Redo, and MCP parity across preview/`render_frame_png`/MP4 export.

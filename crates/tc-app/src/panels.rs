@@ -780,6 +780,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
             PropertiesMode::Layer(idx) => {
                 let mut wants_layer_kf = false;
                 let mut wants_camera = false;
+                let mut polygon_preset_prev: Option<(bool, f32)> = None;
 
                 if let Some(layer) = app.active_scene_mut().layers.get_mut(idx) {
                     let has_anchor = layer.anchor().is_some();
@@ -824,7 +825,8 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         LayerKind::Polygon {
                             style, draw_on_s, ..
                         } => {
-                            edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
+                            polygon_preset_prev =
+                                edit_polygon_style(ui, style, draw_on_s, layer.in_s, layer.out_s);
                         }
                         LayerKind::Route {
                             style, curved_arc, ..
@@ -881,6 +883,20 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                             edit_anchor(ui, anchor, cam.zoom);
                         }
                     }
+                }
+
+                if let Some((old_mainland, old_ratio)) = polygon_preset_prev {
+                    let mut prev = app.project.clone();
+                    if let Some(LayerKind::Polygon { style, .. }) = prev
+                        .scenes
+                        .get_mut(app.active_scene_idx)
+                        .and_then(|s| s.layers.get_mut(idx))
+                        .map(|l| &mut l.kind)
+                    {
+                        style.mainland_only = old_mainland;
+                        style.min_island_ratio = old_ratio;
+                    }
+                    app.record_snapshot(prev);
                 }
 
                 if wants_camera {
@@ -965,7 +981,8 @@ fn edit_polygon_style(
     draw_on_s: &mut Option<(f64, f64)>,
     in_s: f64,
     out_s: f64,
-) {
+) -> Option<(bool, f32)> {
+    let mut preset_prev: Option<(bool, f32)> = None;
     ui.horizontal(|ui| {
         ui.label("Fill:");
         ui.color_edit_button_srgba_unmultiplied(&mut style.fill);
@@ -976,6 +993,59 @@ fn edit_polygon_style(
     ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).text("Stroke W"));
     ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).text("Glow"));
     ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).text("Dim Outside"));
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Islands:").small().color(theme::TEXT_MUTED));
+        let is_all = !style.mainland_only && style.min_island_ratio <= 0.0001;
+        let is_major = !style.mainland_only && (style.min_island_ratio - 0.03).abs() < 0.001;
+        let is_mainland = style.mainland_only;
+        let old = (style.mainland_only, style.min_island_ratio);
+        if ui
+            .selectable_label(is_all, "All")
+            .on_hover_text("Show all polygon rings")
+            .clicked()
+            && !is_all
+        {
+            style.mainland_only = false;
+            style.min_island_ratio = 0.0;
+            preset_prev = Some(old);
+        }
+        if ui
+            .selectable_label(is_major, "Major")
+            .on_hover_text("Hide islands smaller than 3% of the largest ring")
+            .clicked()
+            && !is_major
+        {
+            style.mainland_only = false;
+            style.min_island_ratio = 0.03;
+            preset_prev = Some(old);
+        }
+        if ui
+            .selectable_label(is_mainland, "Mainland")
+            .on_hover_text("Show only the single largest ring")
+            .clicked()
+            && !is_mainland
+        {
+            style.mainland_only = true;
+            preset_prev = Some(old);
+        }
+    });
+    let mut min_pct = (style.min_island_ratio.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
+    if ui
+        .add(
+            egui::Slider::new(&mut min_pct, 0.0..=100.0)
+                .fixed_decimals(1)
+                .suffix("%")
+                .text("Min Island %"),
+        )
+        .on_hover_text("Minimum ring area relative to the largest ring (0% = show all)")
+        .changed()
+    {
+        style.min_island_ratio = (min_pct / 100.0).clamp(0.0, 1.0);
+        if style.mainland_only {
+            style.mainland_only = false;
+        }
+    }
     let mut anim = draw_on_s.is_some();
     if ui.checkbox(&mut anim, "Animate Draw-On").changed() {
         if anim {
@@ -990,6 +1060,7 @@ fn edit_polygon_style(
             ui.add(egui::DragValue::new(de).speed(0.1).prefix("Out: "));
         });
     }
+    preset_prev
 }
 
 fn edit_route_style(ui: &mut egui::Ui, style: &mut RouteStyle, curved_arc: &mut bool) {

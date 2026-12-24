@@ -7,6 +7,7 @@ use tc_geo::projection::lonlat_to_mercator;
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
+use tc_render::vector_pass::{filter_polygon_rings, render_vector_layers};
 use tc_tiles::basemap::basemap_by_id;
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::TileManager;
@@ -33,6 +34,8 @@ fn make_scene_with_box(dim_outside: f32) -> (Scene, CameraState) {
                 stroke_width: 2.0,
                 glow: 0.0,
                 dim_outside,
+                mainland_only: false,
+                min_island_ratio: 0.0,
             },
             draw_on_s: None,
         },
@@ -405,4 +408,142 @@ fn image_background_cover_fits_and_falls_back_when_missing() {
     };
     render_tiles_pass(&mut pixmap, &cam, bm, &tiles, None, false, &bg_missing, &mut bg_cache);
     assert_eq!(px_rgb(&pixmap, 20, 40), [77, 88, 99]);
+}
+
+fn rect_ring(lon0: f64, lat0: f64, w: f64, h: f64) -> Vec<[f64; 2]> {
+    vec![
+        [lon0, lat0],
+        [lon0 + w, lat0],
+        [lon0 + w, lat0 + h],
+        [lon0, lat0 + h],
+        [lon0, lat0],
+    ]
+}
+
+#[test]
+fn filter_polygon_rings_supports_all_major_mainland_and_edge_cases() {
+    // 100-unit mainland, 10-unit major island, 0.5-unit tiny islet (all near equator)
+    let mainland = rect_ring(0.0, 0.0, 10.0, 10.0);
+    let major_island = rect_ring(20.0, 0.0, 10.0_f64.sqrt(), 10.0_f64.sqrt());
+    let tiny_islet = rect_ring(30.0, 0.0, 0.5, 1.0);
+    let rings = vec![mainland.clone(), major_island.clone(), tiny_islet.clone()];
+
+    // All (false, 0.0) returns all 3 rings in order
+    let all_style = PolygonStyle {
+        mainland_only: false,
+        min_island_ratio: 0.0,
+        ..PolygonStyle::default()
+    };
+    let res_all = filter_polygon_rings(&rings, &all_style);
+    assert_eq!(res_all.len(), 3);
+    assert_eq!(res_all[0], &mainland);
+    assert_eq!(res_all[1], &major_island);
+    assert_eq!(res_all[2], &tiny_islet);
+
+    // Major (false, 0.03) returns mainland + major island (hides 0.5% tiny islet)
+    let major_style = PolygonStyle {
+        mainland_only: false,
+        min_island_ratio: 0.03,
+        ..PolygonStyle::default()
+    };
+    let res_major = filter_polygon_rings(&rings, &major_style);
+    assert_eq!(res_major.len(), 2);
+    assert_eq!(res_major[0], &mainland);
+    assert_eq!(res_major[1], &major_island);
+
+    // Mainland (true, 0.0) returns only the single largest ring (even if not first)
+    let reordered = vec![tiny_islet.clone(), mainland.clone(), major_island.clone()];
+    let mainland_style = PolygonStyle {
+        mainland_only: true,
+        min_island_ratio: 0.0,
+        ..PolygonStyle::default()
+    };
+    let res_mainland = filter_polygon_rings(&reordered, &mainland_style);
+    assert_eq!(res_mainland.len(), 1);
+    assert_eq!(res_mainland[0], &mainland);
+
+    // Ratio clamped to 1.0 still keeps at least the largest ring
+    let clamped_style = PolygonStyle {
+        mainland_only: false,
+        min_island_ratio: 1.5,
+        ..PolygonStyle::default()
+    };
+    let res_clamped = filter_polygon_rings(&reordered, &clamped_style);
+    assert_eq!(res_clamped.len(), 1);
+    assert_eq!(res_clamped[0], &mainland);
+
+    // Empty input returns empty
+    let empty: Vec<Vec<[f64; 2]>> = Vec::new();
+    assert!(filter_polygon_rings(&empty, &mainland_style).is_empty());
+    assert!(filter_polygon_rings(&empty, &all_style).is_empty());
+
+    // High-latitude cosine correction: equal lon/lat degrees at 0 deg is much larger than at 70 deg
+    let eq_ring = rect_ring(0.0, 0.0, 2.0, 2.0);
+    let polar_ring = rect_ring(0.0, 70.0, 2.0, 2.0);
+    let lat_rings = vec![polar_ring, eq_ring.clone()];
+    let lat_res = filter_polygon_rings(&lat_rings, &mainland_style);
+    assert_eq!(lat_res.len(), 1);
+    assert_eq!(lat_res[0], &eq_ring);
+}
+
+#[test]
+fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
+    let mainland = rect_ring(-4.0, -2.0, 4.0, 4.0);
+    let small_island = rect_ring(3.0, -0.5, 1.0, 1.0);
+    let cam = CameraState {
+        lon: 0.0,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+
+    let render_with = |mainland_only: bool| {
+        let mut pixmap = Pixmap::new(320, 240).expect("pixmap");
+        let layer = Layer::new(
+            "Archipelago",
+            10.0,
+            LayerKind::Polygon {
+                rings: vec![mainland.clone(), small_island.clone()],
+                style: PolygonStyle {
+                    fill: [255, 0, 0, 255],
+                    stroke: [255, 0, 0, 255],
+                    stroke_width: 2.0,
+                    glow: 0.0,
+                    dim_outside: 0.0,
+                    mainland_only,
+                    min_island_ratio: 0.0,
+                },
+                draw_on_s: None,
+            },
+        );
+        render_vector_layers(&mut pixmap, &cam, &[layer], 0.0);
+        pixmap
+    };
+
+    let all_px = render_with(false);
+    let mainland_px = render_with(true);
+
+    // At lon=+3.5, lat=0.0 (to the right of center), check if any pixel on right half is painted red.
+    let count_red = |pm: &Pixmap, x_start: u32, x_end: u32| -> usize {
+        let mut count = 0;
+        for y in 80..160 {
+            for x in x_start..x_end {
+                let idx = ((y * pm.width() + x) * 4) as usize;
+                if pm.data()[idx] > 200 && pm.data()[idx + 1] < 40 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+
+    // Sanity check: mainland painted in both
+    assert!(count_red(&all_px, 120, 160) > 100);
+    assert!(count_red(&mainland_px, 120, 160) > 100);
+    // Small island area on the right (x > 170) is painted when All, empty when Mainland Only
+    assert!(count_red(&all_px, 175, 240) > 20);
+    assert_eq!(count_red(&mainland_px, 175, 240), 0);
 }

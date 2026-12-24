@@ -162,6 +162,8 @@ pub fn tool_definitions() -> Value {
                     "stroke_width": { "type": "number", "minimum": 0 },
                     "glow": { "type": "number", "minimum": 0 },
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
+                    "mainland_only": { "type": "boolean", "description": "Keep only the single largest polygon ring when rendering (non-destructive)." },
+                    "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." },
                     "draw_on_s": {
                         "type": ["array", "null"],
                         "items": { "type": "number" },
@@ -297,7 +299,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "update_or_remove_layer",
-            "description": "Update common metadata (name, visible, in_s, out_s) on a layer by layer_id, or remove it when remove=true.",
+            "description": "Update common metadata (name, visible, in_s, out_s) and polygon island filters (mainland_only, min_island_ratio) on a layer by layer_id, or remove it when remove=true.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -307,7 +309,9 @@ pub fn tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "visible": { "type": "boolean" },
                     "in_s": { "type": "number", "minimum": 0 },
-                    "out_s": { "type": "number", "minimum": 0 }
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "mainland_only": { "type": "boolean", "description": "Polygon only: render only the single largest ring (non-destructive)." },
+                    "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." }
                 },
                 "required": ["path", "layer_id"],
                 "additionalProperties": false
@@ -471,6 +475,10 @@ fn layer_summary(layer: &Layer) -> Value {
     });
     if let Some(rc) = ring_count {
         obj["ring_count"] = json!(rc);
+    }
+    if let LayerKind::Polygon { style, .. } = &layer.kind {
+        obj["mainland_only"] = json!(style.mainland_only);
+        obj["min_island_ratio"] = json!(style.min_island_ratio);
     }
     obj
 }
@@ -682,6 +690,14 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
     if let Some(d) = opt_f64(args, "dim_outside")? {
         style.dim_outside = (d as f32).clamp(0.0, 1.0);
     }
+    if let Some(m) = opt_bool(args, "mainland_only")? {
+        style.mainland_only = m;
+    }
+    if let Some(r) = opt_f64(args, "min_island_ratio")? {
+        style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
+    }
+    let mainland_only = style.mainland_only;
+    let min_island_ratio = style.min_island_ratio;
     let draw_on_s = opt_draw_on(args)?;
 
     let layer_name = opt_str(args, "name")
@@ -711,7 +727,9 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         "name": layer_name,
         "ring_count": ring_count,
         "point_count": point_count,
-        "bbox": bbox
+        "bbox": bbox,
+        "mainland_only": mainland_only,
+        "min_island_ratio": min_island_ratio
     }))
 }
 
@@ -1032,7 +1050,10 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         }));
     }
 
-    let (name, visible, in_s, out_s) = {
+    let mainland_arg = opt_bool(args, "mainland_only")?;
+    let min_ratio_arg = opt_f64(args, "min_island_ratio")?.map(|r| (r as f32).clamp(0.0, 1.0));
+
+    let (name, visible, in_s, out_s, poly_filter) = {
         let layer = &mut project.scenes[si].layers[li];
         if let Some(new_name) = opt_str(args, "name") {
             layer.name = new_name.to_string();
@@ -1049,19 +1070,41 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         }
         layer.in_s = next_in;
         layer.out_s = next_out;
-        (layer.name.clone(), layer.visible, layer.in_s, layer.out_s)
+        let poly_filter = if let LayerKind::Polygon { style, .. } = &mut layer.kind {
+            if let Some(m) = mainland_arg {
+                style.mainland_only = m;
+            }
+            if let Some(r) = min_ratio_arg {
+                style.min_island_ratio = r;
+            }
+            Some((style.mainland_only, style.min_island_ratio))
+        } else {
+            None
+        };
+        (
+            layer.name.clone(),
+            layer.visible,
+            layer.in_s,
+            layer.out_s,
+            poly_filter,
+        )
     };
 
     save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
 
-    Ok(json!({
+    let mut out = json!({
         "layer_id": layer_id,
         "removed": false,
         "name": name,
         "visible": visible,
         "in_s": in_s,
         "out_s": out_s
-    }))
+    });
+    if let Some((mainland_only, min_island_ratio)) = poly_filter {
+        out["mainland_only"] = json!(mainland_only);
+        out["min_island_ratio"] = json!(min_island_ratio);
+    }
+    Ok(out)
 }
 
 fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String> {

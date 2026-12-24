@@ -359,3 +359,104 @@ fn invalid_inputs_return_structured_tool_errors() {
         serde_json::from_str(&handle_json_line("{not json", &ctx).unwrap()).unwrap();
     assert_eq!(parse_err["error"]["code"], -32700);
 }
+
+#[test]
+fn border_layer_and_update_persist_island_filter_without_mutating_rings() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("islands.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    // Seed offline boundary cache so add_border_layer never touches the network.
+    let cache_dir = tmp.path().join("cache").join("geo").join("boundary_ne");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let rings = vec![
+        vec![[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]],
+        vec![[20.0, 0.0], [23.0, 0.0], [23.0, 3.0], [20.0, 3.0], [20.0, 0.0]],
+        vec![[30.0, 0.0], [30.5, 0.0], [30.5, 1.0], [30.0, 1.0], [30.0, 0.0]],
+    ];
+    let feature = json!({
+        "name": "Test Archipelago",
+        "geometry": { "Polygon": rings }
+    });
+    std::fs::write(
+        cache_dir.join("test_archipelago.json"),
+        serde_json::to_vec(&feature).unwrap(),
+    )
+    .unwrap();
+
+    // Verify tool schemas expose both fields.
+    let list = call_rpc(
+        &ctx,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    for tool_name in ["add_border_layer", "update_or_remove_layer"] {
+        let tool = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+        let props = &tool["inputSchema"]["properties"];
+        assert!(props.get("mainland_only").is_some(), "{tool_name} missing mainland_only");
+        assert!(props.get("min_island_ratio").is_some(), "{tool_name} missing min_island_ratio");
+    }
+
+    let (is_err, _) = call_tool(&ctx, 2, "create_project", json!({ "path": proj_str }));
+    assert!(!is_err);
+
+    // Add border with mainland_only=true and out-of-range ratio (must clamp to 1.0).
+    let (is_err, added) = call_tool(
+        &ctx,
+        3,
+        "add_border_layer",
+        json!({
+            "path": proj_str,
+            "query": "test_archipelago",
+            "mainland_only": true,
+            "min_island_ratio": 1.4
+        }),
+    );
+    assert!(!is_err, "add_border_layer failed: {added}");
+    let layer_id = added["layer_id"].as_str().unwrap().to_string();
+    assert_eq!(added["ring_count"], 3);
+    assert_eq!(added["mainland_only"], true);
+    assert_eq!(added["min_island_ratio"], 1.0);
+
+    let saved = tc_core::storage::load_project(&proj_path).unwrap();
+    match &saved.scenes[0].layers[0].kind {
+        tc_core::project::LayerKind::Polygon { rings: r, style, .. } => {
+            assert_eq!(r.len(), 3, "rings must remain untouched on disk");
+            assert!(style.mainland_only);
+            assert!((style.min_island_ratio - 1.0).abs() < 1e-6);
+        }
+        other => panic!("expected Polygon, got {other:?}"),
+    }
+
+    // Update polygon layer to Major (false, 0.03) and negative clamp test.
+    let (is_err, updated) = call_tool(
+        &ctx,
+        4,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": layer_id,
+            "mainland_only": false,
+            "min_island_ratio": 0.03
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer failed: {updated}");
+    assert_eq!(updated["mainland_only"], false);
+    assert!((updated["min_island_ratio"].as_f64().unwrap() - 0.03).abs() < 1e-6);
+
+    let reloaded = tc_core::storage::load_project(&proj_path).unwrap();
+    match &reloaded.scenes[0].layers[0].kind {
+        tc_core::project::LayerKind::Polygon { rings: r, style, .. } => {
+            assert_eq!(r.len(), 3, "rings must remain untouched after update");
+            assert!(!style.mainland_only);
+            assert!((style.min_island_ratio - 0.03).abs() < 1e-6);
+        }
+        other => panic!("expected Polygon, got {other:?}"),
+    }
+
+    let (is_err, summary) = call_tool(&ctx, 5, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    assert_eq!(summary["scenes"][0]["layers"][0]["mainland_only"], false);
+    assert!((summary["scenes"][0]["layers"][0]["min_island_ratio"].as_f64().unwrap() - 0.03).abs() < 1e-6);
+}

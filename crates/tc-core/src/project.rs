@@ -378,6 +378,10 @@ pub struct PolygonStyle {
     pub glow: f32,
     #[serde(default)]
     pub dim_outside: f32,
+    #[serde(default)]
+    pub mainland_only: bool,
+    #[serde(default)]
+    pub min_island_ratio: f32,
 }
 
 impl Default for PolygonStyle {
@@ -388,6 +392,8 @@ impl Default for PolygonStyle {
             stroke_width: 4.0,
             glow: 10.0,
             dim_outside: 0.0,
+            mainland_only: false,
+            min_island_ratio: 0.0,
         }
     }
 }

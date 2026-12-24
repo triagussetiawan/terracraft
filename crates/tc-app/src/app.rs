@@ -747,6 +747,8 @@ impl eframe::App for TerraCraftApp {
                                 stroke_width: 3.0,
                                 glow: 8.0,
                                 dim_outside: 0.0,
+                                mainland_only: false,
+                                min_island_ratio: 0.0,
                             },
                             draw_on_s: None,
                         },

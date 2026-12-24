@@ -1,7 +1,9 @@
 use std::fs;
 use std::time::{Duration, SystemTime};
 use tc_core::history::HistoryStack;
-use tc_core::project::{AspectRatio, BackgroundMode, MapBackground, Project, Scene};
+use tc_core::project::{
+    AspectRatio, BackgroundMode, LayerKind, MapBackground, PolygonStyle, Project, Scene,
+};
 use tc_core::storage::{
     autosave_path_for, detect_newer_autosave, load_project, save_project_atomic, write_autosave,
     StorageError,
@@ -157,4 +159,34 @@ fn scene_effective_background_inherits_default_and_respects_override() {
         project.scenes[0].effective_background(&project.settings),
         &custom
     );
+}
+
+#[test]
+fn legacy_polygon_style_without_island_filter_fields_deserializes_with_defaults() {
+    let legacy_layer_json = r#"{
+        "type": "polygon",
+        "rings": [[[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0], [0.0, 0.0]]],
+        "style": {
+            "fill": [255, 118, 128, 72],
+            "stroke": [255, 118, 128, 255],
+            "stroke_width": 4.0,
+            "glow": 10.0,
+            "dim_outside": 0.25
+        }
+    }"#;
+
+    let kind: LayerKind = serde_json::from_str(legacy_layer_json).expect("legacy polygon loads");
+    match kind {
+        LayerKind::Polygon { rings, style, .. } => {
+            assert_eq!(rings.len(), 1);
+            assert!(!style.mainland_only);
+            assert_eq!(style.min_island_ratio, 0.0);
+            assert_eq!(style.dim_outside, 0.25);
+        }
+        other => panic!("expected Polygon, got {other:?}"),
+    }
+
+    let defaults = PolygonStyle::default();
+    assert!(!defaults.mainland_only);
+    assert_eq!(defaults.min_island_ratio, 0.0);
 }
