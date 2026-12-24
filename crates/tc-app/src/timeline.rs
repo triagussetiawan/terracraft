@@ -256,7 +256,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 }
             }
 
-            // Top transport bar: 3 aligned zones (Left = Layer structure | Center = Playback | Right = Keyframes & Zoom)
+            // Top transport bar: 3 aligned zones (Left = Layer Group | Center = Playback | Right = Zoom)
             let bar_w = ui.available_width().max(HEADER_W + 200.0);
             let (bar_rect, _) =
                 ui.allocate_exact_size(Vec2::new(bar_w, TRANSPORT_H), Sense::hover());
@@ -315,7 +315,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 },
             );
 
-            // Zone 3 (Right, above time tracks): Keyframes | Zoom
+            // Zone 3 (Right, above time tracks): Zoom controls only
             let right_zone_rect = Rect::from_min_max(
                 Pos2::new(divider_x + 8.0, bar_rect.top() + 2.0),
                 Pos2::new(bar_rect.right() - 2.0, bar_rect.bottom() - 2.0),
@@ -393,47 +393,6 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             .small()
                             .color(theme::TEXT_MUTED),
                     );
-
-                    ui.separator();
-
-                    if ui
-                        .add_enabled(
-                            !app.selected_cam_kfs.is_empty(),
-                            egui::Button::new("Delete KF"),
-                        )
-                        .on_hover_text("Delete selected camera keyframe(s) (Delete)")
-                        .clicked()
-                    {
-                        app.delete_selected_camera_kfs();
-                    }
-                    if ui
-                        .add_enabled(
-                            !app.active_scene().camera_keyframes.is_empty(),
-                            egui::Button::new("Select All KF"),
-                        )
-                        .on_hover_text("Select all camera keyframes in this scene (Ctrl+A)")
-                        .clicked()
-                    {
-                        app.select_all_camera_kfs();
-                    }
-
-                    ui.separator();
-
-                    if ui
-                        .add_enabled(
-                            app.selected_layer_idx.is_some(),
-                            egui::Button::new("+ Layer KF"),
-                        )
-                        .on_hover_text(
-                            "Add position/height/scale keyframe for the selected Pin, Text, or Image",
-                        )
-                        .clicked()
-                    {
-                        app.add_layer_keyframe();
-                    }
-                    if ui.button("+ Cam KF (K)").clicked() {
-                        app.add_camera_keyframe();
-                    }
 
                     ui.min_rect().left()
                 },
@@ -763,19 +722,6 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             theme::accent_amber_soft(),
                         );
                     }
-                    let cam_hdr_resp = ui
-                        .interact(
-                            cam_hdr_rect,
-                            ui.make_persistent_id("camera_row_header"),
-                            Sense::click(),
-                        )
-                        .on_hover_text("Click to inspect Camera properties");
-                    if cam_hdr_resp.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if cam_hdr_resp.clicked() {
-                        app.select_camera();
-                    }
                     painter.line_segment(
                         [
                             Pos2::new(area_rect.left(), cam_y + ROW_H),
@@ -794,6 +740,70 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             Color32::from_rgb(230, 194, 128)
                         },
                     );
+                    // Inline Camera keyframe controls (right-aligned inside header, before 0s divider)
+                    let cam_btns_rect = Rect::from_min_max(
+                        Pos2::new(cam_hdr_rect.left() + 72.0, cam_hdr_rect.top() + 2.0),
+                        Pos2::new(cam_hdr_rect.right() - 8.0, cam_hdr_rect.bottom() - 2.0),
+                    );
+                    let has_cam_kfs = !app.active_scene().camera_keyframes.is_empty();
+                    let has_sel_cam_kfs = !app.selected_cam_kfs.is_empty();
+                    let cam_btns_out = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(cam_btns_rect)
+                            .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            ui.spacing_mut().button_padding = Vec2::new(5.5, 1.5);
+                            if ui
+                                .add_enabled(
+                                    has_sel_cam_kfs,
+                                    egui::Button::new(egui::RichText::new("Del").small()),
+                                )
+                                .on_hover_text("Delete Selected Keyframes (Delete)")
+                                .clicked()
+                            {
+                                app.delete_selected_camera_kfs();
+                            }
+                            if ui
+                                .add_enabled(
+                                    has_cam_kfs,
+                                    egui::Button::new(egui::RichText::new("All").small()),
+                                )
+                                .on_hover_text("Select All Camera Keyframes (Ctrl+A)")
+                                .clicked()
+                            {
+                                app.select_all_camera_kfs();
+                            }
+                            if ui
+                                .add(egui::Button::new(egui::RichText::new("+ KF").small()))
+                                .on_hover_text("Add Camera Keyframe (K)")
+                                .clicked()
+                            {
+                                app.add_camera_keyframe();
+                            }
+                            ui.min_rect().left()
+                        },
+                    );
+                    let cam_hdr_click_rect = Rect::from_min_max(
+                        cam_hdr_rect.min,
+                        Pos2::new(
+                            (cam_btns_out.inner - 4.0).max(cam_hdr_rect.left() + 64.0),
+                            cam_hdr_rect.max.y,
+                        ),
+                    );
+                    let cam_hdr_resp = ui
+                        .interact(
+                            cam_hdr_click_rect,
+                            ui.make_persistent_id("camera_row_header"),
+                            Sense::click(),
+                        )
+                        .on_hover_text("Click to inspect Camera properties");
+                    if cam_hdr_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if cam_hdr_resp.clicked() {
+                        app.select_camera();
+                    }
                     painter.rect_filled(
                         cam_row_rect.shrink2(Vec2::new(0.0, 5.0)),
                         2.0,
@@ -2053,7 +2063,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                                             if ui
                                                                 .small_button("+ KF")
                                                                 .on_hover_text(
-                                                                    "Add position/height/scale keyframe at playhead",
+                                                                    "Add position/height/scale keyframe at playhead (K)",
                                                                 )
                                                                 .clicked()
                                                             {
@@ -2533,15 +2543,17 @@ fn draw_layer_kf_diamonds(
         }
         let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(12.0, 16.0))
             .intersect(lane_clip);
-        let kresp = ui.interact(
-            hit,
-            ui.make_persistent_id(("layer_kf", layer_idx, k)),
-            if eff_locked {
-                Sense::click()
-            } else {
-                Sense::click_and_drag()
-            },
-        );
+        let kresp = ui
+            .interact(
+                hit,
+                ui.make_persistent_id(("layer_kf", layer_idx, k)),
+                if eff_locked {
+                    Sense::click()
+                } else {
+                    Sense::click_and_drag()
+                },
+            )
+            .on_hover_text(format!("Layer KF · t = {kt:.2}s"));
         if kresp.clicked() {
             app.select_layer(layer_idx);
             app.playhead_s = kt;
@@ -2570,8 +2582,8 @@ fn draw_layer_kf_diamonds(
         ];
         lane_painter.add(egui::Shape::convex_polygon(
             diamond,
-            Color32::from_rgb(95, 225, 255),
-            Stroke::new(1.0_f32, Color32::from_rgb(15, 20, 26)),
+            Color32::from_rgb(125, 232, 255),
+            Stroke::new(1.2_f32, Color32::from_rgb(12, 16, 22)),
         ));
     }
     if let Some(k) = lkf_del {

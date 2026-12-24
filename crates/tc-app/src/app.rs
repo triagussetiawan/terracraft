@@ -612,6 +612,13 @@ impl TerraCraftApp {
         });
     }
 
+    pub fn add_context_keyframe(&mut self) {
+        match resolve_k_shortcut_target(self.active_scene(), self.selected_layer_idx) {
+            KeyframeShortcutTarget::Layer => self.add_layer_keyframe(),
+            KeyframeShortcutTarget::Camera => self.add_camera_keyframe(),
+        }
+    }
+
     pub fn add_layer_keyframe(&mut self) {
         let Some(idx) = self.selected_layer_idx else {
             self.status_msg = "Select a layer first to add a keyframe".into();
@@ -997,7 +1004,7 @@ impl eframe::App for TerraCraftApp {
                 }
             }
             if ctx.input(|i| i.key_pressed(egui::Key::K)) {
-                self.add_camera_keyframe();
+                self.add_context_keyframe();
             }
             if ctx.input(|i| i.key_pressed(egui::Key::N)) {
                 let mut cam = self.current_camera();
@@ -1846,6 +1853,22 @@ pub fn sort_camera_kfs_preserving_selection(
     new_selected
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeShortcutTarget {
+    Layer,
+    Camera,
+}
+
+pub fn resolve_k_shortcut_target(
+    scene: &Scene,
+    selected_layer_idx: Option<usize>,
+) -> KeyframeShortcutTarget {
+    match selected_layer_idx.and_then(|idx| scene.layers.get(idx)) {
+        Some(layer) if layer.anchor().is_some() => KeyframeShortcutTarget::Layer,
+        _ => KeyframeShortcutTarget::Camera,
+    }
+}
+
 pub fn toggle_layer_expanded_set(expanded: &mut HashSet<String>, layer_id: &str) -> bool {
     if expanded.contains(layer_id) {
         expanded.remove(layer_id);
@@ -2208,5 +2231,82 @@ mod tests {
         assert!(!toggle_layer_expanded_set(&mut expanded, "layer-a"));
         assert!(!expanded.contains("layer-a"));
         assert!(expanded.contains("layer-b"));
+    }
+
+    #[test]
+    fn resolve_k_shortcut_target_dispatches_anchored_to_layer_else_camera() {
+        let anchor = Anchor {
+            lon: 106.8,
+            lat: -6.2,
+            height: 0.0,
+            orientation: OrientationMode::Billboard,
+            ref_zoom: None,
+            scale_with_zoom: false,
+            show_shadow: false,
+            show_stem: false,
+        };
+        let mut scene = Project::default_portrait("K Test").scenes.remove(0);
+        scene.layers.push(Layer::new(
+            "Pin",
+            5.0,
+            LayerKind::Pin {
+                label: "Pin".into(),
+                anchor,
+                color: [255, 255, 255, 255],
+                radius_px: 8.0,
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Text",
+            5.0,
+            LayerKind::Text {
+                text: "Hello".into(),
+                anchor,
+                style: tc_core::project::TextStyle::default(),
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Image",
+            5.0,
+            LayerKind::Image {
+                path: "icon.png".into(),
+                anchor,
+                width_px: 64.0,
+                height_px: 64.0,
+                path_layer_id: None,
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Polygon",
+            5.0,
+            LayerKind::Polygon {
+                rings: vec![vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]],
+                style: PolygonStyle::default(),
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Route",
+            5.0,
+            LayerKind::Route {
+                points: vec![[0.0, 0.0], [1.0, 1.0]],
+                style: RouteStyle::default(),
+                draw_on_s: None,
+                curved_arc: false,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+
+        // Camera (None) and out-of-bounds dispatch to Camera
+        assert_eq!(resolve_k_shortcut_target(&scene, None), KeyframeShortcutTarget::Camera);
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(99)), KeyframeShortcutTarget::Camera);
+        // Anchored layers dispatch to Layer
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(0)), KeyframeShortcutTarget::Layer);
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(1)), KeyframeShortcutTarget::Layer);
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(2)), KeyframeShortcutTarget::Layer);
+        // Non-anchored vector layers dispatch to Camera
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(3)), KeyframeShortcutTarget::Camera);
+        assert_eq!(resolve_k_shortcut_target(&scene, Some(4)), KeyframeShortcutTarget::Camera);
     }
 }
