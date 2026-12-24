@@ -175,6 +175,70 @@ impl MapStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkCorner {
+    TopLeft,
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PostFxSettings {
+    #[serde(default)]
+    pub vignette: f32,
+    #[serde(default)]
+    pub film_grain: f32,
+    #[serde(default)]
+    pub motion_blur_enabled: bool,
+    #[serde(default = "default_mb_samples")]
+    pub motion_blur_samples: u8,
+    #[serde(default = "default_shutter_angle")]
+    pub shutter_angle_deg: f32,
+    #[serde(default)]
+    pub watermark_path: Option<PathBuf>,
+    #[serde(default)]
+    pub watermark_corner: WatermarkCorner,
+    #[serde(default = "default_watermark_scale")]
+    pub watermark_scale: f32,
+    #[serde(default = "default_watermark_opacity")]
+    pub watermark_opacity: f32,
+}
+
+fn default_mb_samples() -> u8 {
+    4
+}
+
+fn default_shutter_angle() -> f32 {
+    180.0
+}
+
+fn default_watermark_scale() -> f32 {
+    0.12
+}
+
+fn default_watermark_opacity() -> f32 {
+    0.85
+}
+
+impl Default for PostFxSettings {
+    fn default() -> Self {
+        Self {
+            vignette: 0.0,
+            film_grain: 0.0,
+            motion_blur_enabled: false,
+            motion_blur_samples: default_mb_samples(),
+            shutter_angle_deg: default_shutter_angle(),
+            watermark_path: None,
+            watermark_corner: WatermarkCorner::default(),
+            watermark_scale: default_watermark_scale(),
+            watermark_opacity: default_watermark_opacity(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
@@ -184,6 +248,8 @@ pub struct ProjectSettings {
     pub default_background: MapBackground,
     #[serde(default)]
     pub map_style: MapStyle,
+    #[serde(default)]
+    pub post_fx: PostFxSettings,
 }
 
 impl Default for ProjectSettings {
@@ -194,6 +260,7 @@ impl Default for ProjectSettings {
             draft_preview: false,
             default_background: MapBackground::default(),
             map_style: MapStyle::default(),
+            post_fx: PostFxSettings::default(),
         }
     }
 }
@@ -451,6 +518,8 @@ pub struct Layer {
     #[serde(default)]
     pub pop_in_s: f64,
     #[serde(default)]
+    pub motion_blur: bool,
+    #[serde(default)]
     pub keyframes: Vec<LayerKeyframe>,
     pub kind: LayerKind,
 }
@@ -469,6 +538,7 @@ impl Layer {
             fade_in_s: 0.0,
             fade_out_s: 0.0,
             pop_in_s: 0.0,
+            motion_blur: false,
             keyframes: Vec::new(),
             kind,
         }
@@ -907,5 +977,51 @@ mod tests {
         assert_eq!(parsed.subtitle_style.bg_color, [14, 18, 24, 185]);
         assert!(parsed.subtitle_style.bg_pill);
         assert!((parsed.subtitle_style.bottom_margin_pct - 0.14).abs() < 1e-6);
+    }
+
+    #[test]
+    fn legacy_project_json_without_post_fx_or_motion_blur_deserializes_with_defaults() {
+        let mut project = Project::default_portrait("Legacy FX Test");
+        project.scenes[0].layers.push(Layer::new(
+            "Pin A",
+            5.0,
+            LayerKind::Pin {
+                label: "A".into(),
+                anchor: Anchor {
+                    lon: 106.8,
+                    lat: -6.2,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 100, 100, 255],
+                radius_px: 8.0,
+            },
+        ));
+        let mut val = serde_json::to_value(&project).unwrap();
+        val["settings"].as_object_mut().unwrap().remove("post_fx");
+        val["scenes"][0]["layers"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("motion_blur");
+
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.settings.post_fx, PostFxSettings::default());
+        assert_eq!(parsed.settings.post_fx.vignette, 0.0);
+        assert_eq!(parsed.settings.post_fx.film_grain, 0.0);
+        assert!(!parsed.settings.post_fx.motion_blur_enabled);
+        assert_eq!(parsed.settings.post_fx.motion_blur_samples, 4);
+        assert!((parsed.settings.post_fx.shutter_angle_deg - 180.0).abs() < 1e-6);
+        assert!(parsed.settings.post_fx.watermark_path.is_none());
+        assert_eq!(
+            parsed.settings.post_fx.watermark_corner,
+            WatermarkCorner::TopRight
+        );
+        assert!((parsed.settings.post_fx.watermark_scale - 0.12).abs() < 1e-6);
+        assert!((parsed.settings.post_fx.watermark_opacity - 0.85).abs() < 1e-6);
+        assert!(!parsed.scenes[0].layers[0].motion_blur);
     }
 }

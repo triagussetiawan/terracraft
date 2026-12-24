@@ -1202,13 +1202,25 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         map_style,
         &mut bg_cache,
     );
+    let frame_seed = (t.max(0.0) * project.meta.fps.max(1) as f64).round() as u32;
     render_vector_layers(&mut pixmap, &cam, scene, local_t);
     render_anchor_layers(&mut pixmap, &cam, scene, local_t, &mut assets);
+    tc_render::postfx_pass::render_vignette_and_grain_pass(
+        &mut pixmap,
+        &project.settings.post_fx,
+        frame_seed,
+        false,
+    );
     tc_render::subtitle_pass::render_subtitles_pass(
         &mut pixmap,
         &project.subtitles,
         &project.subtitle_style,
         t,
+    );
+    tc_render::postfx_pass::render_watermark_pass(
+        &mut pixmap,
+        &project.settings.post_fx,
+        &mut assets,
     );
 
     if let Some(parent) = output_png.parent() {

@@ -4,8 +4,8 @@ use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
     Anchor, BackgroundMode, CalloutPreset, CalloutStyle, Layer, LayerGroup, LayerKeyframe,
-    LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle, RouteStyle, Scene,
-    SubtitleStyle, TextStyle,
+    LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle, PostFxSettings, RouteStyle,
+    Scene, SubtitleStyle, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -84,6 +84,8 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            0,
             &[],
             &SubtitleStyle::default(),
             0.0,
@@ -123,6 +125,8 @@ fn dim_outside_darkens_background_outside_polygon() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            0,
             &[],
             &SubtitleStyle::default(),
             0.0,
@@ -141,6 +145,8 @@ fn dim_outside_darkens_background_outside_polygon() {
             &tiles,
             &bg,
             &MapStyle::default(),
+            &PostFxSettings::default(),
+            0,
             &[],
             &SubtitleStyle::default(),
             0.0,

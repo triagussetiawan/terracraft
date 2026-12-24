@@ -3,6 +3,7 @@ use image::RgbaImage;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 use tc_anim::anchor::{
     camera_view_proj, evaluate_layer_entrance, evaluate_layer_keyframe,
     lonlat_to_local_world_scaled, project_anchor, project_world_point, sample_path_at,
@@ -19,7 +20,7 @@ use tiny_skia::{
 
 pub struct AnchorAssets {
     font: Option<FontArc>,
-    images: HashMap<PathBuf, Arc<RgbaImage>>,
+    images: HashMap<PathBuf, (Option<SystemTime>, Arc<RgbaImage>)>,
 }
 
 impl Default for AnchorAssets {
@@ -49,9 +50,12 @@ impl AnchorAssets {
         }
     }
 
-    fn load_image(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
-        if let Some(img) = self.images.get(path) {
-            return Some(img.clone());
+    pub fn load_image(&mut self, path: &Path) -> Option<Arc<RgbaImage>> {
+        let modified = std::fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        if let Some((cached_mtime, img)) = self.images.get(path) {
+            if cached_mtime.is_some() && *cached_mtime == modified {
+                return Some(img.clone());
+            }
         }
         let ext = path
             .extension()
@@ -65,12 +69,23 @@ impl AnchorAssets {
             let size = tree.size().to_int_size();
             let mut pm = Pixmap::new(size.width().max(1), size.height().max(1))?;
             resvg::render(&tree, Transform::identity(), &mut pm.as_mut());
-            RgbaImage::from_raw(pm.width(), pm.height(), pm.take())?
+            let mut raw = pm.take();
+            // resvg outputs premultiplied RGBA; convert to straight RGBA to match image::open.
+            for px in raw.chunks_exact_mut(4) {
+                let a = px[3] as f32 / 255.0;
+                if a > 0.0 && px[3] < 255 {
+                    px[0] = ((px[0] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+                    px[1] = ((px[1] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+                    px[2] = ((px[2] as f32 / a).round()).clamp(0.0, 255.0) as u8;
+                }
+            }
+            RgbaImage::from_raw(size.width().max(1), size.height().max(1), raw)?
         } else {
             image::open(path).ok()?.to_rgba8()
         };
         let arc = Arc::new(decoded);
-        self.images.insert(path.to_path_buf(), arc.clone());
+        self.images
+            .insert(path.to_path_buf(), (modified, arc.clone()));
         Some(arc)
     }
 }

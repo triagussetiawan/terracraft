@@ -10,6 +10,7 @@ use std::sync::atomic::Ordering;
 use tc_core::project::{
     Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind, Layer,
     LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, RouteStyle, Scene, TextStyle,
+    WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -174,6 +175,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.selected_audio_idx = None;
     app.selected_subtitle_idx = None;
     app.subtitle_drag_undo_snapshot = None;
+    app.post_fx_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
     app.timeline_drag_layer_idx = None;
@@ -668,6 +670,8 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     draw_map_style_controls(app, ui);
     ui.add_space(4.0);
     draw_historical_era_controls(app, ui);
+    ui.add_space(4.0);
+    draw_post_fx_controls(app, ui);
 }
 
 fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
@@ -1078,6 +1082,226 @@ fn draw_map_style_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
     if drag_stopped {
         if let Some(prev) = app.map_style_drag_undo_snapshot.take() {
             if prev.settings.map_style != app.project.settings.map_style {
+                app.record_snapshot(prev);
+            }
+        }
+    }
+}
+
+fn watermark_corner_label(corner: WatermarkCorner) -> &'static str {
+    match corner {
+        WatermarkCorner::TopLeft => "Top Left",
+        WatermarkCorner::TopRight => "Top Right",
+        WatermarkCorner::BottomLeft => "Bottom Left",
+        WatermarkCorner::BottomRight => "Bottom Right",
+    }
+}
+
+fn draw_post_fx_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
+    let mut fx = app.project.settings.post_fx.clone();
+    let mut discrete_changed = false;
+    let mut value_changed = false;
+    let mut drag_started = false;
+    let mut drag_stopped = false;
+
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Post-FX & Overlay")
+            .small()
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("post_fx_overlay_header")
+    .default_open(false)
+    .show(ui, |ui| {
+        egui::Frame::NONE
+            .fill(theme::CARD_FILL)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::same(6))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+                let slider_w = (ui.available_width() - 90.0).clamp(72.0, 150.0);
+
+                egui::Grid::new("post_fx_overlay_grid")
+                    .num_columns(2)
+                    .spacing([8.0, 5.0])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().slider_width = slider_w;
+
+                        ui.label(egui::RichText::new("Vignette").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut fx.vignette, 0.0..=1.0).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Film Grain").small().color(theme::TEXT_MUTED));
+                        let r = ui.add(
+                            egui::Slider::new(&mut fx.film_grain, 0.0..=0.25).fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Motion Blur").small().color(theme::TEXT_MUTED));
+                        if ui
+                            .checkbox(&mut fx.motion_blur_enabled, "Export")
+                            .on_hover_text(
+                                "Adaptive shutter motion blur during MP4 export (skips still shots)",
+                            )
+                            .changed()
+                        {
+                            discrete_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Samples").small().color(theme::TEXT_MUTED));
+                        let r = ui.add_enabled(
+                            fx.motion_blur_enabled,
+                            egui::Slider::new(&mut fx.motion_blur_samples, 2..=8),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Shutter").small().color(theme::TEXT_MUTED));
+                        let r = ui.add_enabled(
+                            fx.motion_blur_enabled,
+                            egui::Slider::new(&mut fx.shutter_angle_deg, 45.0..=360.0)
+                                .fixed_decimals(0)
+                                .suffix("°"),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Watermark").small().color(theme::TEXT_MUTED));
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button(egui::RichText::new("Pick Logo...").small())
+                                .on_hover_text("Select a PNG, JPG, WebP, or SVG watermark logo")
+                                .clicked()
+                            {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .add_filter(
+                                        "Logo / Watermark",
+                                        &["png", "jpg", "jpeg", "webp", "svg"],
+                                    )
+                                    .pick_file()
+                                {
+                                    fx.watermark_path = Some(p);
+                                    discrete_changed = true;
+                                }
+                            }
+                            if fx.watermark_path.is_some()
+                                && ui
+                                    .button(egui::RichText::new("Clear").small())
+                                    .on_hover_text("Remove watermark logo")
+                                    .clicked()
+                            {
+                                fx.watermark_path = None;
+                                discrete_changed = true;
+                            }
+                        });
+                        ui.end_row();
+
+                        if let Some(ref p) = fx.watermark_path {
+                            let fname = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("logo");
+                            ui.label(egui::RichText::new("File").small().color(theme::TEXT_MUTED));
+                            ui.label(
+                                egui::RichText::new(truncate_chars(fname, 20))
+                                    .small()
+                                    .color(theme::TEXT_PRIMARY),
+                            )
+                            .on_hover_text(p.to_string_lossy().as_ref());
+                            ui.end_row();
+                        }
+
+                        ui.label(egui::RichText::new("Corner").small().color(theme::TEXT_MUTED));
+                        let prev_corner = fx.watermark_corner;
+                        egui::ComboBox::from_id_salt("watermark_corner_combo")
+                            .selected_text(watermark_corner_label(fx.watermark_corner))
+                            .width(slider_w)
+                            .show_ui(ui, |ui| {
+                                for c in [
+                                    WatermarkCorner::TopLeft,
+                                    WatermarkCorner::TopRight,
+                                    WatermarkCorner::BottomLeft,
+                                    WatermarkCorner::BottomRight,
+                                ] {
+                                    ui.selectable_value(
+                                        &mut fx.watermark_corner,
+                                        c,
+                                        watermark_corner_label(c),
+                                    );
+                                }
+                            });
+                        if fx.watermark_corner != prev_corner {
+                            discrete_changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Size").small().color(theme::TEXT_MUTED));
+                        let r = ui.add_enabled(
+                            fx.watermark_path.is_some(),
+                            egui::Slider::new(&mut fx.watermark_scale, 0.04..=0.35)
+                                .fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Opacity").small().color(theme::TEXT_MUTED));
+                        let r = ui.add_enabled(
+                            fx.watermark_path.is_some(),
+                            egui::Slider::new(&mut fx.watermark_opacity, 0.0..=1.0)
+                                .fixed_decimals(2),
+                        );
+                        drag_started |= r.drag_started();
+                        drag_stopped |= r.drag_stopped();
+                        value_changed |= r.changed();
+                        ui.end_row();
+                    });
+
+                if ui.small_button("Reset Post-FX").clicked() {
+                    let prev = app.project.clone();
+                    app.project.settings.post_fx = tc_core::project::PostFxSettings::default();
+                    app.post_fx_drag_undo_snapshot = None;
+                    app.record_snapshot(prev);
+                    app.status_msg = "Reset Post-FX & Overlay settings".into();
+                    return;
+                }
+            });
+    });
+
+    if discrete_changed {
+        let prev = app.project.clone();
+        app.project.settings.post_fx = fx;
+        app.post_fx_drag_undo_snapshot = None;
+        app.record_snapshot(prev);
+        return;
+    }
+
+    if drag_started && app.post_fx_drag_undo_snapshot.is_none() {
+        app.post_fx_drag_undo_snapshot = Some(app.project.clone());
+    }
+
+    if value_changed {
+        app.project.settings.post_fx = fx;
+    }
+
+    if drag_stopped {
+        if let Some(prev) = app.post_fx_drag_undo_snapshot.take() {
+            if prev.settings.post_fx != app.project.settings.post_fx {
                 app.record_snapshot(prev);
             }
         }

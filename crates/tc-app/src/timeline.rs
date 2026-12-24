@@ -5,12 +5,12 @@ use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 use std::collections::BTreeSet;
 use tc_core::project::{EasingKind, LayerKind, OrientationMode};
 
-const HEADER_W: f32 = 340.0;
+const HEADER_W: f32 = 368.0;
 const TRANSPORT_H: f32 = 30.0;
 const COL_VIS_END: f32 = 44.0;
 const COL_NAME_END: f32 = 196.0;
-const COL_3D_END: f32 = 226.0;
-const COL_PARENT_END: f32 = 316.0;
+const COL_3D_END: f32 = 254.0;
+const COL_PARENT_END: f32 = 344.0;
 const RULER_H: f32 = 24.0;
 const ROW_H: f32 = 26.0;
 const SUB_ROW_H: f32 = 22.0;
@@ -707,7 +707,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     painter.text(
                         Pos2::new(area_rect.left() + (COL_NAME_END + COL_3D_END) * 0.5, hdr_mid_y),
                         egui::Align2::CENTER_CENTER,
-                        "3D",
+                        "3D · MB",
                         col_lbl_font.clone(),
                         col_lbl_col,
                     );
@@ -1140,6 +1140,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     let mut layer_toggle_lock: Option<usize> = None;
                     let mut layer_toggle_expand: Option<String> = None;
                     let mut layer_toggle_3d: Option<usize> = None;
+                    let mut layer_toggle_mb: Option<usize> = None;
                     let mut layer_parent_change: Option<(usize, Option<String>)> = None;
                     let mut layer_add_kf: Option<usize> = None;
                     let mut layer_toggle_draw_on: Option<(usize, bool)> = None;
@@ -1469,6 +1470,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                         group_id_copy,
                                         has_anchor,
                                         is_3d,
+                                        is_mb,
                                         cur_parent_id,
                                         parent_options,
                                     ) = {
@@ -1533,6 +1535,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                             anc.is_some(),
                                             anc.map(|a| a.orientation == OrientationMode::Standing3D)
                                                 .unwrap_or(false),
+                                            l.motion_blur,
                                             l.parent_id.clone(),
                                             parents,
                                         )
@@ -1695,13 +1698,12 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                         label_col,
                                     );
 
-                                    // 3D switch column
+                                    // 3D · MB switch column
+                                    let sw_mid_x =
+                                        hdr_rect.left() + (COL_NAME_END + COL_3D_END) * 0.5;
                                     let d3_rect = Rect::from_center_size(
-                                        Pos2::new(
-                                            hdr_rect.left() + (COL_NAME_END + COL_3D_END) * 0.5,
-                                            hdr_rect.center().y,
-                                        ),
-                                        Vec2::new(24.0, 18.0),
+                                        Pos2::new(sw_mid_x - 13.5, hdr_rect.center().y),
+                                        Vec2::new(23.0, 18.0),
                                     );
                                     if has_anchor {
                                         let d3_resp = ui
@@ -1751,6 +1753,50 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                             egui::FontId::monospace(11.0),
                                             Color32::from_rgb(80, 88, 100),
                                         );
+                                    }
+
+                                    let mb_rect = Rect::from_center_size(
+                                        Pos2::new(sw_mid_x + 13.5, hdr_rect.center().y),
+                                        Vec2::new(23.0, 18.0),
+                                    );
+                                    let mb_resp = ui
+                                        .interact(
+                                            mb_rect,
+                                            ui.make_persistent_id(("layer_mb", &layer_id)),
+                                            Sense::click(),
+                                        )
+                                        .on_hover_text(if is_mb {
+                                            "Motion Blur ON during MP4 export (click to disable)"
+                                        } else {
+                                            "Motion Blur OFF (click to enable for MP4 export)"
+                                        });
+                                    if mb_resp.hovered() && !eff_locked {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    let mb_bg = if is_mb {
+                                        theme::ACCENT_AMBER
+                                    } else if mb_resp.hovered() && !eff_locked {
+                                        Color32::from_rgb(56, 64, 78)
+                                    } else {
+                                        Color32::from_rgb(38, 44, 54)
+                                    };
+                                    let mb_fg = if is_mb {
+                                        theme::ACCENT_DARK_TEXT
+                                    } else if eff_locked {
+                                        Color32::from_rgb(90, 96, 108)
+                                    } else {
+                                        theme::TEXT_MUTED
+                                    };
+                                    painter.rect_filled(mb_rect, 2.0, mb_bg);
+                                    painter.text(
+                                        mb_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "MB",
+                                        egui::FontId::monospace(9.5),
+                                        mb_fg,
+                                    );
+                                    if !eff_locked && mb_resp.clicked() {
+                                        layer_toggle_mb = Some(i);
                                     }
 
                                     // Parent & Link column (compact ComboBox for anchored layers)
@@ -2359,6 +2405,8 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.toggle_layer_expanded(&lid);
                     } else if let Some(i) = layer_toggle_3d {
                         app.toggle_layer_3d_switch(i);
+                    } else if let Some(i) = layer_toggle_mb {
+                        app.toggle_layer_motion_blur(i);
                     } else if let Some((i, new_pid)) = layer_parent_change {
                         let prev = app.project.clone();
                         if let Some(l) = app.active_scene_mut().layers.get_mut(i) {

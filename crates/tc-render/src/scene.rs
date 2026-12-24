@@ -1,10 +1,11 @@
 use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
 use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
+use crate::postfx_pass::{render_vignette_and_grain_pass, render_watermark_pass};
 use crate::subtitle_pass::render_subtitles_pass;
 use crate::tiles_pass::{render_tiles_pass, BackgroundCache};
 use crate::vector_pass::render_vector_layers;
 use tc_anim::camera::CameraState;
-use tc_core::project::{MapBackground, MapStyle, Scene, SubtitleCue, SubtitleStyle};
+use tc_core::project::{MapBackground, MapStyle, PostFxSettings, Scene, SubtitleCue, SubtitleStyle};
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
 use tiny_skia::Pixmap;
@@ -135,6 +136,8 @@ impl SceneRenderer {
         rt: Option<&tokio::runtime::Handle>,
         background: &MapBackground,
         map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
@@ -154,7 +157,9 @@ impl SceneRenderer {
         );
         render_vector_layers(&mut pixmap, cam, scene, time_s);
         render_anchor_layers(&mut pixmap, cam, scene, time_s, &mut self.assets);
+        render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
         render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
+        render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
         pixmap
     }
 
@@ -258,6 +263,8 @@ impl SceneRenderer {
         tiles: &TileManager,
         background: &MapBackground,
         map_style: &MapStyle,
+        post_fx: &PostFxSettings,
+        frame_seed: u32,
         subtitles: &[SubtitleCue],
         subtitle_style: &SubtitleStyle,
         subtitle_time_s: f64,
@@ -272,6 +279,8 @@ impl SceneRenderer {
             None,
             background,
             map_style,
+            post_fx,
+            frame_seed,
             subtitles,
             subtitle_style,
             subtitle_time_s,

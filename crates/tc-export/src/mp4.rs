@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tc_anim::camera::evaluate_scene_camera;
 use tc_audio::mix::mix_tracks_to_wav;
-use tc_core::project::Project;
+use tc_core::project::{LayerKind, OrientationMode, Project, Scene};
 use tc_render::gpu::GpuContext;
 use tc_render::scene::{RenderConfig, SceneRenderer};
 use tc_render::tiles_pass::frustum_for_camera;
@@ -213,20 +213,79 @@ pub async fn export_project_mp4(
 
             let bg = scene.effective_background(&project.settings);
             let map_style = &project.settings.map_style;
-            let frame_bytes = renderer.render_rgba_bytes(
-                &ctx,
-                scene,
-                t,
-                &cam,
-                basemap,
-                tiles,
-                bg,
-                map_style,
-                &project.subtitles,
-                &project.subtitle_style,
-                global_t,
-                cfg,
-            )?;
+            let post_fx = &project.settings.post_fx;
+            let frame_seed = global_frame as u32;
+            let use_mb = post_fx.motion_blur_enabled && post_fx.motion_blur_samples >= 2;
+            let frame_bytes = if use_mb {
+                let sample_ts = shutter_sample_times(
+                    t,
+                    post_fx.shutter_angle_deg,
+                    fps,
+                    post_fx.motion_blur_samples,
+                    scene.duration_s,
+                );
+                let t0 = *sample_ts.first().unwrap_or(&t);
+                let t1 = *sample_ts.last().unwrap_or(&t);
+                if frame_has_motion(scene, t0, t1) {
+                    let mut sub_frames = Vec::with_capacity(sample_ts.len());
+                    for st in sample_ts {
+                        let sub_cam = evaluate_scene_camera(scene, st);
+                        let sub_global_t = scene_start_s + st;
+                        let bytes = renderer.render_rgba_bytes(
+                            &ctx,
+                            scene,
+                            st,
+                            &sub_cam,
+                            basemap,
+                            tiles,
+                            bg,
+                            map_style,
+                            post_fx,
+                            frame_seed,
+                            &project.subtitles,
+                            &project.subtitle_style,
+                            sub_global_t,
+                            cfg,
+                        )?;
+                        sub_frames.push(bytes);
+                    }
+                    average_rgba_frames(&sub_frames)
+                } else {
+                    renderer.render_rgba_bytes(
+                        &ctx,
+                        scene,
+                        t,
+                        &cam,
+                        basemap,
+                        tiles,
+                        bg,
+                        map_style,
+                        post_fx,
+                        frame_seed,
+                        &project.subtitles,
+                        &project.subtitle_style,
+                        global_t,
+                        cfg,
+                    )?
+                }
+            } else {
+                renderer.render_rgba_bytes(
+                    &ctx,
+                    scene,
+                    t,
+                    &cam,
+                    basemap,
+                    tiles,
+                    bg,
+                    map_style,
+                    post_fx,
+                    frame_seed,
+                    &project.subtitles,
+                    &project.subtitle_style,
+                    global_t,
+                    cfg,
+                )?
+            };
             stdin.write_all(&frame_bytes)?;
 
             global_frame += 1;
@@ -253,6 +312,89 @@ pub async fn export_project_mp4(
     Ok(())
 }
 
+fn shortest_deg_delta(a: f64, b: f64) -> f64 {
+    (b - a + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// Compute evenly spaced sub-frame times inside the shutter window clamped to `[0.0, duration_s]`.
+pub fn shutter_sample_times(
+    t: f64,
+    shutter_angle_deg: f32,
+    fps: u32,
+    samples: u8,
+    duration_s: f64,
+) -> Vec<f64> {
+    let fps_f = fps.max(1) as f64;
+    let n = samples.clamp(2, 8) as usize;
+    let shutter_s = (shutter_angle_deg.clamp(45.0, 360.0) as f64 / 360.0) / fps_f;
+    let max_t = duration_s.max(0.0);
+    let t0 = (t - shutter_s * 0.5).clamp(0.0, max_t);
+    let t1 = (t + shutter_s * 0.5).clamp(0.0, max_t);
+    if n == 1 || (t1 - t0).abs() <= 1e-12 {
+        return vec![t0];
+    }
+    (0..n)
+        .map(|i| t0 + (t1 - t0) * (i as f64 / (n - 1) as f64))
+        .collect()
+}
+
+/// Returns `true` if the camera moves across `[t0, t1]` or any visible layer with `motion_blur`
+/// enabled is animated via keyframes, `FollowPath`, or `parent_id` during that window.
+pub fn frame_has_motion(scene: &Scene, t0: f64, t1: f64) -> bool {
+    if t1 <= t0 + 1e-9 {
+        return false;
+    }
+    let c0 = evaluate_scene_camera(scene, t0);
+    let c1 = evaluate_scene_camera(scene, t1);
+    let cam_moving = shortest_deg_delta(c0.lon, c1.lon).abs() > 1e-4
+        || (c1.lat - c0.lat).abs() > 1e-4
+        || (c1.zoom - c0.zoom).abs() > 1e-4
+        || (c1.pitch - c0.pitch).abs() > 1e-3
+        || shortest_deg_delta(c0.bearing, c1.bearing).abs() > 1e-3
+        || shortest_deg_delta(c0.roll, c1.roll).abs() > 1e-3;
+    if cam_moving {
+        return true;
+    }
+    scene.layers.iter().any(|layer| {
+        if !layer.motion_blur || !scene.is_layer_effectively_visible(layer) {
+            return false;
+        }
+        if t1 < layer.in_s || t0 > layer.out_s {
+            return false;
+        }
+        let has_kfs = layer.keyframes.len() >= 2;
+        let has_follow = matches!(&layer.kind, LayerKind::Image { path_layer_id: Some(_), .. })
+            || layer
+                .anchor()
+                .is_some_and(|a| a.orientation == OrientationMode::FollowPath);
+        let has_parent = layer.parent_id.is_some();
+        has_kfs || has_follow || has_parent
+    })
+}
+
+/// Average multiple equal-length RGBA byte buffers into a single motion-blurred frame.
+pub fn average_rgba_frames(frames: &[Vec<u8>]) -> Vec<u8> {
+    let Some(first) = frames.first() else {
+        return Vec::new();
+    };
+    if frames.len() == 1 {
+        return first.clone();
+    }
+    let len = first.len();
+    let count = frames.len() as u32;
+    let half = count / 2;
+    let mut accum = vec![0u32; len];
+    for frame in frames {
+        for (dst, src) in accum.iter_mut().zip(frame.iter()) {
+            *dst += *src as u32;
+        }
+    }
+    accum
+        .into_iter()
+        .map(|sum| ((sum + half) / count).min(255) as u8)
+        .collect()
+}
+
 /// Spawn a subprocess without popping up a console window on Windows.
 fn hidden_command(program: &str) -> Command {
     #[allow(unused_mut)]
@@ -264,4 +406,106 @@ fn hidden_command(program: &str) -> Command {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     cmd
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tc_core::project::{Anchor, CameraKeyframe, EasingKind, Layer, LayerKeyframe};
+
+    fn static_scene() -> Scene {
+        let mut s = Scene::default_indonesia("Still");
+        s.camera_keyframes = vec![CameraKeyframe {
+            t: 0.0,
+            lon: 110.0,
+            lat: -2.0,
+            zoom: 5.0,
+            pitch: 0.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 45.0,
+            ease: EasingKind::Linear,
+        }];
+        s.layers.clear();
+        s
+    }
+
+    #[test]
+    fn adaptive_motion_blur_detects_stationary_vs_moving_camera_and_layer() {
+        let mut scene = static_scene();
+        let ts = shutter_sample_times(1.0, 180.0, 30, 4, scene.duration_s);
+        assert_eq!(ts.len(), 4);
+        assert!(!frame_has_motion(&scene, ts[0], ts[3]));
+
+        // Moving camera triggers motion blur.
+        scene.camera_keyframes.push(CameraKeyframe {
+            t: 4.0,
+            lon: 120.0,
+            lat: -2.0,
+            zoom: 5.0,
+            pitch: 0.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 45.0,
+            ease: EasingKind::Linear,
+        });
+        assert!(frame_has_motion(&scene, ts[0], ts[3]));
+
+        // Stationary camera + animated layer with motion_blur == false stays false.
+        let mut scene_layer = static_scene();
+        let mut pin = Layer::new(
+            "Moving Pin",
+            5.0,
+            LayerKind::Pin {
+                label: "P".into(),
+                anchor: Anchor {
+                    lon: 110.0,
+                    lat: -2.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 255, 255, 255],
+                radius_px: 8.0,
+            },
+        );
+        pin.keyframes = vec![
+            LayerKeyframe {
+                t: 0.0,
+                lon: 110.0,
+                lat: -2.0,
+                height: 0.0,
+                scale: 1.0,
+                opacity: 1.0,
+            },
+            LayerKeyframe {
+                t: 2.0,
+                lon: 115.0,
+                lat: -2.0,
+                height: 0.0,
+                scale: 1.0,
+                opacity: 1.0,
+            },
+        ];
+        pin.motion_blur = false;
+        scene_layer.layers.push(pin);
+        assert!(!frame_has_motion(&scene_layer, ts[0], ts[3]));
+
+        // Enabling motion_blur on that animated layer triggers motion blur.
+        scene_layer.layers[0].motion_blur = true;
+        assert!(frame_has_motion(&scene_layer, ts[0], ts[3]));
+    }
+
+    #[test]
+    fn average_rgba_frames_computes_accurate_channel_means() {
+        let f0 = vec![0, 100, 200, 255];
+        let f1 = vec![100, 200, 255, 255];
+        let f2 = vec![200, 100, 100, 255];
+        let f3 = vec![100, 0, 45, 255];
+        let avg = average_rgba_frames(&[f0, f1, f2, f3]);
+        assert_eq!(avg, vec![100, 100, 150, 255]);
+    }
 }

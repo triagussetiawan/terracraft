@@ -63,6 +63,7 @@ pub struct TerraCraftApp {
     pub kf_marquee_base_sel: BTreeSet<usize>,
     pub graph_drag_undo_snapshot: Option<Project>,
     pub map_style_drag_undo_snapshot: Option<Project>,
+    pub post_fx_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
     pub orbit_angle_deg: f64,
@@ -168,6 +169,7 @@ impl TerraCraftApp {
             kf_marquee_base_sel: BTreeSet::new(),
             graph_drag_undo_snapshot: None,
             map_style_drag_undo_snapshot: None,
+            post_fx_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
             orbit_angle_deg: 180.0,
@@ -548,6 +550,18 @@ impl TerraCraftApp {
             self.record_snapshot(prev);
         }
         changed
+    }
+
+    pub fn toggle_layer_motion_blur(&mut self, idx: usize) -> bool {
+        if idx >= self.active_scene().layers.len() {
+            return false;
+        }
+        let prev = self.project.clone();
+        if let Some(layer) = self.active_scene_mut().layers.get_mut(idx) {
+            layer.motion_blur = !layer.motion_blur;
+        }
+        self.record_snapshot(prev);
+        true
     }
 
     pub fn duplicate_selected_layer(&mut self) {
@@ -1793,6 +1807,9 @@ impl eframe::App for TerraCraftApp {
                 .unwrap_or(&self.project.scenes[scene_idx]);
             let bg = scene.effective_background(&self.project.settings);
             let map_style = &self.project.settings.map_style;
+            let post_fx = &self.project.settings.post_fx;
+            let frame_seed = (global_subtitle_t.max(0.0) * self.project.meta.fps.max(1) as f64)
+                .round() as u32;
             let rt_handle = self.rt.handle();
             let pixmap = self.renderer.compose_pixmap(
                 scene,
@@ -1803,6 +1820,8 @@ impl eframe::App for TerraCraftApp {
                 Some(rt_handle),
                 bg,
                 map_style,
+                post_fx,
+                frame_seed,
                 &self.project.subtitles,
                 &self.project.subtitle_style,
                 global_subtitle_t,
