@@ -1,7 +1,9 @@
-use crate::app::TerraCraftApp;
+use crate::app::{clamp_batch_move_dt, sort_camera_kfs_preserving_selection, TerraCraftApp};
+use crate::panels::easing_label;
 use crate::theme::{self, truncate_chars};
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
-use tc_core::project::LayerKind;
+use std::collections::BTreeSet;
+use tc_core::project::{EasingKind, LayerKind};
 
 const HEADER_W: f32 = 228.0;
 const RULER_H: f32 = 24.0;
@@ -55,19 +57,23 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 }
                 if ui
                     .add_enabled(
-                        app.selected_kf_idx.is_some(),
-                        egui::Button::new("Delete KF"),
+                        !app.active_scene().camera_keyframes.is_empty(),
+                        egui::Button::new("Select All KF"),
                     )
+                    .on_hover_text("Select all camera keyframes in this scene (Ctrl+A)")
                     .clicked()
                 {
-                    if let Some(idx) = app.selected_kf_idx.take() {
-                        let scene = app.active_scene_mut();
-                        if idx < scene.camera_keyframes.len() {
-                            let prev = app.project.clone();
-                            app.active_scene_mut().camera_keyframes.remove(idx);
-                            app.record_snapshot(prev);
-                        }
-                    }
+                    app.select_all_camera_kfs();
+                }
+                if ui
+                    .add_enabled(
+                        !app.selected_cam_kfs.is_empty(),
+                        egui::Button::new("Delete KF"),
+                    )
+                    .on_hover_text("Delete selected camera keyframe(s) (Delete)")
+                    .clicked()
+                {
+                    app.delete_selected_camera_kfs();
                 }
                 ui.separator();
                 let mut scene_dur = app.active_scene().duration_s;
@@ -87,7 +93,7 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 ui.separator();
                 ui.label(
                     egui::RichText::new(
-                        "Drag ruler to scrub | Drag diamond to move KF (right-click to delete) | Drag bar edges to trim layer",
+                        "Drag ruler to scrub | Drag empty lane to box-select | Shift+Click multi-select | Drag KF to move (right-click to delete)",
                     )
                     .small()
                     .weak(),
@@ -241,72 +247,233 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         );
                     }
 
-                    // Draw & drag camera keyframe diamonds
+                    // Camera lane background interaction (marquee box-select / click to clear)
+                    // Registered before keyframe icons so individual keyframes take priority.
+                    let cam_row_resp = ui.interact(
+                        cam_row_rect,
+                        ui.make_persistent_id("cam_kf_lane_bg"),
+                        Sense::click_and_drag(),
+                    );
+                    let (shift_held, primary_down, press_origin) = ctx.input(|i| {
+                        (
+                            i.modifiers.shift,
+                            i.pointer.primary_down(),
+                            i.pointer.press_origin(),
+                        )
+                    });
+                    if cam_row_resp.drag_started() {
+                        let start = press_origin
+                            .or_else(|| cam_row_resp.interact_pointer_pos())
+                            .unwrap_or(cam_row_rect.center());
+                        app.kf_marquee_start = Some(start);
+                        app.kf_marquee_additive = shift_held;
+                        app.kf_marquee_base_sel = if shift_held {
+                            app.selected_cam_kfs.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        app.select_camera();
+                    }
+                    let mut active_marquee_rect: Option<Rect> = None;
+                    if cam_row_resp.dragged() {
+                        if let (Some(start), Some(cur)) =
+                            (app.kf_marquee_start, cam_row_resp.interact_pointer_pos())
+                        {
+                            let x_min = start.x.min(cur.x).clamp(cam_row_rect.left(), cam_row_rect.right());
+                            let x_max = start.x.max(cur.x).clamp(cam_row_rect.left(), cam_row_rect.right());
+                            let mrect = Rect::from_min_max(
+                                Pos2::new(x_min, cam_row_rect.top() + 2.0),
+                                Pos2::new(x_max, cam_row_rect.bottom() - 2.0),
+                            );
+                            active_marquee_rect = Some(mrect);
+                            let mut next_sel = if app.kf_marquee_additive {
+                                app.kf_marquee_base_sel.clone()
+                            } else {
+                                BTreeSet::new()
+                            };
+                            for (i, kf) in app.active_scene().camera_keyframes.iter().enumerate() {
+                                let center = Pos2::new(time_to_x(kf.t), cam_y + ROW_H * 0.5);
+                                if mrect.contains(center) {
+                                    next_sel.insert(i);
+                                }
+                            }
+                            app.selected_cam_kfs = next_sel;
+                        }
+                    }
+                    if cam_row_resp.drag_stopped() {
+                        app.kf_marquee_start = None;
+                        app.kf_marquee_additive = false;
+                        app.kf_marquee_base_sel.clear();
+                    } else if cam_row_resp.clicked() {
+                        app.selected_cam_kfs.clear();
+                        app.select_camera();
+                    } else if !primary_down && app.kf_marquee_start.is_some() {
+                        app.kf_marquee_start = None;
+                        app.kf_marquee_additive = false;
+                        app.kf_marquee_base_sel.clear();
+                    }
+
+                    // Draw & interact with camera keyframe easing icons
                     let kf_len = app.active_scene().camera_keyframes.len();
                     let mut kf_to_delete = None;
                     let mut kf_sort_needed = false;
+                    let mut any_kf_drag_active = false;
                     for i in 0..kf_len {
-                        let kf_t = app.active_scene().camera_keyframes[i].t;
+                        let (kf_t, kf_ease) = {
+                            let kf = &app.active_scene().camera_keyframes[i];
+                            (kf.t, kf.ease)
+                        };
                         let kx = time_to_x(kf_t);
                         let ky = cam_y + ROW_H * 0.5;
                         let hit = Rect::from_center_size(Pos2::new(kx, ky), Vec2::new(16.0, 20.0));
-                        let resp = ui.interact(
-                            hit,
-                            ui.make_persistent_id(("cam_kf", i)),
-                            Sense::click_and_drag(),
-                        );
+                        let resp = ui
+                            .interact(
+                                hit,
+                                ui.make_persistent_id(("cam_kf", i)),
+                                Sense::click_and_drag(),
+                            )
+                            .on_hover_text(format!(
+                                "t = {:.2}s · {}",
+                                kf_t,
+                                easing_label(kf_ease)
+                            ));
 
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
                         if resp.clicked() {
-                            app.select_camera_kf(i);
-                            app.playhead_s = kf_t;
-                            app.camera_override = None;
+                            if shift_held {
+                                let was_selected = app.selected_cam_kfs.contains(&i);
+                                app.toggle_camera_kf(i);
+                                if !was_selected {
+                                    app.playhead_s = kf_t;
+                                    app.camera_override = None;
+                                }
+                            } else {
+                                if !app.selected_cam_kfs.contains(&i) {
+                                    app.select_camera_kf(i);
+                                } else {
+                                    app.select_camera();
+                                }
+                                app.playhead_s = kf_t;
+                                app.camera_override = None;
+                            }
                         }
                         if resp.secondary_clicked() {
                             kf_to_delete = Some(i);
                         }
+                        if resp.drag_started() {
+                            if !app.selected_cam_kfs.contains(&i) {
+                                if shift_held {
+                                    app.selected_cam_kfs.insert(i);
+                                    app.select_camera();
+                                } else {
+                                    app.select_camera_kf(i);
+                                }
+                            } else {
+                                app.select_camera();
+                            }
+                            app.kf_drag_undo_snapshot = Some(app.project.clone());
+                            app.kf_drag_anchor_t = Some(kf_t);
+                            app.kf_drag_initial_ts = app
+                                .selected_cam_kfs
+                                .iter()
+                                .filter_map(|&idx| {
+                                    app.active_scene()
+                                        .camera_keyframes
+                                        .get(idx)
+                                        .map(|k| (idx, k.t))
+                                })
+                                .collect();
+                        }
                         if resp.dragged() {
-                            if let Some(pos) = resp.interact_pointer_pos() {
-                                let new_t = x_to_time(pos.x);
-                                app.active_scene_mut().camera_keyframes[i].t = new_t;
-                                app.select_camera_kf(i);
-                                app.playhead_s = new_t;
-                                app.camera_override = None;
+                            any_kf_drag_active = true;
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if let (Some(pos), Some(anchor_t)) =
+                                (resp.interact_pointer_pos(), app.kf_drag_anchor_t)
+                            {
+                                let raw_dt = x_to_time(pos.x) - anchor_t;
+                                let clamped_dt =
+                                    clamp_batch_move_dt(&app.kf_drag_initial_ts, raw_dt, dur);
+                                let mut anchor_new_t = None;
+                                let initial_ts = app.kf_drag_initial_ts.clone();
+                                let scene = app.active_scene_mut();
+                                for &(idx, init_t) in &initial_ts {
+                                    if let Some(kf) = scene.camera_keyframes.get_mut(idx) {
+                                        let nt = (init_t + clamped_dt).clamp(0.0, dur);
+                                        kf.t = nt;
+                                        if idx == i {
+                                            anchor_new_t = Some(nt);
+                                        }
+                                    }
+                                }
+                                if let Some(nt) = anchor_new_t {
+                                    app.playhead_s = nt;
+                                    app.camera_override = None;
+                                }
                             }
                         }
                         if resp.drag_stopped() {
                             kf_sort_needed = true;
                         }
 
-                        let selected = app.selected_kf_idx == Some(i);
-                        let r = if selected { 7.5 } else { 6.0 };
-                        let fill = if selected {
-                            Color32::from_rgb(255, 240, 150)
-                        } else if resp.hovered() {
-                            Color32::from_rgb(255, 210, 80)
-                        } else {
-                            Color32::from_rgb(245, 178, 52)
-                        };
-                        let diamond = vec![
-                            Pos2::new(kx, ky - r),
-                            Pos2::new(kx + r, ky),
-                            Pos2::new(kx, ky + r),
-                            Pos2::new(kx - r, ky),
-                        ];
-                        painter.add(egui::Shape::convex_polygon(
-                            diamond,
-                            fill,
-                            Stroke::new(1.0_f32, Color32::from_rgb(20, 20, 20)),
-                        ));
+                        let selected = app.selected_cam_kfs.contains(&i);
+                        paint_camera_kf_icon(
+                            &painter,
+                            Pos2::new(kx, ky),
+                            kf_ease,
+                            selected,
+                            resp.hovered(),
+                        );
+                    }
+                    if let Some(mrect) = active_marquee_rect {
+                        painter.rect_filled(
+                            mrect,
+                            1.0,
+                            Color32::from_rgba_unmultiplied(229, 160, 77, 45),
+                        );
+                        painter.rect_stroke(
+                            mrect,
+                            1.0,
+                            Stroke::new(1.0_f32, theme::ACCENT_AMBER),
+                            egui::StrokeKind::Inside,
+                        );
                     }
                     if let Some(i) = kf_to_delete {
                         let prev = app.project.clone();
                         app.active_scene_mut().camera_keyframes.remove(i);
-                        app.selected_kf_idx = None;
+                        app.selected_cam_kfs = app
+                            .selected_cam_kfs
+                            .iter()
+                            .filter_map(|&idx| {
+                                if idx == i {
+                                    None
+                                } else if idx > i {
+                                    Some(idx - 1)
+                                } else {
+                                    Some(idx)
+                                }
+                            })
+                            .collect();
+                        app.clear_cam_kf_interaction();
                         app.record_snapshot(prev);
+                        app.status_msg = "Deleted 1 keyframe(s)".into();
                     } else if kf_sort_needed {
-                        app.active_scene_mut()
-                            .camera_keyframes
-                            .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+                        let prev_sel = app.selected_cam_kfs.clone();
+                        let new_sel = sort_camera_kfs_preserving_selection(
+                            &mut app.active_scene_mut().camera_keyframes,
+                            &prev_sel,
+                        );
+                        app.selected_cam_kfs = new_sel;
+                        if let Some(prev) = app.kf_drag_undo_snapshot.take() {
+                            app.record_snapshot(prev);
+                        }
+                        app.kf_drag_initial_ts.clear();
+                        app.kf_drag_anchor_t = None;
+                    } else if !primary_down && !any_kf_drag_active && app.kf_drag_anchor_t.is_some() {
+                        app.kf_drag_initial_ts.clear();
+                        app.kf_drag_anchor_t = None;
+                        app.kf_drag_undo_snapshot = None;
                     }
 
                     // --- LAYER ROWS ---
@@ -748,6 +915,105 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     ));
                 });
         });
+}
+
+fn paint_camera_kf_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    ease: EasingKind,
+    selected: bool,
+    hovered: bool,
+) {
+    let r = if selected {
+        7.4
+    } else if hovered {
+        6.8
+    } else {
+        6.2
+    };
+    let fill = if selected {
+        theme::ACCENT_AMBER
+    } else if hovered {
+        Color32::from_rgb(232, 208, 158)
+    } else {
+        Color32::from_rgb(194, 180, 150)
+    };
+    let stroke = if selected {
+        Stroke::new(1.5_f32, Color32::from_rgb(248, 250, 252))
+    } else {
+        Stroke::new(1.0_f32, Color32::from_rgb(18, 22, 28))
+    };
+    let cx = center.x;
+    let cy = center.y;
+
+    match ease {
+        EasingKind::Linear => {
+            let pts = vec![
+                Pos2::new(cx, cy - r),
+                Pos2::new(cx + r, cy),
+                Pos2::new(cx, cy + r),
+                Pos2::new(cx - r, cy),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, fill, stroke));
+        }
+        EasingKind::EaseIn => {
+            // Left-pointing ease wedge with concave right edge.
+            let tip = Pos2::new(cx - r * 1.05, cy);
+            let top_r = Pos2::new(cx + r * 0.85, cy - r * 0.92);
+            let notch = Pos2::new(cx + r * 0.35, cy);
+            let bot_r = Pos2::new(cx + r * 0.85, cy + r * 0.92);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(tip, fill);
+            mesh.colored_vertex(top_r, fill);
+            mesh.colored_vertex(notch, fill);
+            mesh.colored_vertex(bot_r, fill);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::closed_line(vec![tip, top_r, notch, bot_r], stroke));
+        }
+        EasingKind::EaseOut => {
+            // Right-pointing ease wedge with concave left edge.
+            let tip = Pos2::new(cx + r * 1.05, cy);
+            let top_l = Pos2::new(cx - r * 0.85, cy - r * 0.92);
+            let notch = Pos2::new(cx - r * 0.35, cy);
+            let bot_l = Pos2::new(cx - r * 0.85, cy + r * 0.92);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(tip, fill);
+            mesh.colored_vertex(notch, fill);
+            mesh.colored_vertex(top_l, fill);
+            mesh.colored_vertex(bot_l, fill);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 3, 1);
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::closed_line(vec![top_l, tip, bot_l, notch], stroke));
+        }
+        EasingKind::EaseInOut | EasingKind::CubicBezier(_) => {
+            // Easy Ease hourglass built as a mesh so the concave waist has no inner seam.
+            let tl = Pos2::new(cx - r * 0.85, cy - r * 0.92);
+            let tr = Pos2::new(cx + r * 0.85, cy - r * 0.92);
+            let wr = Pos2::new(cx + r * 0.28, cy);
+            let br = Pos2::new(cx + r * 0.85, cy + r * 0.92);
+            let bl = Pos2::new(cx - r * 0.85, cy + r * 0.92);
+            let wl = Pos2::new(cx - r * 0.28, cy);
+            let mut mesh = egui::Mesh::default();
+            mesh.colored_vertex(tl, fill); // 0
+            mesh.colored_vertex(tr, fill); // 1
+            mesh.colored_vertex(wr, fill); // 2
+            mesh.colored_vertex(br, fill); // 3
+            mesh.colored_vertex(bl, fill); // 4
+            mesh.colored_vertex(wl, fill); // 5
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 5);
+            mesh.add_triangle(5, 2, 3);
+            mesh.add_triangle(5, 3, 4);
+            painter.add(egui::Shape::mesh(mesh));
+            painter.add(egui::Shape::closed_line(vec![tl, tr, wr, br, bl, wl], stroke));
+        }
+        EasingKind::SmoothFlyTo => {
+            painter.circle(center, r * 0.86, fill, stroke);
+        }
+    }
 }
 
 fn choose_tick_step(duration_s: f64, width_px: f32) -> f64 {

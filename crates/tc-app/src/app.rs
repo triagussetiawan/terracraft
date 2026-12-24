@@ -9,6 +9,7 @@ use crate::viewport::{
     VertexDragTarget, CLOSE_POLYGON_RADIUS_PX, DEFAULT_BEZIER_SEGMENTS,
 };
 use eframe::egui;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -46,7 +47,14 @@ pub struct TerraCraftApp {
     pub history: HistoryStack,
     pub active_scene_idx: usize,
     pub selected_layer_idx: Option<usize>,
-    pub selected_kf_idx: Option<usize>,
+    pub selected_cam_kfs: BTreeSet<usize>,
+    pub copied_cam_kfs: Vec<CameraKeyframe>,
+    pub kf_drag_initial_ts: Vec<(usize, f64)>,
+    pub kf_drag_anchor_t: Option<f64>,
+    pub kf_drag_undo_snapshot: Option<Project>,
+    pub kf_marquee_start: Option<egui::Pos2>,
+    pub kf_marquee_additive: bool,
+    pub kf_marquee_base_sel: BTreeSet<usize>,
     pub selected_audio_idx: Option<usize>,
     pub pending_autosave_recovery: Option<(PathBuf, PathBuf)>,
     pub playhead_s: f64,
@@ -118,7 +126,14 @@ impl TerraCraftApp {
             history: HistoryStack::new(40),
             active_scene_idx: 0,
             selected_layer_idx: None,
-            selected_kf_idx: None,
+            selected_cam_kfs: BTreeSet::new(),
+            copied_cam_kfs: Vec::new(),
+            kf_drag_initial_ts: Vec::new(),
+            kf_drag_anchor_t: None,
+            kf_drag_undo_snapshot: None,
+            kf_marquee_start: None,
+            kf_marquee_additive: false,
+            kf_marquee_base_sel: BTreeSet::new(),
             selected_audio_idx: None,
             pending_autosave_recovery: None,
             playhead_s: 0.0,
@@ -246,10 +261,19 @@ impl TerraCraftApp {
         self.selected_audio_idx = None;
     }
 
+    pub fn clear_cam_kf_interaction(&mut self) {
+        self.kf_drag_initial_ts.clear();
+        self.kf_drag_anchor_t = None;
+        self.kf_drag_undo_snapshot = None;
+        self.kf_marquee_start = None;
+        self.kf_marquee_additive = false;
+        self.kf_marquee_base_sel.clear();
+    }
+
     pub fn select_audio(&mut self, idx: usize) {
         self.selected_audio_idx = Some(idx);
         self.selected_layer_idx = None;
-        self.selected_kf_idx = None;
+        self.selected_cam_kfs.clear();
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
     }
@@ -262,11 +286,94 @@ impl TerraCraftApp {
     }
 
     pub fn select_camera_kf(&mut self, idx: usize) {
-        self.selected_kf_idx = Some(idx);
+        self.selected_cam_kfs.clear();
+        self.selected_cam_kfs.insert(idx);
         self.selected_layer_idx = None;
         self.selected_audio_idx = None;
         self.active_vertex_idx = None;
         self.dragging_vertex = None;
+    }
+
+    pub fn toggle_camera_kf(&mut self, idx: usize) {
+        if !self.selected_cam_kfs.remove(&idx) {
+            self.selected_cam_kfs.insert(idx);
+        }
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+    }
+
+    pub fn select_all_camera_kfs(&mut self) {
+        let len = self.active_scene().camera_keyframes.len();
+        self.selected_cam_kfs = (0..len).collect();
+        self.selected_layer_idx = None;
+        self.selected_audio_idx = None;
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+        if len > 0 {
+            self.status_msg = format!("Selected all {len} keyframe(s)");
+        }
+    }
+
+    pub fn delete_selected_camera_kfs(&mut self) {
+        if self.selected_cam_kfs.is_empty() {
+            return;
+        }
+        let prev = self.project.clone();
+        let selected = self.selected_cam_kfs.clone();
+        let removed = delete_camera_kfs_batch(
+            &mut self.active_scene_mut().camera_keyframes,
+            &selected,
+        );
+        self.selected_cam_kfs.clear();
+        self.clear_cam_kf_interaction();
+        if removed > 0 {
+            self.record_snapshot(prev);
+            self.status_msg = format!("Deleted {removed} keyframe(s)");
+        }
+    }
+
+    pub fn copy_selected_camera_kfs(&mut self) {
+        if self.selected_cam_kfs.is_empty() {
+            return;
+        }
+        let copied = copy_camera_kfs_sorted(
+            &self.active_scene().camera_keyframes,
+            &self.selected_cam_kfs,
+        );
+        let count = copied.len();
+        if count > 0 {
+            self.copied_cam_kfs = copied;
+            self.status_msg = format!("Copied {count} keyframe(s)");
+        }
+    }
+
+    pub fn paste_camera_kfs(&mut self) {
+        if self.copied_cam_kfs.is_empty() {
+            return;
+        }
+        let prev = self.project.clone();
+        let playhead_s = self.playhead_s;
+        let dur = self.active_scene().duration_s.max(0.5);
+        let copied = self.copied_cam_kfs.clone();
+        let pasted_indices = paste_camera_kfs_at(
+            &mut self.active_scene_mut().camera_keyframes,
+            &copied,
+            playhead_s,
+            dur,
+        );
+        let count = pasted_indices.len();
+        if count > 0 {
+            self.selected_cam_kfs = pasted_indices;
+            self.selected_layer_idx = None;
+            self.selected_audio_idx = None;
+            self.active_vertex_idx = None;
+            self.dragging_vertex = None;
+            self.camera_override = None;
+            self.record_snapshot(prev);
+            self.status_msg = format!("Pasted {count} keyframe(s)");
+        }
     }
 
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
@@ -280,7 +387,8 @@ impl TerraCraftApp {
                 self.last_mtime_check = Instant::now();
                 self.active_scene_idx = 0;
                 self.selected_layer_idx = None;
-                self.selected_kf_idx = None;
+                self.selected_cam_kfs.clear();
+                self.clear_cam_kf_interaction();
                 self.selected_audio_idx = None;
                 self.playhead_s = 0.0;
                 self.playing = false;
@@ -313,6 +421,8 @@ impl TerraCraftApp {
         scene
             .camera_keyframes
             .sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+        let kf_len = scene.camera_keyframes.len();
+        self.selected_cam_kfs.retain(|&idx| idx < kf_len);
         self.camera_override = None;
         self.record_snapshot(prev);
         self.status_msg = format!("Added keyframe at {:.2}s", t);
@@ -682,6 +792,8 @@ impl eframe::App for TerraCraftApp {
                 && self.dragging_vertex.is_none()
                 && self.pen_dragging_node.is_none()
                 && self.pen_drag_target.is_none()
+                && self.kf_drag_anchor_t.is_none()
+                && self.kf_marquee_start.is_none()
                 && !self.export.running
             {
                 if now.duration_since(self.last_mtime_check) >= Duration::from_secs(1) {
@@ -725,11 +837,7 @@ impl eframe::App for TerraCraftApp {
                                     .get(self.active_scene_idx)
                                     .map(|s| s.camera_keyframes.len())
                                     .unwrap_or(0);
-                                self.selected_kf_idx = if kf_count == 0 {
-                                    None
-                                } else {
-                                    self.selected_kf_idx.map(|i| i.min(kf_count - 1))
-                                };
+                                self.selected_cam_kfs.retain(|&i| i < kf_count);
                                 self.status_msg = "Reloaded external changes".into();
                             }
                             // Silently ignore transient read/parse errors mid-write and retry next tick.
@@ -797,6 +905,26 @@ impl eframe::App for TerraCraftApp {
             }
             if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Y)) {
                 self.perform_redo();
+            }
+            if !self.export.open_dialog && self.pending_autosave_recovery.is_none() {
+                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::A)) {
+                    self.select_all_camera_kfs();
+                }
+                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::C))
+                    && !self.selected_cam_kfs.is_empty()
+                {
+                    self.copy_selected_camera_kfs();
+                }
+                if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::V))
+                    && !self.copied_cam_kfs.is_empty()
+                {
+                    self.paste_camera_kfs();
+                }
+                if ctx.input(|i| i.key_pressed(egui::Key::Delete))
+                    && !self.selected_cam_kfs.is_empty()
+                {
+                    self.delete_selected_camera_kfs();
+                }
             }
         }
 
@@ -1436,6 +1564,120 @@ pub fn perform_redo_unified(
     false
 }
 
+pub fn delete_camera_kfs_batch(
+    keyframes: &mut Vec<CameraKeyframe>,
+    selected: &BTreeSet<usize>,
+) -> usize {
+    let mut removed = 0;
+    for &idx in selected.iter().rev() {
+        if idx < keyframes.len() {
+            keyframes.remove(idx);
+            removed += 1;
+        }
+    }
+    removed
+}
+
+pub fn copy_camera_kfs_sorted(
+    keyframes: &[CameraKeyframe],
+    selected: &BTreeSet<usize>,
+) -> Vec<CameraKeyframe> {
+    let mut out: Vec<CameraKeyframe> = selected
+        .iter()
+        .filter_map(|&idx| keyframes.get(idx).cloned())
+        .collect();
+    out.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    out
+}
+
+pub fn paste_camera_kfs_at(
+    keyframes: &mut Vec<CameraKeyframe>,
+    copied: &[CameraKeyframe],
+    playhead_s: f64,
+    duration_s: f64,
+) -> BTreeSet<usize> {
+    if copied.is_empty() {
+        return BTreeSet::new();
+    }
+    let dur = duration_s.max(0.0);
+    let mut sorted_copied = copied.to_vec();
+    sorted_copied.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+    let first_t = sorted_copied[0].t;
+
+    let pasted: Vec<CameraKeyframe> = sorted_copied
+        .into_iter()
+        .map(|mut kf| {
+            kf.t = (playhead_s + (kf.t - first_t)).clamp(0.0, dur);
+            kf
+        })
+        .collect();
+
+    keyframes.retain(|existing| pasted.iter().all(|p| (existing.t - p.t).abs() > 0.03));
+
+    let mut tagged: Vec<(CameraKeyframe, bool)> = keyframes
+        .drain(..)
+        .map(|kf| (kf, false))
+        .chain(pasted.into_iter().map(|kf| (kf, true)))
+        .collect();
+    tagged.sort_by(|(a, _), (b, _)| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut new_selected = BTreeSet::new();
+    for (idx, (kf, is_pasted)) in tagged.into_iter().enumerate() {
+        keyframes.push(kf);
+        if is_pasted {
+            new_selected.insert(idx);
+        }
+    }
+    new_selected
+}
+
+pub fn clamp_batch_move_dt(initial_ts: &[(usize, f64)], raw_dt: f64, duration_s: f64) -> f64 {
+    if initial_ts.is_empty() {
+        return 0.0;
+    }
+    let dur = duration_s.max(0.0);
+    let min_t = initial_ts
+        .iter()
+        .map(|(_, t)| *t)
+        .fold(f64::INFINITY, f64::min);
+    let max_t = initial_ts
+        .iter()
+        .map(|(_, t)| *t)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_allowed = -min_t;
+    let max_allowed = dur - max_t;
+    if min_allowed <= max_allowed {
+        raw_dt.clamp(min_allowed, max_allowed)
+    } else {
+        0.0
+    }
+}
+
+pub fn sort_camera_kfs_preserving_selection(
+    keyframes: &mut Vec<CameraKeyframe>,
+    selected: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut order: Vec<usize> = (0..keyframes.len()).collect();
+    order.sort_by(|&a, &b| {
+        keyframes[a]
+            .t
+            .partial_cmp(&keyframes[b].t)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let old = std::mem::take(keyframes);
+    let mut slots: Vec<Option<CameraKeyframe>> = old.into_iter().map(Some).collect();
+    let mut new_selected = BTreeSet::new();
+    for (new_idx, old_idx) in order.into_iter().enumerate() {
+        if let Some(kf) = slots[old_idx].take() {
+            keyframes.push(kf);
+            if selected.contains(&old_idx) {
+                new_selected.insert(new_idx);
+            }
+        }
+    }
+    new_selected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1560,5 +1802,98 @@ mod tests {
         assert_eq!(status, "Undo");
 
         assert!(!can_redo_unified(DrawTool::Select, &draft_redo_nodes, &HistoryStack::new(5)));
+    }
+
+    fn mk_kf(t: f64, lon: f64, ease: EasingKind) -> CameraKeyframe {
+        CameraKeyframe {
+            t,
+            lon,
+            lat: -2.0,
+            zoom: 5.0,
+            pitch: 0.0,
+            bearing: 0.0,
+            roll: 0.0,
+            fov: 50.0,
+            ease,
+        }
+    }
+
+    #[test]
+    fn batch_delete_removes_descending_without_panicking() {
+        let mut kfs = vec![
+            mk_kf(0.0, 100.0, EasingKind::Linear),
+            mk_kf(1.0, 101.0, EasingKind::EaseIn),
+            mk_kf(2.0, 102.0, EasingKind::EaseOut),
+            mk_kf(3.0, 103.0, EasingKind::EaseInOut),
+            mk_kf(4.0, 104.0, EasingKind::SmoothFlyTo),
+        ];
+        let mut sel = BTreeSet::new();
+        sel.insert(0);
+        sel.insert(2);
+        sel.insert(4);
+        sel.insert(99); // Out-of-bounds index must be safely ignored.
+
+        let removed = delete_camera_kfs_batch(&mut kfs, &sel);
+        assert_eq!(removed, 3);
+        assert_eq!(kfs.len(), 2);
+        assert_eq!(kfs[0].lon, 101.0);
+        assert_eq!(kfs[1].lon, 103.0);
+    }
+
+    #[test]
+    fn copy_paste_offsets_clamps_replaces_and_sorts() {
+        let mut kfs = vec![
+            mk_kf(0.0, 100.0, EasingKind::Linear),
+            mk_kf(2.0, 102.0, EasingKind::EaseIn),
+            mk_kf(5.0, 105.0, EasingKind::EaseOut),
+            mk_kf(6.0, 106.0, EasingKind::Linear),
+        ];
+        let mut sel = BTreeSet::new();
+        sel.insert(2);
+        sel.insert(1);
+        let copied = copy_camera_kfs_sorted(&kfs, &sel);
+        assert_eq!(copied.len(), 2);
+        assert_eq!(copied[0].t, 2.0);
+        assert_eq!(copied[1].t, 5.0);
+
+        // Paste anchored at t = 6.02 (within 0.03s of existing t = 6.0, replacing it),
+        // second keyframe offset +3.0s clamps to duration_s = 8.0.
+        let pasted_sel = paste_camera_kfs_at(&mut kfs, &copied, 6.02, 8.0);
+        assert_eq!(kfs.len(), 5);
+        assert_eq!(pasted_sel, BTreeSet::from([3, 4]));
+        assert!((kfs[3].t - 6.02).abs() < 1e-6);
+        assert_eq!(kfs[3].lon, 102.0);
+        assert!((kfs[4].t - 8.0).abs() < 1e-6);
+        assert_eq!(kfs[4].lon, 105.0);
+        // Existing frames remain sorted and intact.
+        assert_eq!(kfs[0].t, 0.0);
+        assert_eq!(kfs[1].t, 2.0);
+        assert_eq!(kfs[2].t, 5.0);
+    }
+
+    #[test]
+    fn clamp_batch_move_dt_keeps_group_within_bounds() {
+        let initial = vec![(1, 2.0), (2, 6.0)];
+        assert_eq!(clamp_batch_move_dt(&initial, 1.5, 10.0), 1.5);
+        // Dragging past left edge clamps at -min_t (-2.0).
+        assert_eq!(clamp_batch_move_dt(&initial, -5.0, 10.0), -2.0);
+        // Dragging past right edge clamps at dur - max_t (4.0).
+        assert_eq!(clamp_batch_move_dt(&initial, 7.0, 10.0), 4.0);
+        assert_eq!(clamp_batch_move_dt(&[], 3.0, 10.0), 0.0);
+    }
+
+    #[test]
+    fn sort_camera_kfs_preserving_selection_tracks_moved_indices() {
+        let mut kfs = vec![
+            mk_kf(5.0, 100.0, EasingKind::Linear),
+            mk_kf(1.0, 101.0, EasingKind::EaseIn),
+            mk_kf(3.0, 102.0, EasingKind::EaseOut),
+        ];
+        let sel = BTreeSet::from([0, 2]);
+        let new_sel = sort_camera_kfs_preserving_selection(&mut kfs, &sel);
+        assert_eq!(kfs[0].lon, 101.0);
+        assert_eq!(kfs[1].lon, 102.0);
+        assert_eq!(kfs[2].lon, 100.0);
+        assert_eq!(new_sel, BTreeSet::from([1, 2]));
     }
 }

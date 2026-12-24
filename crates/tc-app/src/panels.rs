@@ -102,7 +102,8 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             {
                                 app.active_scene_idx = i;
                                 app.selected_layer_idx = None;
-                                app.selected_kf_idx = None;
+                                app.selected_cam_kfs.clear();
+                                app.clear_cam_kf_interaction();
                                 app.selected_audio_idx = None;
                                 app.playhead_s = 0.0;
                                 app.camera_override = None;
@@ -120,7 +121,8 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         .push(Scene::default_indonesia(format!("Scene {n}")));
                     app.active_scene_idx = app.project.scenes.len() - 1;
                     app.selected_layer_idx = None;
-                    app.selected_kf_idx = None;
+                    app.selected_cam_kfs.clear();
+                    app.clear_cam_kf_interaction();
                     app.selected_audio_idx = None;
                     app.playhead_s = 0.0;
                     app.camera_override = None;
@@ -163,7 +165,8 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.last_disk_mtime = None;
     app.active_scene_idx = 0;
     app.selected_layer_idx = None;
-    app.selected_kf_idx = None;
+    app.selected_cam_kfs.clear();
+    app.clear_cam_kf_interaction();
     app.selected_audio_idx = None;
     app.playhead_s = 0.0;
     app.playing = false;
@@ -1141,49 +1144,64 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                     app.camera_override = Some(edited);
                 }
 
-                if let Some(kf_idx) = app.selected_kf_idx {
-                    if let Some((kf_t, current_ease)) = app
-                        .active_scene()
-                        .camera_keyframes
-                        .get(kf_idx)
-                        .map(|kf| (kf.t, kf.ease))
-                    {
-                        ui.add_space(6.0);
-                        ui.separator();
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(format!("Selected Keyframe (t = {:.2}s)", kf_t))
-                                .small()
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        let mut new_ease: Option<EasingKind> = None;
-                        ui.horizontal(|ui| {
-                            ui.label("Easing:");
-                            egui::ComboBox::from_id_salt("cam_kf_easing_combo")
-                                .selected_text(easing_label(current_ease))
-                                .show_ui(ui, |ui| {
-                                    for option in SELECTABLE_EASINGS {
-                                        if ui
-                                            .selectable_label(
-                                                current_ease == option,
-                                                easing_label(option),
-                                            )
-                                            .clicked()
-                                            && current_ease != option
-                                        {
-                                            new_ease = Some(option);
-                                        }
+                let valid_sel: Vec<usize> = app
+                    .selected_cam_kfs
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < app.active_scene().camera_keyframes.len())
+                    .collect();
+                if !valid_sel.is_empty() {
+                    let header_text = if valid_sel.len() == 1 {
+                        let kf_t = app.active_scene().camera_keyframes[valid_sel[0]].t;
+                        format!("Selected Keyframe (t = {:.2}s)", kf_t)
+                    } else {
+                        format!("Selected Keyframes ({})", valid_sel.len())
+                    };
+                    let (common_ease, combo_label) = common_camera_kf_easing(
+                        &app.active_scene().camera_keyframes,
+                        &app.selected_cam_kfs,
+                    );
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(header_text)
+                            .small()
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    let mut new_ease: Option<EasingKind> = None;
+                    ui.horizontal(|ui| {
+                        ui.label("Easing:");
+                        egui::ComboBox::from_id_salt("cam_kf_easing_combo")
+                            .selected_text(combo_label)
+                            .show_ui(ui, |ui| {
+                                for option in SELECTABLE_EASINGS {
+                                    let selected = common_ease == Some(option);
+                                    if ui
+                                        .selectable_label(selected, easing_label(option))
+                                        .clicked()
+                                        && common_ease != Some(option)
+                                    {
+                                        new_ease = Some(option);
                                     }
-                                });
-                        });
-                        if let Some(ease) = new_ease {
-                            let prev = app.project.clone();
-                            if apply_camera_kf_easing(app.active_scene_mut(), kf_idx, ease) {
-                                app.record_snapshot(prev);
-                                app.status_msg =
-                                    format!("Keyframe easing set to {}", easing_label(ease));
-                            }
+                                }
+                            });
+                    });
+                    if let Some(ease) = new_ease {
+                        let prev = app.project.clone();
+                        let sel_set = app.selected_cam_kfs.clone();
+                        if batch_apply_camera_kf_easing(app.active_scene_mut(), &sel_set, ease) {
+                            app.record_snapshot(prev);
+                            app.status_msg = if valid_sel.len() == 1 {
+                                format!("Keyframe easing set to {}", easing_label(ease))
+                            } else {
+                                format!(
+                                    "Set easing to {} for {} keyframes",
+                                    easing_label(ease),
+                                    valid_sel.len()
+                                )
+                            };
                         }
                     }
                 }
@@ -1218,15 +1236,38 @@ fn audio_role_label(role: AudioRole) -> &'static str {
     }
 }
 
-fn apply_camera_kf_easing(scene: &mut Scene, kf_idx: usize, ease: EasingKind) -> bool {
-    let Some(kf) = scene.camera_keyframes.get_mut(kf_idx) else {
-        return false;
+pub(crate) fn common_camera_kf_easing(
+    keyframes: &[tc_core::project::CameraKeyframe],
+    selected: &std::collections::BTreeSet<usize>,
+) -> (Option<EasingKind>, &'static str) {
+    let mut iter = selected.iter().filter_map(|&idx| keyframes.get(idx));
+    let Some(first) = iter.next() else {
+        return (None, "None");
     };
-    if kf.ease == ease {
-        return false;
+    let common = first.ease;
+    for kf in iter {
+        if kf.ease != common {
+            return (None, "Mixed");
+        }
     }
-    kf.ease = ease;
-    true
+    (Some(common), easing_label(common))
+}
+
+fn batch_apply_camera_kf_easing(
+    scene: &mut Scene,
+    selected: &std::collections::BTreeSet<usize>,
+    ease: EasingKind,
+) -> bool {
+    let mut changed = false;
+    for &idx in selected {
+        if let Some(kf) = scene.camera_keyframes.get_mut(idx) {
+            if kf.ease != ease {
+                kf.ease = ease;
+                changed = true;
+            }
+        }
+    }
+    changed
 }
 
 fn apply_image_follow_route(
@@ -1558,13 +1599,58 @@ mod tests {
     }
 
     #[test]
-    fn apply_camera_kf_easing_updates_valid_kf_and_ignores_oob_or_noop() {
+    fn batch_easing_change_and_mixed_detection() {
         let mut scene = Scene::default_indonesia("Test");
-        assert_eq!(scene.camera_keyframes[0].ease, EasingKind::SmoothFlyTo);
-        assert!(!apply_camera_kf_easing(&mut scene, 0, EasingKind::SmoothFlyTo));
-        assert!(apply_camera_kf_easing(&mut scene, 0, EasingKind::EaseIn));
-        assert_eq!(scene.camera_keyframes[0].ease, EasingKind::EaseIn);
-        assert!(!apply_camera_kf_easing(&mut scene, 99, EasingKind::Linear));
+        let base_kf = scene.camera_keyframes[0].clone();
+        scene.camera_keyframes = vec![
+            tc_core::project::CameraKeyframe {
+                t: 0.0,
+                ease: EasingKind::Linear,
+                ..base_kf.clone()
+            },
+            tc_core::project::CameraKeyframe {
+                t: 2.0,
+                ease: EasingKind::EaseIn,
+                ..base_kf.clone()
+            },
+            tc_core::project::CameraKeyframe {
+                t: 5.0,
+                ease: EasingKind::Linear,
+                ..base_kf
+            },
+        ];
+
+        let mut sel = std::collections::BTreeSet::new();
+        assert_eq!(common_camera_kf_easing(&scene.camera_keyframes, &sel), (None, "None"));
+
+        sel.insert(0);
+        sel.insert(2);
+        assert_eq!(
+            common_camera_kf_easing(&scene.camera_keyframes, &sel),
+            (Some(EasingKind::Linear), "Linear")
+        );
+        assert!(!batch_apply_camera_kf_easing(&mut scene, &sel, EasingKind::Linear));
+
+        sel.insert(1);
+        assert_eq!(
+            common_camera_kf_easing(&scene.camera_keyframes, &sel),
+            (None, "Mixed")
+        );
+
+        let mut sel_with_oob = sel.clone();
+        sel_with_oob.insert(99);
+        assert!(batch_apply_camera_kf_easing(
+            &mut scene,
+            &sel_with_oob,
+            EasingKind::EaseInOut
+        ));
+        assert_eq!(scene.camera_keyframes[0].ease, EasingKind::EaseInOut);
+        assert_eq!(scene.camera_keyframes[1].ease, EasingKind::EaseInOut);
+        assert_eq!(scene.camera_keyframes[2].ease, EasingKind::EaseInOut);
+        assert_eq!(
+            common_camera_kf_easing(&scene.camera_keyframes, &sel),
+            (Some(EasingKind::EaseInOut), "EaseInOut")
+        );
     }
 
     #[test]
