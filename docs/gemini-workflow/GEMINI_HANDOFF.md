@@ -96,8 +96,9 @@ Binary Linux x86_64 di-build otomatis lewat GitHub Actions (`.github/workflows/r
 
 ### Persyaratan runtime Linux
 - `ffmpeg` tersedia di `PATH` (untuk encoding H.264 + muxing audio mix).
-- Font fallback sistem (mis. `DejaVuSans.ttf`) tersedia untuk teks/callout/subtitle.
+- Font untuk teks/callout/subtitle (`sans`, `serif`, `condensed`, `mono`) sudah **dibundel langsung di dalam binary** (tidak butuh font OS, kecuali aset SVG kustom berisi elemen `<text>`).
 - Akses internet untuk unduh tile peta (kecuali semua tile sudah dibundel di `cache/tiles/` dan dijalankan dengan `--offline`).
+- Catatan preview desktop offline: pada TerraCraft desktop, `flag_code` mengambil cache bendera dari `<working_dir>/cache/flags/` (saat online bendera otomatis diunduh); sedangkan saat render CLI dengan `terracraft-render --cache-dir /tmp/tc_work/cache`, folder `cache/flags/` di dalam `.zip` langsung dipakai.
 
 ### Perintah Render
 ```bash

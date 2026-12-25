@@ -1289,7 +1289,7 @@ fn draw_background_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                     }
                 });
                 if let Some(ref path) = bg.image_path {
-                    let exists = path.exists();
+                    let exists = background_asset_exists(path, app.project_asset_base_dir());
                     let label_text = path
                         .file_name()
                         .map(|s| s.to_string_lossy().to_string())
@@ -5600,6 +5600,13 @@ pub fn draw_autosave_recovery_modal(app: &mut TerraCraftApp, ctx: &egui::Context
     }
 }
 
+pub(crate) fn background_asset_exists(
+    path: &std::path::Path,
+    asset_base_dir: Option<&std::path::Path>,
+) -> bool {
+    tc_export::mp4::resolve_asset_path(path, asset_base_dir).exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5776,5 +5783,29 @@ mod tests {
         assert_eq!(audio_role_label(AudioRole::Voiceover), "Voiceover");
         assert_eq!(audio_role_label(AudioRole::Bgm), "Bgm");
         assert_eq!(audio_role_label(AudioRole::Sfx), "Sfx");
+    }
+
+    #[test]
+    fn background_asset_exists_resolves_relative_path_against_project_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "tc_panel_bg_rel_{}",
+            std::process::id()
+        ));
+        let assets = dir.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let img = assets.join("bg_test.png");
+        std::fs::write(&img, b"PNG").unwrap();
+
+        assert!(background_asset_exists(
+            Path::new("assets/bg_test.png"),
+            Some(&dir)
+        ));
+        assert!(!background_asset_exists(
+            Path::new("assets/missing.png"),
+            Some(&dir)
+        ));
+        assert!(background_asset_exists(&img, None));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
