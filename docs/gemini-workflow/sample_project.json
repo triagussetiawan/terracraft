@@ -1,0 +1,222 @@
+{
+  "schema_version": 1,
+  "meta": {
+    "title": "Contoh Episode TerraCraft x Gemini",
+    "aspect": "9:16",
+    "width": 1080,
+    "height": 1920,
+    "fps": 30
+  },
+  "settings": {
+    "basemap_id": "carto_dark_matter",
+    "cache_limit_mb": 2048,
+    "draft_preview": false,
+    "default_background": {
+      "mode": "gradient",
+      "color_top": [20, 42, 68, 255],
+      "color_bottom": [9, 16, 28, 255],
+      "image_path": null,
+      "edge_fade": 0.035
+    },
+    "post_fx": {
+      "vignette": 0.18,
+      "film_grain": 0.04,
+      "motion_blur_enabled": false,
+      "motion_blur_samples": 4,
+      "shutter_angle_deg": 180.0,
+      "watermark_path": "assets/logo.png",
+      "watermark_corner": "top_right",
+      "watermark_scale": 0.12,
+      "watermark_opacity": 0.85,
+      "depth_haze": 0.0,
+      "depth_haze_color": [180, 205, 235, 255]
+    }
+  },
+  "scenes": [
+    {
+      "id": "scene-1",
+      "name": "Scene 1 — Jalur Nusantara",
+      "duration_s": 8.0,
+      "basemap_id": "carto_dark_matter",
+      "projection": "mercator",
+      "camera_keyframes": [
+        {
+          "t": 0.0,
+          "lon": 106.8456,
+          "lat": -6.2088,
+          "zoom": 5.0,
+          "pitch": 25.0,
+          "bearing": 0.0,
+          "roll": 0.0,
+          "fov": 45.0,
+          "ease": { "kind": "smooth_fly_to" }
+        },
+        {
+          "t": 8.0,
+          "lon": 115.2126,
+          "lat": -8.6705,
+          "zoom": 6.2,
+          "pitch": 35.0,
+          "bearing": 12.0,
+          "roll": 0.0,
+          "fov": 45.0,
+          "ease": { "kind": "ease_in_out" }
+        }
+      ],
+      "layers": [
+        {
+          "id": "route-jakarta-bali",
+          "name": "Rute Pelayaran",
+          "visible": true,
+          "in_s": 0.5,
+          "out_s": 7.5,
+          "fade_in_s": 0.3,
+          "fade_out_s": 0.3,
+          "opacity": 1.0,
+          "kind": {
+            "type": "route",
+            "points": [
+              [106.8456, -6.2088],
+              [110.4203, -6.9667],
+              [112.7521, -7.2575],
+              [115.2126, -8.6705]
+            ],
+            "style": {
+              "color": [255, 196, 61, 255],
+              "width": 5.0,
+              "dashed": false,
+              "arrow_head": true,
+              "glow": 0.45
+            },
+            "draw_on_s": [0.5, 5.5],
+            "curved_arc": false
+          }
+        },
+        {
+          "id": "icon-ship-1",
+          "name": "Ikon Kapal",
+          "visible": true,
+          "in_s": 0.5,
+          "out_s": 7.5,
+          "fade_in_s": 0.25,
+          "fade_out_s": 0.25,
+          "opacity": 1.0,
+          "kind": {
+            "type": "image",
+            "path": "assets/icon_ship.png",
+            "anchor": {
+              "lon": 106.8456,
+              "lat": -6.2088,
+              "height": 0.0,
+              "orientation": "billboard",
+              "ref_zoom": null,
+              "scale_with_zoom": false,
+              "show_shadow": true,
+              "show_stem": false
+            },
+            "width_px": 84.0,
+            "height_px": 84.0,
+            "path_layer_id": "route-jakarta-bali"
+          }
+        },
+        {
+          "id": "callout-id",
+          "name": "Kartu Indonesia",
+          "visible": true,
+          "in_s": 1.0,
+          "out_s": 7.0,
+          "fade_in_s": 0.3,
+          "fade_out_s": 0.3,
+          "opacity": 1.0,
+          "kind": {
+            "type": "callout",
+            "title": "Indonesia",
+            "subtitle": "Jalur Maritim Utama",
+            "anchor": {
+              "lon": 110.4203,
+              "lat": -6.9667,
+              "height": 0.0,
+              "orientation": "billboard",
+              "ref_zoom": null,
+              "scale_with_zoom": false,
+              "show_shadow": false,
+              "show_stem": true
+            },
+            "style": {
+              "preset": "flag_card",
+              "flag_code": "ID",
+              "image_path": "assets/card_thumb.png"
+            }
+          }
+        },
+        {
+          "id": "overlay-title",
+          "name": "Judul Bagian",
+          "visible": true,
+          "in_s": 0.0,
+          "out_s": 3.5,
+          "fade_in_s": 0.3,
+          "fade_out_s": 0.4,
+          "opacity": 1.0,
+          "kind": {
+            "type": "overlay2_d",
+            "title": "JALUR MARITIM NUSANTARA",
+            "subtitle": "Jakarta → Bali",
+            "x_pct": 0.5,
+            "y_pct": 0.14,
+            "width_pct": 0.78,
+            "style": {
+              "preset": "chapter_title"
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "audio_tracks": [
+    {
+      "id": "vo-1",
+      "name": "Voiceover Utama",
+      "role": "voiceover",
+      "path": "audio/vo_main.wav",
+      "start_s": 0.0,
+      "volume": 1.0,
+      "fade_in_s": 0.0,
+      "fade_out_s": 0.0
+    },
+    {
+      "id": "bgm-1",
+      "name": "BGM Cinematic",
+      "role": "bgm",
+      "path": "audio/bgm_loop.mp3",
+      "start_s": 0.0,
+      "volume": 0.18,
+      "fade_in_s": 0.8,
+      "fade_out_s": 1.5
+    },
+    {
+      "id": "sfx-1",
+      "name": "SFX Whoosh",
+      "role": "sfx",
+      "path": "audio/sfx_whoosh.wav",
+      "start_s": 2.5,
+      "volume": 0.75,
+      "fade_in_s": 0.0,
+      "fade_out_s": 0.0
+    }
+  ],
+  "subtitles": [
+    {
+      "id": "sub-1",
+      "start_s": 0.2,
+      "end_s": 3.8,
+      "text": "Dari Jakarta menuju Bali, jalur laut ini menjadi urat nadi perdagangan."
+    },
+    {
+      "id": "sub-2",
+      "start_s": 4.0,
+      "end_s": 7.6,
+      "text": "Setiap titik strategis terhubung langsung ke pelabuhan utama."
+    }
+  ]
+}

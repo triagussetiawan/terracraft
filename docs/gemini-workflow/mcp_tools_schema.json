@@ -1,0 +1,2479 @@
+[
+  {
+    "description": "Create a new .terracraft.json project file with 1 scene and default settings.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "aspect": {
+          "description": "Video aspect ratio (default: '9:16').",
+          "enum": [
+            "9:16",
+            "16:9"
+          ],
+          "type": "string"
+        },
+        "basemap_id": {
+          "description": "Basemap identifier (e.g. esri_world_imagery, osm_standard, carto_dark, carto_light).",
+          "type": "string"
+        },
+        "duration_s": {
+          "description": "Initial scene duration in seconds (default: 10.0).",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "fps": {
+          "description": "Frames per second (default: 30).",
+          "maximum": 120,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "path": {
+          "description": "Output .terracraft.json file path.",
+          "type": "string"
+        },
+        "title": {
+          "description": "Project title (default: 'Untitled Map').",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "create_project"
+  },
+  {
+    "description": "Read a .terracraft.json project and return a compact summary of meta, settings, background, map style, post-FX, camera follow, subtitles count, camera keyframes, layer metadata (without dumping full polygon coordinates), and audio tracks.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "Path to .terracraft.json file.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "get_project_summary"
+  },
+  {
+    "description": "Update project basemap, projection mode, globe atmosphere, scene duration, default map background, map style, post-FX settings, or camera auto-follow layer.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "background": {
+          "additionalProperties": false,
+          "properties": {
+            "color_bottom": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "color_top": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "edge_fade": {
+              "maximum": 0.15,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "image_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "mode": {
+              "enum": [
+                "solid",
+                "gradient",
+                "image"
+              ],
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "basemap_id": {
+          "description": "Basemap identifier.",
+          "type": "string"
+        },
+        "camera_follow_layer_id": {
+          "description": "Layer ID for camera auto-follow, or null to disable.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "camera_fx": {
+          "additionalProperties": false,
+          "properties": {
+            "drift_amount": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "drift_speed": {
+              "maximum": 2.5,
+              "minimum": 0.05,
+              "type": "number"
+            },
+            "shakes": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "duration_s": {
+                    "maximum": 3.0,
+                    "minimum": 0.05,
+                    "type": "number"
+                  },
+                  "intensity": {
+                    "maximum": 2.0,
+                    "minimum": 0.0,
+                    "type": "number"
+                  },
+                  "t": {
+                    "minimum": 0.0,
+                    "type": "number"
+                  }
+                },
+                "required": [
+                  "t"
+                ],
+                "type": "object"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "duration_s": {
+          "description": "Duration in seconds for the active/first scene.",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "globe_atmosphere": {
+          "additionalProperties": false,
+          "properties": {
+            "color": {
+              "oneOf": [
+                {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "description": "Hex color '#rrggbb' or '#rrggbbaa'.",
+                  "type": "string"
+                }
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "intensity": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "graticule": {
+          "additionalProperties": false,
+          "properties": {
+            "color": {
+              "oneOf": [
+                {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "description": "Hex color '#rrggbb' or '#rrggbbaa'.",
+                  "type": "string"
+                }
+              ]
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "step_deg": {
+              "maximum": 45.0,
+              "minimum": 5.0,
+              "type": "number"
+            },
+            "width_px": {
+              "maximum": 4.0,
+              "minimum": 0.5,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "map_style": {
+          "additionalProperties": false,
+          "properties": {
+            "brightness": {
+              "maximum": 1.0,
+              "minimum": -1.0,
+              "type": "number"
+            },
+            "contrast": {
+              "maximum": 3.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "paper_grain": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "saturation": {
+              "maximum": 3.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "sepia": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "tint_color": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "tint_strength": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "path": {
+          "description": "Path to .terracraft.json file.",
+          "type": "string"
+        },
+        "post_fx": {
+          "additionalProperties": false,
+          "properties": {
+            "depth_haze": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "depth_haze_color": {
+              "oneOf": [
+                {
+                  "items": {
+                    "maximum": 255,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  "maxItems": 4,
+                  "minItems": 4,
+                  "type": "array"
+                },
+                {
+                  "description": "Hex color '#rrggbb' or '#rrggbbaa'.",
+                  "type": "string"
+                }
+              ]
+            },
+            "film_grain": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "motion_blur_enabled": {
+              "type": "boolean"
+            },
+            "motion_blur_samples": {
+              "maximum": 16,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "shutter_angle_deg": {
+              "maximum": 360.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "vignette": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "watermark_corner": {
+              "enum": [
+                "top_left",
+                "top_right",
+                "bottom_left",
+                "bottom_right"
+              ],
+              "type": "string"
+            },
+            "watermark_opacity": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "watermark_path": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "watermark_scale": {
+              "maximum": 1.0,
+              "minimum": 0.01,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "projection": {
+          "description": "Map projection mode ('mercator' or 'globe').",
+          "enum": [
+            "mercator",
+            "globe"
+          ],
+          "type": "string"
+        },
+        "terrain": {
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "exaggeration": {
+              "maximum": 5.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "hillshade_strength": {
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "relief_3d": {
+              "type": "boolean"
+            },
+            "sun_altitude_deg": {
+              "maximum": 85.0,
+              "minimum": 5.0,
+              "type": "number"
+            },
+            "sun_azimuth_deg": {
+              "maximum": 360.0,
+              "minimum": 0.0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "set_project_settings"
+  },
+  {
+    "description": "Search for a real-world place using Photon/Nominatim with local caching and return matching coordinates and bounding boxes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "limit": {
+          "description": "Maximum number of results (default: 8).",
+          "maximum": 20,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "query": {
+          "description": "Place name or search query.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "search_location"
+  },
+  {
+    "description": "Insert or replace a camera keyframe near time t (within 0.03s), keeping keyframes sorted by time.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "bearing": {
+          "type": "number"
+        },
+        "ease": {
+          "enum": [
+            "linear",
+            "ease_in",
+            "ease_out",
+            "ease_in_out",
+            "smooth_fly_to"
+          ],
+          "type": "string"
+        },
+        "fov": {
+          "type": "number"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pitch": {
+          "type": "number"
+        },
+        "projection": {
+          "description": "Optional per-keyframe projection override (default: inherit).",
+          "enum": [
+            "inherit",
+            "mercator",
+            "globe"
+          ],
+          "type": "string"
+        },
+        "projection_blend_s": {
+          "description": "Crossfade duration in seconds into this keyframe's projection (default: 0.5; 0.0 = instant cut).",
+          "minimum": 0,
+          "type": "number"
+        },
+        "roll": {
+          "type": "number"
+        },
+        "t": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "zoom": {
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "t",
+        "lon",
+        "lat",
+        "zoom"
+      ],
+      "type": "object"
+    },
+    "name": "add_camera_keyframe"
+  },
+  {
+    "description": "Fetch a boundary (country, province, sea, strait, lake, physical region, or river) via Natural Earth 10m / Nominatim and append it as a polygon layer (or route layer for rivers).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "dim_outside": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "draw_on_s": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "fill_image_opacity": {
+          "description": "Opacity of masked flag/image fill (default: 0.85).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill_image_path": {
+          "description": "Local image/texture path masked inside the polygon (overrides flag_code).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flag_code": {
+          "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp').",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "glow": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "hatch_angle_deg": {
+          "description": "Diagonal hatch line angle in degrees (default: 45.0).",
+          "maximum": 180,
+          "minimum": 0,
+          "type": "number"
+        },
+        "hatch_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "hatch_enabled": {
+          "description": "Enable clipped diagonal hatch fill inside the polygon.",
+          "type": "boolean"
+        },
+        "hatch_spacing_px": {
+          "description": "Spacing between diagonal hatch lines in px (default: 12.0).",
+          "maximum": 64,
+          "minimum": 4,
+          "type": "number"
+        },
+        "hatch_width_px": {
+          "description": "Width of diagonal hatch lines in px (default: 2.0).",
+          "maximum": 12,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_px": {
+          "description": "3D country lift extrusion height in px (default: 0.0).",
+          "maximum": 36,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_shadow": {
+          "description": "Drop shadow strength under lifted polygon (default: 0.65).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_side_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "mainland_only": {
+          "description": "Keep only the single largest polygon ring when rendering (non-destructive).",
+          "type": "boolean"
+        },
+        "min_island_ratio": {
+          "description": "Hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "query": {
+          "description": "Country, state, island, or region name.",
+          "type": "string"
+        },
+        "stroke": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "stroke_dash_speed_px_s": {
+          "description": "Animated border dash speed in px/s (0 = static, negative reverses).",
+          "type": "number"
+        },
+        "stroke_dashed": {
+          "description": "Enable dashed polygon border.",
+          "type": "boolean"
+        },
+        "stroke_width": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "add_border_layer"
+  },
+  {
+    "description": "Append an anchored text label layer to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "font_family": {
+          "description": "Bundled font family (default: 'sans').",
+          "enum": [
+            "sans",
+            "serif",
+            "condensed",
+            "mono"
+          ],
+          "type": "string"
+        },
+        "font_size": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "letter_spacing": {
+          "description": "Extra letter spacing in logical px (default: 0.0).",
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "orientation": {
+          "enum": [
+            "flat_on_map",
+            "billboard",
+            "follow_path",
+            "standing_3d"
+          ],
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "path_points": {
+          "description": "Optional >= 2 [lon, lat] waypoints for curved text following a geographic path.",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "ref_zoom": {
+          "type": "number"
+        },
+        "scale_with_zoom": {
+          "type": "boolean"
+        },
+        "show_shadow": {
+          "type": "boolean"
+        },
+        "show_stem": {
+          "type": "boolean"
+        },
+        "stroke_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "stroke_width": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "text",
+        "lon",
+        "lat"
+      ],
+      "type": "object"
+    },
+    "name": "add_label_layer"
+  },
+  {
+    "description": "Append an anchored map pin marker layer to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "label": {
+          "type": "string"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "marker_style": {
+          "description": "Pin marker visual style (default: 'dot').",
+          "enum": [
+            "dot",
+            "target_reticle",
+            "shockwave"
+          ],
+          "type": "string"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "orientation": {
+          "enum": [
+            "flat_on_map",
+            "billboard",
+            "follow_path",
+            "standing_3d"
+          ],
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "pulse_enabled": {
+          "description": "Enable animated radar pulse rings behind this pin.",
+          "type": "boolean"
+        },
+        "pulse_max_radius_px": {
+          "description": "Maximum expanded pulse ring radius in px (default: 34.0).",
+          "maximum": 160,
+          "minimum": 8,
+          "type": "number"
+        },
+        "pulse_period_s": {
+          "description": "Pulse cycle period in seconds (default: 1.6).",
+          "maximum": 6.0,
+          "minimum": 0.3,
+          "type": "number"
+        },
+        "pulse_rings": {
+          "description": "Number of staggered pulse rings (default: 2).",
+          "maximum": 4,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "radius_px": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "show_shadow": {
+          "type": "boolean"
+        },
+        "show_stem": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "label",
+        "lon",
+        "lat"
+      ],
+      "type": "object"
+    },
+    "name": "add_pin_layer"
+  },
+  {
+    "description": "Append a route polyline layer connecting [lon, lat] waypoints.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "arrow_head": {
+          "type": "boolean"
+        },
+        "casing_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "casing_width": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "chevron_enabled": {
+          "type": "boolean"
+        },
+        "chevron_spacing_px": {
+          "maximum": 160,
+          "minimum": 12,
+          "type": "number"
+        },
+        "chevron_speed_px_s": {
+          "type": "number"
+        },
+        "color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "comet_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "comet_enabled": {
+          "type": "boolean"
+        },
+        "comet_period_s": {
+          "maximum": 12.0,
+          "minimum": 0.3,
+          "type": "number"
+        },
+        "curved_arc": {
+          "type": "boolean"
+        },
+        "dash_speed_px_s": {
+          "description": "Animated marching-ants speed in px/s (0 = static, negative reverses).",
+          "type": "number"
+        },
+        "dashed": {
+          "type": "boolean"
+        },
+        "draw_on_s": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "glow": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "points": {
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "minItems": 2,
+          "type": "array"
+        },
+        "width": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "points"
+      ],
+      "type": "object"
+    },
+    "name": "add_route_layer"
+  },
+  {
+    "description": "Append an anchored image overlay layer to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "height_px": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "image_path": {
+          "type": "string"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "orientation": {
+          "enum": [
+            "flat_on_map",
+            "billboard",
+            "follow_path",
+            "standing_3d"
+          ],
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "path_layer_id": {
+          "type": "string"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "ref_zoom": {
+          "type": "number"
+        },
+        "scale_with_zoom": {
+          "type": "boolean"
+        },
+        "show_shadow": {
+          "type": "boolean"
+        },
+        "show_stem": {
+          "type": "boolean"
+        },
+        "width_px": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "image_path",
+        "lon",
+        "lat"
+      ],
+      "type": "object"
+    },
+    "name": "add_image_layer"
+  },
+  {
+    "description": "Append an audio track (voiceover, bgm, or sfx) to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "audio_path": {
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "role": {
+          "enum": [
+            "voiceover",
+            "bgm",
+            "sfx"
+          ],
+          "type": "string"
+        },
+        "start_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "volume": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "audio_path"
+      ],
+      "type": "object"
+    },
+    "name": "add_audio_track"
+  },
+  {
+    "description": "Update common metadata (name, visible, in_s, out_s, parent_id, fade_in_s, fade_out_s, pop_in_s, motion_blur), anchor flags (show_shadow, show_stem), polygon island/hatch filters, or pin radar pulse options on a layer by layer_id, or remove it when remove=true.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accent_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "bg_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "casing_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "casing_width": {
+          "description": "Route only: outer casing width per side.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "chevron_enabled": {
+          "description": "Route only: enable marching chevrons.",
+          "type": "boolean"
+        },
+        "chevron_spacing_px": {
+          "description": "Route only: chevron spacing in px.",
+          "maximum": 160,
+          "minimum": 12,
+          "type": "number"
+        },
+        "chevron_speed_px_s": {
+          "description": "Route only: chevron speed in px/s.",
+          "type": "number"
+        },
+        "comet_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "comet_enabled": {
+          "description": "Route only: enable looping comet light pulse.",
+          "type": "boolean"
+        },
+        "comet_period_s": {
+          "description": "Route only: comet pulse loop period in seconds.",
+          "maximum": 12.0,
+          "minimum": 0.3,
+          "type": "number"
+        },
+        "dash_speed_px_s": {
+          "description": "Route only: animated marching-ants speed in px/s.",
+          "type": "number"
+        },
+        "dashed": {
+          "description": "Route only: enable dashed stroke.",
+          "type": "boolean"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill_image_opacity": {
+          "description": "Polygon only: opacity of masked flag/image fill.",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill_image_path": {
+          "description": "Polygon only: local image/texture path masked inside the polygon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flag_code": {
+          "description": "Polygon/Callout only: ISO 3166-1 alpha-2 country code.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_family": {
+          "description": "Text/Callout only: bundled font family.",
+          "enum": [
+            "sans",
+            "serif",
+            "condensed",
+            "mono"
+          ],
+          "type": "string"
+        },
+        "font_size": {
+          "description": "Overlay2D only: base font size.",
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "glow": {
+          "description": "Route only: outer glow width.",
+          "minimum": 0,
+          "type": "number"
+        },
+        "hatch_angle_deg": {
+          "description": "Polygon only: diagonal hatch line angle in degrees.",
+          "maximum": 180,
+          "minimum": 0,
+          "type": "number"
+        },
+        "hatch_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "hatch_enabled": {
+          "description": "Polygon only: enable clipped diagonal hatch fill.",
+          "type": "boolean"
+        },
+        "hatch_spacing_px": {
+          "description": "Polygon only: spacing between diagonal hatch lines in px.",
+          "maximum": 64,
+          "minimum": 4,
+          "type": "number"
+        },
+        "hatch_width_px": {
+          "description": "Polygon only: width of diagonal hatch lines in px.",
+          "maximum": 12,
+          "minimum": 0.5,
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "image_path": {
+          "description": "Callout FlagCard only: local thumbnail image path.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "layer_id": {
+          "type": "string"
+        },
+        "letter_spacing": {
+          "description": "Text only: extra letter spacing in logical px.",
+          "type": "number"
+        },
+        "lift_px": {
+          "description": "Polygon only: 3D lift extrusion height in px.",
+          "maximum": 36,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_shadow": {
+          "description": "Polygon only: drop shadow strength under lifted polygon.",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_side_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "mainland_only": {
+          "description": "Polygon only: render only the single largest ring (non-destructive).",
+          "type": "boolean"
+        },
+        "marker_style": {
+          "description": "Pin only: marker style.",
+          "enum": [
+            "dot",
+            "target_reticle",
+            "shockwave"
+          ],
+          "type": "string"
+        },
+        "min_island_ratio": {
+          "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "motion_blur": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "path_points": {
+          "description": "Text only: [lon, lat] path points for curved text (empty = straight label).",
+          "items": {
+            "items": {
+              "type": "number"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          },
+          "type": "array"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "preset": {
+          "description": "Callout only: callout preset.",
+          "enum": [
+            "card",
+            "leader_label",
+            "era_badge",
+            "counter",
+            "flag_card",
+            "stat_bar",
+            "bracket_stamp",
+            "pill_tag"
+          ],
+          "type": "string"
+        },
+        "pulse_enabled": {
+          "description": "Pin only: enable animated radar pulse rings.",
+          "type": "boolean"
+        },
+        "pulse_max_radius_px": {
+          "description": "Pin only: maximum expanded pulse ring radius in px.",
+          "maximum": 160,
+          "minimum": 8,
+          "type": "number"
+        },
+        "pulse_period_s": {
+          "description": "Pin only: pulse cycle period in seconds.",
+          "maximum": 6.0,
+          "minimum": 0.3,
+          "type": "number"
+        },
+        "pulse_rings": {
+          "description": "Pin only: number of staggered pulse rings.",
+          "maximum": 4,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "remove": {
+          "type": "boolean"
+        },
+        "show_shadow": {
+          "type": "boolean"
+        },
+        "show_stem": {
+          "type": "boolean"
+        },
+        "stat_a_label": {
+          "description": "Callout StatBar only: label for bar A.",
+          "type": "string"
+        },
+        "stat_a_value": {
+          "description": "Callout StatBar only: numeric value for bar A.",
+          "type": "number"
+        },
+        "stat_b_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "stat_b_label": {
+          "description": "Callout StatBar only: label for bar B.",
+          "type": "string"
+        },
+        "stat_b_value": {
+          "description": "Callout StatBar only: numeric value for bar B.",
+          "type": "number"
+        },
+        "stroke_dash_speed_px_s": {
+          "description": "Polygon only: animated dashed border speed in px/s.",
+          "type": "number"
+        },
+        "stroke_dashed": {
+          "description": "Polygon only: enable dashed border.",
+          "type": "boolean"
+        },
+        "subtitle": {
+          "description": "Overlay2D only: subtitle/body text.",
+          "type": "string"
+        },
+        "text_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "title": {
+          "description": "Overlay2D only: title text.",
+          "type": "string"
+        },
+        "visible": {
+          "type": "boolean"
+        },
+        "width_pct": {
+          "description": "Overlay2D only: normalized box width.",
+          "maximum": 0.95,
+          "minimum": 0.08,
+          "type": "number"
+        },
+        "x_pct": {
+          "description": "Overlay2D only: normalized screen X center.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "y_pct": {
+          "description": "Overlay2D only: normalized screen Y center.",
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "layer_id"
+      ],
+      "type": "object"
+    },
+    "name": "update_or_remove_layer"
+  },
+  {
+    "description": "Append a 2D screen-space timeline overlay (chapter_title, photo_frame, or fact_box) rendered after vignette and before subtitles.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accent_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "bg_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "flag_code": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_family": {
+          "enum": [
+            "sans",
+            "serif",
+            "condensed",
+            "mono"
+          ],
+          "type": "string"
+        },
+        "font_size": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "image_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "preset": {
+          "enum": [
+            "chapter_title",
+            "photo_frame",
+            "fact_box"
+          ],
+          "type": "string"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "text_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        },
+        "width_pct": {
+          "maximum": 0.95,
+          "minimum": 0.08,
+          "type": "number"
+        },
+        "x_pct": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        },
+        "y_pct": {
+          "maximum": 1.0,
+          "minimum": 0.0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "title"
+      ],
+      "type": "object"
+    },
+    "name": "add_overlay_layer"
+  },
+  {
+    "description": "Append an anchored callout template layer (card, leader_label, era_badge, counter, flag_card, stat_bar, bracket_stamp, or pill_tag) to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "accent_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "anim_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "bg_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "counter_decimals": {
+          "maximum": 6,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "counter_end": {
+          "type": "number"
+        },
+        "counter_prefix": {
+          "type": "string"
+        },
+        "counter_start": {
+          "type": "number"
+        },
+        "counter_suffix": {
+          "type": "string"
+        },
+        "entrance_anim": {
+          "enum": [
+            "none",
+            "typewriter",
+            "slide_up",
+            "slide_left",
+            "drop_in",
+            "wipe_left_to_right",
+            "wipe_top_to_bottom",
+            "tracking_expand"
+          ],
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "flag_code": {
+          "description": "ISO 3166-1 alpha-2 country code for FlagCard thumbnail.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "font_family": {
+          "description": "Bundled font family (default: 'sans').",
+          "enum": [
+            "sans",
+            "serif",
+            "condensed",
+            "mono"
+          ],
+          "type": "string"
+        },
+        "font_size": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "height": {
+          "type": "number"
+        },
+        "idle_anim": {
+          "enum": [
+            "none",
+            "pulse_glow",
+            "float"
+          ],
+          "type": "string"
+        },
+        "idle_speed": {
+          "maximum": 8.0,
+          "minimum": 0.1,
+          "type": "number"
+        },
+        "image_path": {
+          "description": "Local thumbnail image path for FlagCard.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "lat": {
+          "type": "number"
+        },
+        "lon": {
+          "type": "number"
+        },
+        "offset_px": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": "array"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "parent_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "pop_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "preset": {
+          "enum": [
+            "card",
+            "leader_label",
+            "era_badge",
+            "counter",
+            "flag_card",
+            "stat_bar",
+            "bracket_stamp",
+            "pill_tag"
+          ],
+          "type": "string"
+        },
+        "stat_a_label": {
+          "description": "Label for StatBar bar A.",
+          "type": "string"
+        },
+        "stat_a_value": {
+          "description": "Value for StatBar bar A.",
+          "type": "number"
+        },
+        "stat_b_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "stat_b_label": {
+          "description": "Label for StatBar bar B.",
+          "type": "string"
+        },
+        "stat_b_value": {
+          "description": "Value for StatBar bar B.",
+          "type": "number"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "text_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "title",
+        "lon",
+        "lat"
+      ],
+      "type": "object"
+    },
+    "name": "add_callout_layer"
+  },
+  {
+    "description": "Load a historical basemap era (e.g. '1492', '1914', '1945', 'bc500'), match an entity name case-insensitively, and append it as a polygon layer.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "dim_outside": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "draw_on_s": {
+          "items": {
+            "type": "number"
+          },
+          "maxItems": 2,
+          "minItems": 2,
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "era_id": {
+          "description": "Historical era id or year substring (e.g. 'bc500', '1492', '1914', '1945').",
+          "type": "string"
+        },
+        "fade_in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fade_out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "fill_image_opacity": {
+          "description": "Opacity of masked flag/image fill (default: 0.85).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "fill_image_path": {
+          "description": "Local image/texture path masked inside the polygon (overrides flag_code).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "flag_code": {
+          "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp').",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "glow": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "in_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_px": {
+          "description": "3D country lift extrusion height in px (default: 0.0).",
+          "maximum": 36,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_shadow": {
+          "description": "Drop shadow strength under lifted polygon (default: 0.65).",
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "lift_side_color": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "mainland_only": {
+          "type": "boolean"
+        },
+        "min_island_ratio": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": "number"
+        },
+        "name": {
+          "type": "string"
+        },
+        "out_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "query": {
+          "description": "Entity or empire name to match case-insensitively.",
+          "type": "string"
+        },
+        "stroke": {
+          "items": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4,
+          "type": "array"
+        },
+        "stroke_dash_speed_px_s": {
+          "description": "Animated border dash speed in px/s (0 = static, negative reverses).",
+          "type": "number"
+        },
+        "stroke_dashed": {
+          "description": "Enable dashed polygon border.",
+          "type": "boolean"
+        },
+        "stroke_width": {
+          "minimum": 0,
+          "type": "number"
+        }
+      },
+      "required": [
+        "path",
+        "era_id",
+        "query"
+      ],
+      "type": "object"
+    },
+    "name": "add_historical_border"
+  },
+  {
+    "description": "Add a subtitle cue, import an .srt file, clear cues, or update subtitle styling.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "action": {
+          "enum": [
+            "add_cue",
+            "import_srt",
+            "clear",
+            "set_style"
+          ],
+          "type": "string"
+        },
+        "end_s": {
+          "exclusiveMinimum": 0,
+          "type": "number"
+        },
+        "path": {
+          "type": "string"
+        },
+        "srt_path": {
+          "type": "string"
+        },
+        "start_s": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "style": {
+          "additionalProperties": false,
+          "properties": {
+            "bg_color": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "bg_pill": {
+              "type": "boolean"
+            },
+            "bottom_margin_pct": {
+              "maximum": 0.5,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "color": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "font_family": {
+              "description": "Bundled font family (default: 'sans').",
+              "enum": [
+                "sans",
+                "serif",
+                "condensed",
+                "mono"
+              ],
+              "type": "string"
+            },
+            "font_size": {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            "stroke_color": {
+              "items": {
+                "maximum": 255,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "maxItems": 4,
+              "minItems": 4,
+              "type": "array"
+            },
+            "stroke_width": {
+              "minimum": 0,
+              "type": "number"
+            }
+          },
+          "type": "object"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "manage_subtitles"
+  },
+  {
+    "description": "Apply a built-in or disk-saved style preset (basemap, background, map style, post-FX, subtitle style) to the project.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "preset_name": {
+          "description": "Name of the style preset to apply.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "preset_name"
+      ],
+      "type": "object"
+    },
+    "name": "apply_style_preset"
+  },
+  {
+    "description": "Render a single frame at time t to a PNG file for visual inspection (defaults to max 960px on the long edge).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "fetch_online_tiles": {
+          "description": "Fetch visible tiles and parent fallbacks online (default: true).",
+          "type": "boolean"
+        },
+        "height": {
+          "maximum": 3840,
+          "minimum": 16,
+          "type": "integer"
+        },
+        "output_png": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "t": {
+          "minimum": 0,
+          "type": "number"
+        },
+        "width": {
+          "maximum": 3840,
+          "minimum": 16,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "t",
+        "output_png"
+      ],
+      "type": "object"
+    },
+    "name": "render_frame_png"
+  },
+  {
+    "description": "Export the full project deterministically to an H.264 MP4 video using FFmpeg.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "crf": {
+          "maximum": 51,
+          "minimum": 0,
+          "type": "integer"
+        },
+        "fetch_online_tiles": {
+          "type": "boolean"
+        },
+        "output_mp4": {
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "output_mp4"
+      ],
+      "type": "object"
+    },
+    "name": "export_mp4"
+  }
+]
