@@ -2065,3 +2065,144 @@ fn vis05_mcp_parity_overlay_curved_label_pin_graticule_and_render() {
     let png_bytes = std::fs::read(&png_path).expect("vis05 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn add_border_layer_creates_route_for_river_linestring_and_renders() {
+    let tmp = tempdir().unwrap();
+    let cache_root = tmp.path();
+    let boundary_cache = cache_root.join("cache").join("geo").join("boundary_ne");
+    std::fs::create_dir_all(&boundary_cache).unwrap();
+
+    // Seed a cached LineString river boundary ("Nile River")
+    let nile_feat = json!({
+        "name": "Nile",
+        "geometry": {
+            "LineString": [
+                [32.5, 15.6],
+                [32.6, 22.0],
+                [31.2, 30.0]
+            ]
+        }
+    });
+    std::fs::write(
+        boundary_cache.join("nile_river.json"),
+        serde_json::to_vec(&nile_feat).unwrap(),
+    )
+    .unwrap();
+
+    // Seed a cached Polygon water boundary ("Java Sea")
+    let java_sea_feat = json!({
+        "name": "Java Sea",
+        "geometry": {
+            "Polygon": [[
+                [106.0, -6.0],
+                [114.0, -6.0],
+                [114.0, -3.5],
+                [106.0, -3.5],
+                [106.0, -6.0]
+            ]]
+        }
+    });
+    std::fs::write(
+        boundary_cache.join("java_sea.json"),
+        serde_json::to_vec(&java_sea_feat).unwrap(),
+    )
+    .unwrap();
+
+    let ctx = make_ctx(cache_root);
+    let proj_path = tmp.path().join("geo02.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, created) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "title": "GEO-02 Test", "aspect": "16:9", "duration_s": 8.0 }),
+    );
+    assert!(!is_err, "create_project failed: {created}");
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        2,
+        "add_camera_keyframe",
+        json!({ "path": proj_str, "t": 0.0, "lon": 32.0, "lat": 22.0, "zoom": 4.0 }),
+    );
+    assert!(!is_err);
+
+    let (is_err, river) = call_tool(
+        &ctx,
+        3,
+        "add_border_layer",
+        json!({
+            "path": proj_str,
+            "query": "Nile River",
+            "draw_on_s": [0.0, 2.5],
+            "fade_in_s": 0.3,
+            "fade_out_s": 0.4,
+            "motion_blur": true
+        }),
+    );
+    assert!(!is_err, "add_border_layer(Nile River) failed: {river}");
+    assert_eq!(river["kind"], "route");
+    assert_eq!(river["arrow_head"], false);
+    assert_eq!(river["color"], json!([72, 180, 255, 255]));
+    assert_eq!(river["width"], 4.0);
+
+    let (is_err, sea) = call_tool(
+        &ctx,
+        4,
+        "add_border_layer",
+        json!({ "path": proj_str, "query": "Java Sea" }),
+    );
+    assert!(!is_err, "add_border_layer(Java Sea) failed: {sea}");
+    assert_eq!(sea["kind"], "polygon");
+
+    let saved: tc_core::project::Project = tc_core::storage::load_project(&proj_path).unwrap();
+    let layers = &saved.scenes[0].layers;
+    assert_eq!(layers.len(), 2);
+
+    match &layers[0].kind {
+        tc_core::project::LayerKind::Route {
+            points,
+            style,
+            draw_on_s,
+            ..
+        } => {
+            assert_eq!(points.len(), 3);
+            assert!(!style.arrow_head);
+            assert_eq!(style.color, [72, 180, 255, 255]);
+            assert!((style.width - 4.0).abs() < 1e-6);
+            assert_eq!(*draw_on_s, Some((0.0, 2.5)));
+        }
+        other => panic!("expected Route for river, got {other:?}"),
+    }
+    assert!((layers[0].fade_in_s - 0.3).abs() < 1e-6);
+    assert!((layers[0].fade_out_s - 0.4).abs() < 1e-6);
+    assert!(layers[0].motion_blur);
+
+    match &layers[1].kind {
+        tc_core::project::LayerKind::Polygon { style, .. } => {
+            assert_eq!(style.fill, [56, 152, 236, 95]);
+            assert_eq!(style.stroke, [96, 192, 255, 255]);
+        }
+        other => panic!("expected Polygon for Java Sea, got {other:?}"),
+    }
+
+    let png_path = tmp.path().join("geo02_river.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        5,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 2.0,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("geo02 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

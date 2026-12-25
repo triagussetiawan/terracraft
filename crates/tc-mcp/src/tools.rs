@@ -274,7 +274,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "add_border_layer",
-            "description": "Fetch a boundary polygon via Natural Earth 10m / Nominatim and append it as a polygon layer.",
+            "description": "Fetch a boundary (country, province, sea, strait, lake, physical region, or river) via Natural Earth 10m / Nominatim and append it as a polygon layer (or route layer for rivers).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1564,130 +1564,207 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         .map_err(|e| format!("Boundary fetch failed: {e}"))?
         .ok_or_else(|| format!("Boundary not found for '{query}'"))?;
 
-    let rings = match feat.geometry {
-        GeoGeometry::Polygon(r) => r,
-        GeoGeometry::LineString(pts) => vec![pts],
-        GeoGeometry::Point(_) => {
-            return Err(format!("Boundary for '{query}' is a point, not a polygon"))
-        }
-    };
-    if rings.is_empty() {
-        return Err(format!("Boundary for '{query}' returned no rings"));
-    }
-
-    let bbox = compute_rings_bbox(&rings);
-    let ring_count = rings.len();
-    let point_count: usize = rings.iter().map(|r| r.len()).sum();
-
-    let mut style = PolygonStyle::default();
-    if let Some(v) = args.get("fill") {
-        style.fill = parse_rgba_value(v, "fill")?;
-    }
-    if let Some(v) = args.get("stroke") {
-        style.stroke = parse_rgba_value(v, "stroke")?;
-    }
-    if let Some(w) = opt_f64(args, "stroke_width")? {
-        style.stroke_width = w.max(0.0) as f32;
-    }
-    if let Some(g) = opt_f64(args, "glow")? {
-        style.glow = g.max(0.0) as f32;
-    }
-    if let Some(d) = opt_f64(args, "dim_outside")? {
-        style.dim_outside = (d as f32).clamp(0.0, 1.0);
-    }
-    if let Some(m) = opt_bool(args, "mainland_only")? {
-        style.mainland_only = m;
-    }
-    if let Some(r) = opt_f64(args, "min_island_ratio")? {
-        style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
-    }
-    if let Some(he) = opt_bool(args, "hatch_enabled")? {
-        style.hatch_enabled = he;
-    }
-    if let Some(ha) = opt_f64(args, "hatch_angle_deg")? {
-        style.hatch_angle_deg = (ha as f32).clamp(0.0, 180.0);
-    }
-    if let Some(hs) = opt_f64(args, "hatch_spacing_px")? {
-        style.hatch_spacing_px = (hs as f32).clamp(4.0, 64.0);
-    }
-    if let Some(hw) = opt_f64(args, "hatch_width_px")? {
-        style.hatch_width_px = (hw as f32).clamp(0.5, 12.0);
-    }
-    if let Some(v) = args.get("hatch_color") {
-        style.hatch_color = parse_rgba_value(v, "hatch_color")?;
-    }
-    if let Some(sd) = opt_bool(args, "stroke_dashed")? {
-        style.stroke_dashed = sd;
-    }
-    if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
-        style.stroke_dash_speed_px_s = sp as f32;
-    }
-    apply_polygon_vis04_args(&mut style, args)?;
-    let mainland_only = style.mainland_only;
-    let min_island_ratio = style.min_island_ratio;
-    let stroke_dashed = style.stroke_dashed;
-    let stroke_dash_speed_px_s = style.stroke_dash_speed_px_s;
-    let hatch_enabled = style.hatch_enabled;
-    let hatch_angle_deg = style.hatch_angle_deg;
-    let hatch_spacing_px = style.hatch_spacing_px;
-    let hatch_width_px = style.hatch_width_px;
-    let hatch_color = style.hatch_color;
-    let poly_vis04_out = (
-        style.flag_code.clone(),
-        style.fill_image_path.clone(),
-        style.fill_image_opacity,
-        style.lift_px,
-        style.lift_side_color,
-        style.lift_shadow,
-    );
-    let draw_on_s = opt_draw_on(args)?;
-
     let layer_name = opt_str(args, "name")
         .map(String::from)
-        .or(feat.name)
+        .or_else(|| feat.name.clone())
         .unwrap_or_else(|| query.to_string());
+    let draw_on_s = opt_draw_on(args)?;
 
-    let scene = ensure_first_scene_mut(&mut project);
-    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
-    let mut layer = Layer::new(
-        layer_name.clone(),
-        out_s,
-        LayerKind::Polygon {
-            rings,
-            style,
-            draw_on_s,
-            bezier_nodes: Vec::new(),
-        },
-    );
-    layer.in_s = in_s;
-    apply_layer_fx(&mut layer, args)?;
-    let layer_id = layer.id.clone();
-    scene.layers.push(layer);
+    match feat.geometry {
+        GeoGeometry::LineString(points) => {
+            if points.len() < 2 {
+                return Err(format!("Boundary for '{query}' returned < 2 river points"));
+            }
+            let bbox = compute_rings_bbox(std::slice::from_ref(&points));
+            let point_count = points.len();
+            let mut rstyle = RouteStyle {
+                color: [72, 180, 255, 255],
+                width: 4.0,
+                arrow_head: false,
+                ..RouteStyle::default()
+            };
+            if let Some(v) = args.get("stroke") {
+                rstyle.color = parse_rgba_value(v, "stroke")?;
+            }
+            if let Some(w) = opt_f64(args, "stroke_width")? {
+                rstyle.width = (w as f32).max(0.5);
+            }
+            if let Some(g) = opt_f64(args, "glow")? {
+                rstyle.glow = g.max(0.0) as f32;
+            }
+            if let Some(sd) = opt_bool(args, "stroke_dashed")? {
+                rstyle.dashed = sd;
+            }
+            if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
+                rstyle.dash_speed_px_s = sp as f32;
+            }
+            let color = rstyle.color;
+            let width = rstyle.width;
+            let scene = ensure_first_scene_mut(&mut project);
+            let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+            let mut layer = Layer::new(
+                layer_name.clone(),
+                out_s,
+                LayerKind::Route {
+                    points,
+                    style: rstyle,
+                    draw_on_s,
+                    curved_arc: false,
+                    bezier_nodes: Vec::new(),
+                },
+            );
+            layer.in_s = in_s;
+            apply_layer_fx(&mut layer, args)?;
+            let layer_id = layer.id.clone();
+            scene.layers.push(layer);
 
-    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+            save_project_atomic(&path, &project)
+                .map_err(|e| format!("Failed to save project: {e}"))?;
 
-    Ok(json!({
-        "layer_id": layer_id,
-        "name": layer_name,
-        "ring_count": ring_count,
-        "point_count": point_count,
-        "bbox": bbox,
-        "mainland_only": mainland_only,
-        "min_island_ratio": min_island_ratio,
-        "stroke_dashed": stroke_dashed,
-        "stroke_dash_speed_px_s": stroke_dash_speed_px_s,
-        "hatch_enabled": hatch_enabled,
-        "hatch_angle_deg": hatch_angle_deg,
-        "hatch_spacing_px": hatch_spacing_px,
-        "hatch_width_px": hatch_width_px,
-        "hatch_color": hatch_color,
-        "flag_code": poly_vis04_out.0,
-        "fill_image_path": poly_vis04_out.1,
-        "fill_image_opacity": poly_vis04_out.2,
-        "lift_px": poly_vis04_out.3,
-        "lift_side_color": poly_vis04_out.4,
-        "lift_shadow": poly_vis04_out.5
-    }))
+            Ok(json!({
+                "kind": "route",
+                "layer_id": layer_id,
+                "name": layer_name,
+                "point_count": point_count,
+                "bbox": bbox,
+                "color": color,
+                "width": width,
+                "arrow_head": false
+            }))
+        }
+        GeoGeometry::Polygon(rings) => {
+            if rings.is_empty() {
+                return Err(format!("Boundary for '{query}' returned no rings"));
+            }
+
+            let bbox = compute_rings_bbox(&rings);
+            let ring_count = rings.len();
+            let point_count: usize = rings.iter().map(|r| r.len()).sum();
+
+            let is_water = tc_geo::search::is_water_query(query)
+                || feat
+                    .name
+                    .as_deref()
+                    .map(tc_geo::search::is_water_query)
+                    .unwrap_or(false);
+            let mut style = if is_water {
+                PolygonStyle {
+                    fill: [56, 152, 236, 95],
+                    stroke: [96, 192, 255, 255],
+                    ..PolygonStyle::default()
+                }
+            } else {
+                PolygonStyle::default()
+            };
+            if let Some(v) = args.get("fill") {
+                style.fill = parse_rgba_value(v, "fill")?;
+            }
+            if let Some(v) = args.get("stroke") {
+                style.stroke = parse_rgba_value(v, "stroke")?;
+            }
+            if let Some(w) = opt_f64(args, "stroke_width")? {
+                style.stroke_width = w.max(0.0) as f32;
+            }
+            if let Some(g) = opt_f64(args, "glow")? {
+                style.glow = g.max(0.0) as f32;
+            }
+            if let Some(d) = opt_f64(args, "dim_outside")? {
+                style.dim_outside = (d as f32).clamp(0.0, 1.0);
+            }
+            if let Some(m) = opt_bool(args, "mainland_only")? {
+                style.mainland_only = m;
+            }
+            if let Some(r) = opt_f64(args, "min_island_ratio")? {
+                style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
+            }
+            if let Some(he) = opt_bool(args, "hatch_enabled")? {
+                style.hatch_enabled = he;
+            }
+            if let Some(ha) = opt_f64(args, "hatch_angle_deg")? {
+                style.hatch_angle_deg = (ha as f32).clamp(0.0, 180.0);
+            }
+            if let Some(hs) = opt_f64(args, "hatch_spacing_px")? {
+                style.hatch_spacing_px = (hs as f32).clamp(4.0, 64.0);
+            }
+            if let Some(hw) = opt_f64(args, "hatch_width_px")? {
+                style.hatch_width_px = (hw as f32).clamp(0.5, 12.0);
+            }
+            if let Some(v) = args.get("hatch_color") {
+                style.hatch_color = parse_rgba_value(v, "hatch_color")?;
+            }
+            if let Some(sd) = opt_bool(args, "stroke_dashed")? {
+                style.stroke_dashed = sd;
+            }
+            if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
+                style.stroke_dash_speed_px_s = sp as f32;
+            }
+            apply_polygon_vis04_args(&mut style, args)?;
+            let mainland_only = style.mainland_only;
+            let min_island_ratio = style.min_island_ratio;
+            let stroke_dashed = style.stroke_dashed;
+            let stroke_dash_speed_px_s = style.stroke_dash_speed_px_s;
+            let hatch_enabled = style.hatch_enabled;
+            let hatch_angle_deg = style.hatch_angle_deg;
+            let hatch_spacing_px = style.hatch_spacing_px;
+            let hatch_width_px = style.hatch_width_px;
+            let hatch_color = style.hatch_color;
+            let poly_vis04_out = (
+                style.flag_code.clone(),
+                style.fill_image_path.clone(),
+                style.fill_image_opacity,
+                style.lift_px,
+                style.lift_side_color,
+                style.lift_shadow,
+            );
+
+            let scene = ensure_first_scene_mut(&mut project);
+            let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+            let mut layer = Layer::new(
+                layer_name.clone(),
+                out_s,
+                LayerKind::Polygon {
+                    rings,
+                    style,
+                    draw_on_s,
+                    bezier_nodes: Vec::new(),
+                },
+            );
+            layer.in_s = in_s;
+            apply_layer_fx(&mut layer, args)?;
+            let layer_id = layer.id.clone();
+            scene.layers.push(layer);
+
+            save_project_atomic(&path, &project)
+                .map_err(|e| format!("Failed to save project: {e}"))?;
+
+            Ok(json!({
+                "kind": "polygon",
+                "layer_id": layer_id,
+                "name": layer_name,
+                "ring_count": ring_count,
+                "point_count": point_count,
+                "bbox": bbox,
+                "mainland_only": mainland_only,
+                "min_island_ratio": min_island_ratio,
+                "stroke_dashed": stroke_dashed,
+                "stroke_dash_speed_px_s": stroke_dash_speed_px_s,
+                "hatch_enabled": hatch_enabled,
+                "hatch_angle_deg": hatch_angle_deg,
+                "hatch_spacing_px": hatch_spacing_px,
+                "hatch_width_px": hatch_width_px,
+                "hatch_color": hatch_color,
+                "flag_code": poly_vis04_out.0,
+                "fill_image_path": poly_vis04_out.1,
+                "fill_image_opacity": poly_vis04_out.2,
+                "lift_px": poly_vis04_out.3,
+                "lift_side_color": poly_vis04_out.4,
+                "lift_shadow": poly_vis04_out.5
+            }))
+        }
+        GeoGeometry::Point(_) => Err(format!(
+            "Boundary for '{query}' is a point, not a polygon or river line"
+        )),
+    }
 }
 
 fn tool_add_label_layer(args: &Value) -> Result<Value, String> {

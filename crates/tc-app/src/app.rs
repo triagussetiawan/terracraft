@@ -126,10 +126,10 @@ pub struct TerraCraftApp {
     pub renderer: SceneRenderer,
     pub preview_tex: Option<egui::TextureHandle>,
     pub export: ExportState,
-    pub pending_boundary: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
+    pub pending_boundary: Arc<Mutex<Option<(String, GeoGeometry, bool)>>>,
     pub boundary_status: Arc<Mutex<Option<String>>>,
     pub hover_preview_query: Option<String>,
-    pub hover_preview_rings: Arc<Mutex<Option<(String, Vec<Vec<[f64; 2]>>)>>>,
+    pub hover_preview_rings: Arc<Mutex<Option<(String, GeoGeometry)>>>,
     pub dragging_layer_idx: Option<usize>,
     pub dragging_layer_moved: bool,
     pub timeline_zoom: f32,
@@ -987,13 +987,13 @@ impl TerraCraftApp {
         // Fast non-blocking background lookup against local Natural Earth / disk cache
         self.rt.spawn(async move {
             if let Some(feat) = tc_geo::search::lookup_local_boundary_sync(&q_clone, &cache_dir) {
-                let rings = match feat.geometry {
-                    GeoGeometry::Polygon(r) => r,
-                    GeoGeometry::LineString(pts) => vec![pts],
-                    GeoGeometry::Point(_) => Vec::new(),
+                let valid = match &feat.geometry {
+                    GeoGeometry::Polygon(r) => !r.is_empty(),
+                    GeoGeometry::LineString(pts) => pts.len() >= 2,
+                    GeoGeometry::Point(_) => false,
                 };
-                if !rings.is_empty() {
-                    *slot.lock().unwrap() = Some((q_clone, rings));
+                if valid {
+                    *slot.lock().unwrap() = Some((q_clone, feat.geometry));
                     return;
                 }
             }
@@ -1056,13 +1056,20 @@ impl TerraCraftApp {
         self.rt.spawn(async move {
             match client.fetch_boundary_geojson(&trimmed).await {
                 Ok(Some(feat)) => {
-                    let rings = match feat.geometry {
-                        GeoGeometry::Polygon(r) => r,
-                        GeoGeometry::LineString(pts) => vec![pts],
-                        GeoGeometry::Point(_) => Vec::new(),
+                    let valid = match &feat.geometry {
+                        GeoGeometry::Polygon(r) => !r.is_empty(),
+                        GeoGeometry::LineString(pts) => pts.len() >= 2,
+                        GeoGeometry::Point(_) => false,
                     };
-                    if !rings.is_empty() {
-                        *pending.lock().unwrap() = Some((feat.name.unwrap_or(trimmed), rings));
+                    if valid {
+                        let is_water = tc_geo::search::is_water_query(&trimmed)
+                            || feat
+                                .name
+                                .as_deref()
+                                .map(tc_geo::search::is_water_query)
+                                .unwrap_or(false);
+                        *pending.lock().unwrap() =
+                            Some((feat.name.unwrap_or(trimmed), feat.geometry, is_water));
                     } else {
                         *bstatus.lock().unwrap() = Some(format!("No border polygon for '{trimmed}'"));
                     }
@@ -1355,21 +1362,48 @@ impl eframe::App for TerraCraftApp {
 
         // Absorb completed async boundary fetches
         let boundary = self.pending_boundary.lock().unwrap().take();
-        if let Some((name, rings)) = boundary {
-            let prev = self.project.clone();
-            let dur = self.active_scene().duration_s;
-            self.active_scene_mut().layers.push(Layer::new(
-                name.clone(),
-                dur,
-                LayerKind::Polygon {
-                    rings,
-                    style: PolygonStyle::default(),
+        if let Some((name, geom, is_water)) = boundary {
+            let kind_opt = match geom {
+                GeoGeometry::Polygon(rings) => {
+                    let style = if is_water {
+                        PolygonStyle {
+                            fill: [56, 152, 236, 95],
+                            stroke: [96, 192, 255, 255],
+                            ..PolygonStyle::default()
+                        }
+                    } else {
+                        PolygonStyle::default()
+                    };
+                    Some(LayerKind::Polygon {
+                        rings,
+                        style,
+                        draw_on_s: None,
+                        bezier_nodes: Vec::new(),
+                    })
+                }
+                GeoGeometry::LineString(points) => Some(LayerKind::Route {
+                    points,
+                    style: RouteStyle {
+                        color: [72, 180, 255, 255],
+                        width: 4.0,
+                        arrow_head: false,
+                        ..RouteStyle::default()
+                    },
                     draw_on_s: None,
+                    curved_arc: false,
                     bezier_nodes: Vec::new(),
-                },
-            ));
-            self.record_snapshot(prev);
-            self.status_msg = format!("Highlighted '{name}'");
+                }),
+                GeoGeometry::Point(_) => None,
+            };
+            if let Some(kind) = kind_opt {
+                let prev = self.project.clone();
+                let dur = self.active_scene().duration_s;
+                self.active_scene_mut()
+                    .layers
+                    .push(Layer::new(name.clone(), dur, kind));
+                self.record_snapshot(prev);
+                self.status_msg = format!("Highlighted '{name}'");
+            }
         }
         if let Some(msg) = self.boundary_status.lock().unwrap().take() {
             self.status_msg = msg;
@@ -2098,13 +2132,11 @@ impl eframe::App for TerraCraftApp {
             let basemap = basemap_by_id(&self.project.settings.basemap_id);
             let scene_idx = self.active_scene_idx.min(self.project.scenes.len().saturating_sub(1));
             let mut preview_scene_opt: Option<Scene> = None;
-            if let Some((pq, prings)) = self.hover_preview_rings.lock().unwrap().as_ref() {
+            if let Some((pq, pgeom)) = self.hover_preview_rings.lock().unwrap().as_ref() {
                 if self.hover_preview_query.as_deref() == Some(pq.as_str()) {
                     let mut cloned = self.project.scenes[scene_idx].clone();
-                    cloned.layers.push(Layer::new(
-                        "__hover_preview__",
-                        cloned.duration_s.max(1000.0),
-                        LayerKind::Polygon {
+                    let kind = match pgeom {
+                        GeoGeometry::Polygon(prings) => LayerKind::Polygon {
                             rings: prings.clone(),
                             style: PolygonStyle {
                                 fill: [80, 215, 255, 65],
@@ -2119,6 +2151,30 @@ impl eframe::App for TerraCraftApp {
                             draw_on_s: None,
                             bezier_nodes: Vec::new(),
                         },
+                        GeoGeometry::LineString(pts) => LayerKind::Route {
+                            points: pts.clone(),
+                            style: RouteStyle {
+                                color: [110, 235, 255, 240],
+                                width: 4.0,
+                                arrow_head: false,
+                                glow: 6.0,
+                                ..RouteStyle::default()
+                            },
+                            draw_on_s: None,
+                            curved_arc: false,
+                            bezier_nodes: Vec::new(),
+                        },
+                        GeoGeometry::Point(_) => LayerKind::Polygon {
+                            rings: Vec::new(),
+                            style: PolygonStyle::default(),
+                            draw_on_s: None,
+                            bezier_nodes: Vec::new(),
+                        },
+                    };
+                    cloned.layers.push(Layer::new(
+                        "__hover_preview__",
+                        cloned.duration_s.max(1000.0),
+                        kind,
                     ));
                     preview_scene_opt = Some(cloned);
                 }

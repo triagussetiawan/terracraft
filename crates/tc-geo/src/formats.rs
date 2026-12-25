@@ -41,6 +41,102 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
+pub fn merge_or_longest_linestring(lines: Vec<Vec<[f64; 2]>>) -> Vec<[f64; 2]> {
+    const ENDPOINT_EPS: f64 = 1e-4;
+
+    let dist = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let line_len = |pts: &[[f64; 2]]| -> f64 {
+        pts.windows(2).map(|w| dist(w[0], w[1])).sum()
+    };
+
+    let mut remaining: Vec<Vec<[f64; 2]>> =
+        lines.into_iter().filter(|l| l.len() >= 2).collect();
+    if remaining.is_empty() {
+        return Vec::new();
+    }
+    if remaining.len() == 1 {
+        return remaining.pop().unwrap();
+    }
+
+    let mut chains: Vec<Vec<[f64; 2]>> = Vec::new();
+    while !remaining.is_empty() {
+        // Seed each chain with the longest remaining segment for deterministic mainstem growth
+        let seed_idx = remaining
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| {
+                line_len(a)
+                    .partial_cmp(&line_len(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let mut chain = remaining.swap_remove(seed_idx);
+
+        loop {
+            let Some(&c_start) = chain.first() else { break };
+            let Some(&c_end) = chain.last() else { break };
+
+            // Pick the longest remaining segment that touches either end of `chain`
+            let mut best: Option<(usize, u8, f64)> = None;
+            for (i, seg) in remaining.iter().enumerate() {
+                let s_start = seg[0];
+                let s_end = seg[seg.len() - 1];
+                let mode = if dist(c_end, s_start) <= ENDPOINT_EPS {
+                    Some(0u8) // append as-is
+                } else if dist(c_end, s_end) <= ENDPOINT_EPS {
+                    Some(1u8) // reverse and append
+                } else if dist(c_start, s_end) <= ENDPOINT_EPS {
+                    Some(2u8) // prepend as-is
+                } else if dist(c_start, s_start) <= ENDPOINT_EPS {
+                    Some(3u8) // reverse and prepend
+                } else {
+                    None
+                };
+                if let Some(m) = mode {
+                    let len = line_len(seg);
+                    if best.map(|(_, _, bl)| len > bl).unwrap_or(true) {
+                        best = Some((i, m, len));
+                    }
+                }
+            }
+
+            let Some((idx, mode, _)) = best else { break };
+            let mut seg = remaining.swap_remove(idx);
+            match mode {
+                0 => chain.extend_from_slice(&seg[1..]),
+                1 => {
+                    seg.reverse();
+                    chain.extend_from_slice(&seg[1..]);
+                }
+                2 => {
+                    let mut prefix = seg[..seg.len() - 1].to_vec();
+                    prefix.extend_from_slice(&chain);
+                    chain = prefix;
+                }
+                _ => {
+                    seg.reverse();
+                    let mut prefix = seg[..seg.len() - 1].to_vec();
+                    prefix.extend_from_slice(&chain);
+                    chain = prefix;
+                }
+            }
+        }
+
+        chains.push(chain);
+    }
+
+    chains
+        .into_iter()
+        .max_by(|a, b| {
+            line_len(a)
+                .partial_cmp(&line_len(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.len().cmp(&b.len()))
+        })
+        .unwrap_or_default()
+}
+
 pub fn import_geo_file(path: &Path) -> Result<ImportResult, GeoError> {
     let ext = path
         .extension()

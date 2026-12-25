@@ -1,13 +1,382 @@
-use crate::formats::{parse_geojson_geometry, GeoError, GeoFeature, ImportResult};
+use crate::formats::{
+    merge_or_longest_linestring, parse_geojson_geometry, GeoError, GeoFeature, GeoGeometry,
+    ImportResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 pub const USER_AGENT: &str = "TerraCraft/0.1 (local desktop map studio)";
+pub const NATURAL_EARTH_BASE_URL: &str =
+    "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson";
+
+const NE_ADMIN_FILES: &[(&str, &[&str])] = &[
+    (
+        "ne_10m_admin_0_countries.geojson",
+        &[
+            "NAME",
+            "NAME_EN",
+            "ADMIN",
+            "SOVEREIGNT",
+            "NAME_LONG",
+            "FORMAL_EN",
+            "BRK_NAME",
+            "ISO_A3",
+            "ISO_A2",
+        ],
+    ),
+    (
+        "ne_10m_admin_1_states_provinces.geojson",
+        &["name", "name_en", "gn_name", "woe_name", "NAME", "NAME_EN"],
+    ),
+];
+
+const NE_PHYSICAL_MARINE: (&str, &[&str]) = (
+    "ne_10m_geography_marine_polys.geojson",
+    &["name", "name_en", "name_id", "namealt", "NAME", "NAME_EN"],
+);
+const NE_PHYSICAL_LAKES: (&str, &[&str]) = (
+    "ne_10m_lakes.geojson",
+    &["name", "name_en", "name_id", "name_alt", "NAME", "NAME_EN"],
+);
+const NE_PHYSICAL_RIVERS: (&str, &[&str]) = (
+    "ne_10m_rivers_lake_centerlines.geojson",
+    &["name", "name_en", "name_id", "name_alt", "NAME", "NAME_EN"],
+);
+const NE_PHYSICAL_REGIONS: (&str, &[&str]) = (
+    "ne_10m_geography_regions_polys.geojson",
+    &["name", "name_en", "name_id", "NAME", "NAME_EN"],
+);
+
+const WATER_KEYWORDS: &[&str] = &[
+    "sea", "ocean", "strait", "gulf", "bay", "channel", "lake", "river", "lagoon", "fjord",
+    "sound", "bight", "estuary", "canal", "laut", "samudra", "samudera", "selat", "teluk",
+    "danau", "sungai", "kali", "waduk", "situ", "rawa", "muara", "terusan", "kanal",
+];
+
+const RIVER_KEYWORDS: &[&str] = &["river", "sungai", "kali"];
+const LAKE_KEYWORDS: &[&str] = &["lake", "danau", "waduk", "situ"];
+const MARINE_KEYWORDS: &[&str] = &[
+    "sea", "ocean", "strait", "gulf", "bay", "channel", "lagoon", "fjord", "sound", "bight",
+    "estuary", "canal", "laut", "samudra", "samudera", "selat", "teluk", "terusan", "kanal",
+];
+const REGION_KEYWORDS: &[&str] = &[
+    "mountain",
+    "mountains",
+    "range",
+    "alps",
+    "himalaya",
+    "himalayas",
+    "andes",
+    "rockies",
+    "desert",
+    "sahara",
+    "gobi",
+    "kalahari",
+    "plateau",
+    "basin",
+    "plain",
+    "plains",
+    "steppe",
+    "tundra",
+    "valley",
+    "canyon",
+    "peninsula",
+    "gunung",
+    "pegunungan",
+    "gurun",
+    "dataran",
+    "lembah",
+    "semenanjung",
+];
+
+fn query_words(q: &str) -> Vec<String> {
+    q.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+pub fn is_water_query(q: &str) -> bool {
+    let words = query_words(q);
+    words.iter().any(|w| WATER_KEYWORDS.contains(&w.as_str()))
+}
+
+fn is_physical_region_query(q: &str) -> bool {
+    let words = query_words(q);
+    words.iter().any(|w| REGION_KEYWORDS.contains(&w.as_str()))
+}
+
+fn is_physical_query(q: &str) -> bool {
+    is_water_query(q) || is_physical_region_query(q)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn translate_river_token(name: &str) -> Option<&'static str> {
+    match name {
+        "nil" => Some("nile"),
+        "gangga" => Some("ganges"),
+        "efrat" => Some("euphrates"),
+        "yordan" => Some("jordan"),
+        "rhein" => Some("rhine"),
+        "donau" => Some("danube"),
+        "seine" => Some("seine"),
+        "thames" => Some("thames"),
+        "kuning" => Some("yellow"),
+        _ => None,
+    }
+}
+
+pub fn normalize_physical_query(q: &str) -> Vec<String> {
+    let head = q.split(',').next().unwrap_or(q).trim();
+    let norm = collapse_whitespace(&head.to_ascii_lowercase());
+    if norm.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |s: &str| {
+        let cleaned = collapse_whitespace(&s.trim().to_ascii_lowercase());
+        if !cleaned.is_empty() && !out.iter().any(|e| e == &cleaned) {
+            out.push(cleaned);
+        }
+    };
+
+    push_unique(&norm);
+
+    let aliases: &[(&str, &[&str])] = &[
+        ("selat malaka", &["strait of malacca", "malacca strait"]),
+        ("laut jawa", &["java sea"]),
+        ("laut cina selatan", &["south china sea"]),
+        ("laut tiongkok selatan", &["south china sea"]),
+        ("laut cina timur", &["east china sea"]),
+        ("laut sulawesi", &["celebes sea"]),
+        ("laut banda", &["banda sea"]),
+        ("laut flores", &["flores sea"]),
+        ("laut maluku", &["molucca sea"]),
+        ("laut arafuru", &["arafura sea"]),
+        ("laut arafura", &["arafura sea"]),
+        ("laut timor", &["timor sea"]),
+        ("laut natuna", &["natuna sea"]),
+        ("laut bali", &["bali sea"]),
+        ("laut sawu", &["savu sea"]),
+        ("laut seram", &["ceram sea"]),
+        ("laut halmahera", &["halmahera sea"]),
+        ("laut merah", &["red sea"]),
+        ("laut hitam", &["black sea"]),
+        ("laut kaspia", &["caspian sea"]),
+        ("laut mediterania", &["mediterranean sea"]),
+        ("laut tengah", &["mediterranean sea"]),
+        ("laut karibia", &["caribbean sea"]),
+        ("laut arab", &["arabian sea"]),
+        ("laut kuning", &["yellow sea"]),
+        ("laut jepang", &["sea of japan"]),
+        ("laut utara", &["north sea"]),
+        ("laut baltik", &["baltic sea"]),
+        ("samudra hindia", &["indian ocean"]),
+        ("samudera hindia", &["indian ocean"]),
+        ("samudra pasifik", &["pacific ocean"]),
+        ("samudera pasifik", &["pacific ocean"]),
+        ("samudra atlantik", &["atlantic ocean"]),
+        ("samudera atlantik", &["atlantic ocean"]),
+        ("samudra arktik", &["arctic ocean"]),
+        ("samudera arktik", &["arctic ocean"]),
+        ("samudra selatan", &["southern ocean"]),
+        ("samudera selatan", &["southern ocean"]),
+        ("selat sunda", &["sunda strait"]),
+        ("selat makassar", &["makassar strait"]),
+        ("selat lombok", &["lombok strait"]),
+        ("selat bali", &["bali strait"]),
+        ("selat karimata", &["karimata strait"]),
+        ("selat gibraltar", &["strait of gibraltar"]),
+        ("selat hormuz", &["strait of hormuz"]),
+        ("selat bering", &["bering strait"]),
+        ("selat inggris", &["english channel"]),
+        ("selat singapura", &["singapore strait"]),
+        ("teluk benggala", &["bay of bengal"]),
+        ("teluk persia", &["persian gulf"]),
+        ("teluk meksiko", &["gulf of mexico"]),
+        ("teluk aden", &["gulf of aden"]),
+        ("teluk oman", &["gulf of oman"]),
+        ("teluk tomini", &["gulf of tomini"]),
+        ("teluk bone", &["gulf of bone"]),
+        ("teluk thailand", &["gulf of thailand"]),
+        ("teluk cenderawasih", &["cenderawasih bay"]),
+        ("sungai nil", &["nile", "nile river"]),
+        ("sungai amazon", &["amazon", "amazon river"]),
+        ("sungai mekong", &["mekong", "mekong river"]),
+        ("sungai gangga", &["ganges", "ganges river"]),
+        ("sungai efrat", &["euphrates"]),
+        ("sungai tigris", &["tigris"]),
+        ("sungai yangtze", &["yangtze"]),
+        ("sungai kapuas", &["kapuas"]),
+        ("sungai mahakam", &["mahakam"]),
+        ("sungai musi", &["musi"]),
+        ("sungai bengawan solo", &["solo"]),
+        ("sungai brantas", &["brantas"]),
+        ("danau toba", &["toba", "lake toba"]),
+        ("pegunungan himalaya", &["himalayas", "himalaya"]),
+        ("pegunungan alpen", &["alps"]),
+        ("pegunungan andes", &["andes"]),
+        ("gurun sahara", &["sahara"]),
+        ("gurun gobi", &["gobi"]),
+    ];
+
+    for (k, vals) in aliases {
+        if norm == *k {
+            for v in *vals {
+                push_unique(v);
+            }
+        }
+    }
+
+    if let Some(rest) = norm.strip_prefix("selat ") {
+        push_unique(&format!("strait of {rest}"));
+        push_unique(&format!("{rest} strait"));
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("laut ") {
+        push_unique(&format!("{rest} sea"));
+        push_unique(&format!("sea of {rest}"));
+        push_unique(rest);
+    }
+    if let Some(rest) = norm
+        .strip_prefix("samudra ")
+        .or_else(|| norm.strip_prefix("samudera "))
+    {
+        push_unique(&format!("{rest} ocean"));
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("teluk ") {
+        push_unique(&format!("gulf of {rest}"));
+        push_unique(&format!("bay of {rest}"));
+        push_unique(&format!("{rest} bay"));
+        push_unique(&format!("{rest} gulf"));
+    }
+    if let Some(rest) = norm.strip_prefix("sungai ") {
+        if let Some(en) = translate_river_token(rest) {
+            push_unique(en);
+            push_unique(&format!("{en} river"));
+        }
+        push_unique(rest);
+        push_unique(&format!("{rest} river"));
+    }
+    if let Some(rest) = norm.strip_suffix(" river") {
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("river ") {
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("danau ") {
+        push_unique(rest);
+        push_unique(&format!("lake {rest}"));
+    }
+    if let Some(rest) = norm.strip_prefix("lake ") {
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_suffix(" lake") {
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("pegunungan ") {
+        push_unique(rest);
+        push_unique(&format!("{rest} mountains"));
+    }
+    if let Some(rest) = norm.strip_prefix("gurun ") {
+        push_unique(rest);
+        push_unique(&format!("{rest} desert"));
+    }
+    if let Some(rest) = norm.strip_suffix(" strait") {
+        push_unique(&format!("strait of {rest}"));
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_prefix("strait of ") {
+        push_unique(&format!("{rest} strait"));
+        push_unique(rest);
+    }
+    if let Some(rest) = norm.strip_suffix(" sea") {
+        push_unique(&format!("sea of {rest}"));
+    }
+    if let Some(rest) = norm.strip_prefix("sea of ") {
+        push_unique(&format!("{rest} sea"));
+    }
+    if let Some(rest) = norm.strip_suffix(" gulf") {
+        push_unique(&format!("gulf of {rest}"));
+    }
+    if let Some(rest) = norm.strip_prefix("gulf of ") {
+        push_unique(&format!("{rest} gulf"));
+    }
+    if let Some(rest) = norm.strip_suffix(" bay") {
+        push_unique(&format!("bay of {rest}"));
+    }
+    if let Some(rest) = norm.strip_prefix("bay of ") {
+        push_unique(&format!("{rest} bay"));
+    }
+
+    out
+}
+
+fn physical_files_for_query(q: &str) -> Vec<&'static (&'static str, &'static [&'static str])> {
+    let words = query_words(q);
+    if words.iter().any(|w| RIVER_KEYWORDS.contains(&w.as_str())) {
+        vec![
+            &NE_PHYSICAL_RIVERS,
+            &NE_PHYSICAL_LAKES,
+            &NE_PHYSICAL_MARINE,
+            &NE_PHYSICAL_REGIONS,
+        ]
+    } else if words.iter().any(|w| LAKE_KEYWORDS.contains(&w.as_str())) {
+        vec![
+            &NE_PHYSICAL_LAKES,
+            &NE_PHYSICAL_MARINE,
+            &NE_PHYSICAL_RIVERS,
+            &NE_PHYSICAL_REGIONS,
+        ]
+    } else if words.iter().any(|w| MARINE_KEYWORDS.contains(&w.as_str())) {
+        vec![
+            &NE_PHYSICAL_MARINE,
+            &NE_PHYSICAL_LAKES,
+            &NE_PHYSICAL_RIVERS,
+            &NE_PHYSICAL_REGIONS,
+        ]
+    } else if words.iter().any(|w| REGION_KEYWORDS.contains(&w.as_str())) {
+        vec![
+            &NE_PHYSICAL_REGIONS,
+            &NE_PHYSICAL_MARINE,
+            &NE_PHYSICAL_LAKES,
+            &NE_PHYSICAL_RIVERS,
+        ]
+    } else {
+        vec![
+            &NE_PHYSICAL_MARINE,
+            &NE_PHYSICAL_LAKES,
+            &NE_PHYSICAL_RIVERS,
+            &NE_PHYSICAL_REGIONS,
+        ]
+    }
+}
+
+fn primary_physical_files_for_query(q: &str) -> Vec<&'static str> {
+    let words = query_words(q);
+    if words.iter().any(|w| RIVER_KEYWORDS.contains(&w.as_str())) {
+        vec![NE_PHYSICAL_RIVERS.0]
+    } else if words.iter().any(|w| LAKE_KEYWORDS.contains(&w.as_str())) {
+        vec![NE_PHYSICAL_LAKES.0, NE_PHYSICAL_MARINE.0]
+    } else if words.iter().any(|w| MARINE_KEYWORDS.contains(&w.as_str())) {
+        vec![NE_PHYSICAL_MARINE.0, NE_PHYSICAL_LAKES.0]
+    } else if words.iter().any(|w| REGION_KEYWORDS.contains(&w.as_str())) {
+        vec![NE_PHYSICAL_REGIONS.0]
+    } else {
+        Vec::new()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
@@ -312,20 +681,27 @@ impl SearchClient {
             }
         }
 
-        // 1. Primary source: Natural Earth 10m local GeoJSON (exact physical coastline, zero maritime water padding!)
+        // 1. Primary source: Natural Earth 10m local GeoJSON (admin_0/admin_1 + already-cached physical datasets)
         if let Some(ne_feat) = find_natural_earth_boundary(short_name, &self.cache_dir) {
-            if let Some(parent) = cache_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            if let Ok(bytes) = serde_json::to_vec(&ne_feat) {
-                let _ = fs::write(&cache_path, bytes);
-            }
+            self.write_boundary_cache(&cache_path, &ne_feat);
             return Ok(Some(ne_feat));
         }
 
-        // 2. Fallback: OpenStreetMap Nominatim (for small cities, islands, seas, straits, etc.)
+        // 2. For water/physical queries, lazily download the matching Natural Earth physical GeoJSON once
+        if is_physical_query(short_name) {
+            for filename in primary_physical_files_for_query(short_name) {
+                if self.ensure_physical_file(filename).await.is_ok() {
+                    if let Some(ne_feat) = find_natural_earth_boundary(short_name, &self.cache_dir) {
+                        self.write_boundary_cache(&cache_path, &ne_feat);
+                        return Ok(Some(ne_feat));
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback: OpenStreetMap Nominatim (for small cities, islands, local rivers, etc.)
         self.nominatim_limiter.acquire().await;
-        let text = self
+        let nom_resp = self
             .http
             .get("https://nominatim.openstreetmap.org/search")
             .query(&[
@@ -336,40 +712,107 @@ impl SearchClient {
                 ("limit", "3"),
             ])
             .send()
+            .await;
+
+        let mut last_err: Option<GeoError> = None;
+        match nom_resp.and_then(|r| r.error_for_status()) {
+            Ok(resp) => match resp.text().await {
+                Ok(text) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        if let Some(items) = val.as_array() {
+                            for item in items {
+                                if let Some(geom) = item.get("geojson") {
+                                    let gtype =
+                                        geom.get("type").and_then(Value::as_str).unwrap_or("");
+                                    if matches!(
+                                        gtype,
+                                        "Polygon" | "MultiPolygon" | "LineString" | "MultiLineString"
+                                    ) {
+                                        let name = item
+                                            .get("display_name")
+                                            .and_then(Value::as_str)
+                                            .map(|s| {
+                                                s.split(',').next().unwrap_or(s).trim().to_string()
+                                            });
+                                        if let Some(feat) = merge_and_simplify_geojson(
+                                            geom, name, 0.015, 0.04, 6_000,
+                                        ) {
+                                            self.write_boundary_cache(&cache_path, &feat);
+                                            return Ok(Some(feat));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(e) => last_err = Some(GeoError::Http(e.to_string())),
+            },
+            Err(e) => last_err = Some(GeoError::Http(e.to_string())),
+        }
+
+        // 4. Last fallback: lazily download remaining Natural Earth physical datasets when Nominatim lacks a boundary
+        for (filename, _) in physical_files_for_query(short_name) {
+            if self.ensure_physical_file(filename).await.is_ok() {
+                if let Some(ne_feat) = find_natural_earth_boundary(short_name, &self.cache_dir) {
+                    self.write_boundary_cache(&cache_path, &ne_feat);
+                    return Ok(Some(ne_feat));
+                }
+            }
+        }
+
+        if let Some(err) = last_err {
+            Err(err)
+        } else {
+            Ok(None)
+        }
+    }
+
+    async fn ensure_physical_file(&self, filename: &str) -> Result<PathBuf, GeoError> {
+        let dir = self.cache_dir.join("natural_earth");
+        let dest = dir.join(filename);
+        if dest.exists() && fs::metadata(&dest).map(|m| m.len() > 0).unwrap_or(false) {
+            return Ok(dest);
+        }
+        fs::create_dir_all(&dir)?;
+
+        let url = format!("{NATURAL_EARTH_BASE_URL}/{filename}");
+        let bytes = self
+            .http
+            .get(&url)
+            .timeout(Duration::from_secs(60))
+            .send()
             .await
             .map_err(|e| GeoError::Http(e.to_string()))?
             .error_for_status()
             .map_err(|e| GeoError::Http(e.to_string()))?
-            .text()
+            .bytes()
             .await
             .map_err(|e| GeoError::Http(e.to_string()))?;
 
-        let val: Value = serde_json::from_str(&text)?;
-        let Some(items) = val.as_array() else {
-            return Ok(None);
-        };
-        for item in items {
-            if let Some(geom) = item.get("geojson") {
-                let gtype = geom.get("type").and_then(Value::as_str).unwrap_or("");
-                if gtype == "Polygon" || gtype == "MultiPolygon" || gtype == "LineString" {
-                    let name = item
-                        .get("display_name")
-                        .and_then(Value::as_str)
-                        .map(|s| s.split(',').next().unwrap_or(s).trim().to_string());
-                    let merged = merge_and_simplify_geojson(geom, name, 0.015, 0.04, 6_000);
-                    if let Some(feat) = merged {
-                        if let Some(parent) = cache_path.parent() {
-                            let _ = fs::create_dir_all(parent);
-                        }
-                        if let Ok(bytes) = serde_json::to_vec(&feat) {
-                            let _ = fs::write(&cache_path, bytes);
-                        }
-                        return Ok(Some(feat));
-                    }
-                }
-            }
+        let tmp = dir.join(format!("{filename}.{}.tmp", std::process::id()));
+        if let Err(e) = fs::write(&tmp, &bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(GeoError::Io(e));
         }
-        Ok(None)
+        if let Err(e) = fs::rename(&tmp, &dest) {
+            if dest.exists() {
+                let _ = fs::remove_file(&tmp);
+                return Ok(dest);
+            }
+            let _ = fs::remove_file(&tmp);
+            return Err(GeoError::Io(e));
+        }
+        Ok(dest)
+    }
+
+    fn write_boundary_cache(&self, cache_path: &Path, feat: &GeoFeature) {
+        if let Some(parent) = cache_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(feat) {
+            let _ = fs::write(cache_path, bytes);
+        }
     }
 
     fn cache_file(&self, bucket: &str, query: &str) -> PathBuf {
@@ -434,7 +877,159 @@ pub fn lookup_local_boundary_sync(query: &str, cache_dir: &std::path::Path) -> O
     Some(feat)
 }
 
-fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Option<GeoFeature> {
+fn prop_matches_exact(props: &Value, keys: &[&str], needle: &str) -> bool {
+    keys.iter().any(|k| {
+        props
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.split([';', '|'])
+                    .any(|part| part.trim().eq_ignore_ascii_case(needle))
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn prop_contains_needle(props: &Value, keys: &[&str], needle: &str) -> bool {
+    keys.iter().any(|k| {
+        props
+            .get(*k)
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase().contains(needle))
+            .unwrap_or(false)
+    })
+}
+
+fn feature_display_name(feat: &Value, fallback: &str) -> Option<String> {
+    feat.get("properties")
+        .and_then(|p| {
+            p.get("NAME_EN")
+                .or_else(|| p.get("NAME"))
+                .or_else(|| p.get("name_en"))
+                .or_else(|| p.get("name"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| Some(fallback.to_string()))
+}
+
+fn extract_matching_feature_boundary(
+    features: &[Value],
+    matched: &Value,
+    keys: &[&str],
+    is_river_dataset: bool,
+    fallback_name: &str,
+) -> Option<GeoFeature> {
+    let display = feature_display_name(matched, fallback_name);
+    if is_river_dataset {
+        let target_name = display.as_deref().unwrap_or(fallback_name);
+        let mut all_lines: Vec<Vec<[f64; 2]>> = Vec::new();
+        let mut used_any = false;
+        for feat in features {
+            let same = feat
+                .get("properties")
+                .map(|p| prop_matches_exact(p, keys, target_name))
+                .unwrap_or(false);
+            if !same {
+                continue;
+            }
+            if let Some(geom) = feat.get("geometry") {
+                let mut parsed = ImportResult::default();
+                parse_geojson_geometry(geom, None, 0, &mut parsed);
+                for item in parsed.features {
+                    if let GeoGeometry::LineString(pts) = item.geometry {
+                        if pts.len() >= 2 {
+                            all_lines.push(pts);
+                            used_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if used_any {
+            let mainstem = merge_or_longest_linestring(all_lines);
+            if mainstem.len() >= 2 {
+                let simp = crate::simplify::simplify_polyline(&mainstem, 0.008);
+                if simp.len() >= 2 {
+                    return Some(GeoFeature {
+                        name: display,
+                        geometry: GeoGeometry::LineString(simp),
+                    });
+                }
+            }
+        }
+    }
+
+    let geom = matched.get("geometry")?;
+    merge_and_simplify_geojson(geom, display, 0.008, 0.02, 8_000)
+}
+
+fn load_ne_features(path: &Path) -> Option<Vec<Value>> {
+    let content = fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&content).ok()?;
+    val.get("features").and_then(Value::as_array).cloned()
+}
+
+fn match_ne_features<'a>(
+    features: &'a [Value],
+    keys: &[&str],
+    candidates: &[String],
+    allow_fuzzy: bool,
+) -> Option<&'a Value> {
+    // Pass 1: exact match on any recognized name/code key
+    for cand in candidates {
+        if let Some(feat) = features.iter().find(|feat| {
+            feat.get("properties")
+                .map(|p| prop_matches_exact(p, keys, cand))
+                .unwrap_or(false)
+        }) {
+            return Some(feat);
+        }
+    }
+
+    if !allow_fuzzy {
+        return None;
+    }
+
+    // Pass 2: NE name contains query (e.g. "united states" -> "United States of America")
+    for cand in candidates {
+        if cand.len() < 4 {
+            continue;
+        }
+        if let Some(feat) = features.iter().find(|feat| {
+            feat.get("properties")
+                .map(|p| prop_contains_needle(p, keys, cand))
+                .unwrap_or(false)
+        }) {
+            return Some(feat);
+        }
+    }
+
+    // Pass 3: query contains NE name (e.g. "Republik Indonesia" -> "Indonesia")
+    let mut best: Option<(&Value, usize)> = None;
+    for cand in candidates {
+        for feat in features {
+            let Some(props) = feat.get("properties") else {
+                continue;
+            };
+            for k in keys {
+                if let Some(s) = props.get(*k).and_then(Value::as_str) {
+                    let low = s.trim().to_ascii_lowercase();
+                    if low.len() >= 4 && cand.contains(&low) {
+                        if best.map(|(_, len)| low.len() > len).unwrap_or(true) {
+                            best = Some((feat, low.len()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+pub fn find_natural_earth_boundary(query: &str, cache_dir: &Path) -> Option<GeoFeature> {
     let q = query.trim().to_ascii_lowercase();
     if q.is_empty() {
         return None;
@@ -445,103 +1040,67 @@ fn find_natural_earth_boundary(query: &str, cache_dir: &std::path::Path) -> Opti
         PathBuf::from("../map-animation-demo/cache"),
         PathBuf::from("../../../map-animation-demo/cache"),
     ];
-    let files = [
-        ("ne_10m_admin_0_countries.geojson", &["NAME", "NAME_EN", "ADMIN", "SOVEREIGNT", "NAME_LONG", "FORMAL_EN", "BRK_NAME", "ISO_A3", "ISO_A2"][..]),
-        ("ne_10m_admin_1_states_provinces.geojson", &["name", "name_en", "gn_name", "woe_name", "NAME", "NAME_EN"][..]),
-    ];
-
-    for (filename, keys) in files {
-        let Some(path) = search_dirs
+    let resolve_path = |filename: &str| {
+        search_dirs
             .iter()
             .map(|d| d.join(filename))
             .find(|p| p.exists())
-        else {
+    };
+    let raw_candidates = [q.clone()];
+    let phys_query = is_physical_query(&q);
+
+    // 1. Instant offline priority for admin_0/admin_1 countries & provinces
+    for (filename, keys) in NE_ADMIN_FILES {
+        let Some(path) = resolve_path(filename) else {
             continue;
         };
-        let Ok(content) = fs::read_to_string(&path) else {
+        let Some(features) = load_ne_features(&path) else {
             continue;
         };
-        let Ok(val) = serde_json::from_str::<Value>(&content) else {
-            continue;
-        };
-        let Some(features) = val.get("features").and_then(Value::as_array) else {
-            continue;
-        };
-
-        // Pass 1: exact match on any recognized name/code key
-        let matched = features.iter().find(|feat| {
-            let Some(props) = feat.get("properties") else {
-                return false;
-            };
-            keys.iter().any(|k| {
-                props
-                    .get(*k)
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().eq_ignore_ascii_case(&q))
-                    .unwrap_or(false)
-            })
-        });
-
-        // Pass 2: NE name contains query (e.g. "united states" -> "United States of America")
-        let matched = matched.or_else(|| {
-            if q.len() < 4 {
-                return None;
-            }
-            features.iter().find(|feat| {
-                let Some(props) = feat.get("properties") else {
-                    return false;
-                };
-                keys.iter().any(|k| {
-                    props
-                        .get(*k)
-                        .and_then(Value::as_str)
-                        .map(|s| s.trim().to_ascii_lowercase().contains(&q))
-                        .unwrap_or(false)
-                })
-            })
-        });
-
-        // Pass 3: query contains NE name (e.g. "Brunei Darussalam / بروني" -> "Brunei",
-        // "België / Belgique / Belgium" -> "Belgium", "Republik Indonesia" -> "Indonesia")
-        let matched = matched.or_else(|| {
-            let mut best: Option<(&Value, usize)> = None;
-            for feat in features {
-                let Some(props) = feat.get("properties") else {
-                    continue;
-                };
-                for k in keys {
-                    if let Some(s) = props.get(*k).and_then(Value::as_str) {
-                        let low = s.trim().to_ascii_lowercase();
-                        if low.len() >= 4 && q.contains(&low) {
-                            if best.map(|(_, len)| low.len() > len).unwrap_or(true) {
-                                best = Some((feat, low.len()));
-                            }
-                        }
-                    }
-                }
-            }
-            best.map(|(f, _)| f)
-        });
-
-        if let Some(feat) = matched {
-            let display = feat
-                .get("properties")
-                .and_then(|p| {
-                    p.get("NAME_EN")
-                        .or_else(|| p.get("NAME"))
-                        .or_else(|| p.get("name_en"))
-                        .or_else(|| p.get("name"))
-                })
-                .and_then(Value::as_str)
-                .map(String::from)
-                .or_else(|| Some(query.to_string()));
-            if let Some(geom) = feat.get("geometry") {
-                if let Some(merged) = merge_and_simplify_geojson(geom, display, 0.008, 0.02, 8_000) {
-                    return Some(merged);
-                }
+        // Avoid fuzzy admin_1 hits like "Malacca" state for "Strait of Malacca"
+        if let Some(matched) = match_ne_features(&features, keys, &raw_candidates, !phys_query) {
+            if let Some(feat) = extract_matching_feature_boundary(&features, matched, keys, false, query) {
+                return Some(feat);
             }
         }
     }
+
+    // 2. Natural Earth 10m Physical datasets (marine, lakes, rivers, regions)
+    let phys_candidates = normalize_physical_query(&q);
+    let phys_files = physical_files_for_query(&q);
+    let loaded_phys: Vec<(&str, &[&str], Vec<Value>)> = phys_files
+        .into_iter()
+        .filter_map(|(filename, keys)| {
+            let path = resolve_path(filename)?;
+            let features = load_ne_features(&path)?;
+            Some((*filename, *keys, features))
+        })
+        .collect();
+
+    // Exact match across all ordered physical files first
+    for (filename, keys, features) in &loaded_phys {
+        let is_river = *filename == NE_PHYSICAL_RIVERS.0;
+        if let Some(matched) = match_ne_features(features, keys, &phys_candidates, false) {
+            if let Some(feat) =
+                extract_matching_feature_boundary(features, matched, keys, is_river, query)
+            {
+                return Some(feat);
+            }
+        }
+    }
+
+    // Fuzzy match across ordered physical files
+    for (filename, keys, features) in &loaded_phys {
+        let is_river = *filename == NE_PHYSICAL_RIVERS.0;
+        if let Some(matched) = match_ne_features(features, keys, &phys_candidates, true) {
+            if let Some(feat) =
+                extract_matching_feature_boundary(features, matched, keys, is_river, query)
+            {
+                return Some(feat);
+            }
+        }
+    }
+
     None
 }
 
@@ -556,10 +1115,10 @@ fn merge_and_simplify_geojson(
     parse_geojson_geometry(geom, name.clone(), 0, &mut parsed);
 
     let mut all_rings: Vec<Vec<[f64; 2]>> = Vec::new();
-    let mut first_line: Option<Vec<[f64; 2]>> = None;
+    let mut all_lines: Vec<Vec<[f64; 2]>> = Vec::new();
     for feat in parsed.features {
         match feat.geometry {
-            crate::formats::GeoGeometry::Polygon(rings) => {
+            GeoGeometry::Polygon(rings) => {
                 if let Some(outer) = rings.into_iter().next() {
                     let (mut minx, mut maxx, mut miny, mut maxy) =
                         (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
@@ -578,9 +1137,9 @@ fn merge_and_simplify_geojson(
                     }
                 }
             }
-            crate::formats::GeoGeometry::LineString(pts) => {
-                if first_line.is_none() {
-                    first_line = Some(crate::simplify::simplify_polyline(&pts, base_tol));
+            GeoGeometry::LineString(pts) => {
+                if pts.len() >= 2 {
+                    all_lines.push(pts);
                 }
             }
             _ => {}
@@ -600,12 +1159,20 @@ fn merge_and_simplify_geojson(
     if !all_rings.is_empty() {
         Some(GeoFeature {
             name,
-            geometry: crate::formats::GeoGeometry::Polygon(all_rings),
+            geometry: GeoGeometry::Polygon(all_rings),
         })
+    } else if !all_lines.is_empty() {
+        let mainstem = merge_or_longest_linestring(all_lines);
+        let simp = crate::simplify::simplify_polyline(&mainstem, base_tol);
+        if simp.len() >= 2 {
+            Some(GeoFeature {
+                name,
+                geometry: GeoGeometry::LineString(simp),
+            })
+        } else {
+            None
+        }
     } else {
-        first_line.map(|pts| GeoFeature {
-            name,
-            geometry: crate::formats::GeoGeometry::LineString(pts),
-        })
+        None
     }
 }
