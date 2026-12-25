@@ -29,7 +29,7 @@ use tc_core::srt::parse_srt;
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
 use tc_export::colab::{export_colab_bundle, ColabBundleOptions};
 use tc_export::mp4::{
-    export_project_mp4, resolve_project_assets, ExportProgress, ExportSettings,
+    export_project_mp4, resolve_asset_path, resolve_project_assets, ExportProgress, ExportSettings,
 };
 use tc_geo::formats::{import_geo_file, GeoGeometry};
 use tc_geo::historical::{HistoricalClient, HistoricalEntity, HISTORICAL_ERAS};
@@ -712,6 +712,13 @@ impl TerraCraftApp {
             }
             self.record_snapshot(prev);
         }
+    }
+
+    pub fn project_asset_base_dir(&self) -> Option<&std::path::Path> {
+        self.project_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
     }
 
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
@@ -1528,7 +1535,12 @@ impl eframe::App for TerraCraftApp {
                 if self.playing {
                     self.last_tick = Instant::now();
                     self.camera_override = None;
-                    self.audio.play_from(&self.project.audio_tracks, self.playhead_s);
+                    let base_dir = self.project_asset_base_dir().map(PathBuf::from);
+                    self.audio.play_from(
+                        &self.project.audio_tracks,
+                        self.playhead_s,
+                        base_dir.as_deref(),
+                    );
                 } else {
                     self.audio.stop();
                 }
@@ -2241,16 +2253,19 @@ impl eframe::App for TerraCraftApp {
             let tile_draft = cfg.draft
                 || (self.playing && projection_blend.is_blending())
                 || (active_motion && self.project.settings.terrain.enabled);
+            let base_dir = self.project_asset_base_dir();
+            let (preview_scene, preview_bg, preview_fx) =
+                resolve_preview_assets(scene, bg, post_fx, base_dir);
             let pixmap = self.renderer.compose_pixmap_tile_draft(
-                scene,
+                &preview_scene,
                 self.playhead_s,
                 &cam,
                 basemap,
                 &self.tiles,
                 Some(rt_handle),
-                bg,
+                &preview_bg,
                 map_style,
-                post_fx,
+                &preview_fx,
                 frame_seed,
                 &self.project.subtitles,
                 &self.project.subtitle_style,
@@ -2833,6 +2848,110 @@ pub fn collect_corridor_tiles(
     unique
 }
 
+fn scene_has_relative_asset(scene: &Scene) -> bool {
+    if scene
+        .background
+        .as_ref()
+        .and_then(|bg| bg.image_path.as_deref())
+        .is_some_and(|p| p.is_relative())
+    {
+        return true;
+    }
+    scene.layers.iter().any(|layer| match &layer.kind {
+        LayerKind::Image { path, .. } => path.is_relative(),
+        LayerKind::Polygon { style, .. } => style
+            .fill_image_path
+            .as_deref()
+            .is_some_and(|p| p.is_relative()),
+        LayerKind::Callout { style, .. } => style
+            .image_path
+            .as_deref()
+            .is_some_and(|p| p.is_relative()),
+        LayerKind::Overlay2D { style, .. } => style
+            .image_path
+            .as_deref()
+            .is_some_and(|p| p.is_relative()),
+        _ => false,
+    })
+}
+
+pub(crate) fn resolve_preview_assets<'a>(
+    scene: &'a Scene,
+    bg: &'a tc_core::project::MapBackground,
+    post_fx: &'a tc_core::project::PostFxSettings,
+    base_dir: Option<&std::path::Path>,
+) -> (
+    std::borrow::Cow<'a, Scene>,
+    std::borrow::Cow<'a, tc_core::project::MapBackground>,
+    std::borrow::Cow<'a, tc_core::project::PostFxSettings>,
+) {
+    use std::borrow::Cow;
+    let Some(base) = base_dir.filter(|p| !p.as_os_str().is_empty()) else {
+        return (Cow::Borrowed(scene), Cow::Borrowed(bg), Cow::Borrowed(post_fx));
+    };
+
+    let resolved_scene = if scene_has_relative_asset(scene) {
+        let mut cloned = scene.clone();
+        if let Some(ref mut sbg) = cloned.background {
+            if let Some(ref mut p) = sbg.image_path {
+                *p = resolve_asset_path(p, Some(base));
+            }
+        }
+        for layer in &mut cloned.layers {
+            match &mut layer.kind {
+                LayerKind::Image { path, .. } => {
+                    *path = resolve_asset_path(path, Some(base));
+                }
+                LayerKind::Polygon { style, .. } => {
+                    if let Some(ref mut p) = style.fill_image_path {
+                        *p = resolve_asset_path(p, Some(base));
+                    }
+                }
+                LayerKind::Callout { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        *p = resolve_asset_path(p, Some(base));
+                    }
+                }
+                LayerKind::Overlay2D { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        *p = resolve_asset_path(p, Some(base));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Cow::Owned(cloned)
+    } else {
+        Cow::Borrowed(scene)
+    };
+
+    let resolved_bg = if bg.image_path.as_deref().is_some_and(|p| p.is_relative()) {
+        let mut cloned = bg.clone();
+        if let Some(ref mut p) = cloned.image_path {
+            *p = resolve_asset_path(p, Some(base));
+        }
+        Cow::Owned(cloned)
+    } else {
+        Cow::Borrowed(bg)
+    };
+
+    let resolved_fx = if post_fx
+        .watermark_path
+        .as_deref()
+        .is_some_and(|p| p.is_relative())
+    {
+        let mut cloned = post_fx.clone();
+        if let Some(ref mut p) = cloned.watermark_path {
+            *p = resolve_asset_path(p, Some(base));
+        }
+        Cow::Owned(cloned)
+    } else {
+        Cow::Borrowed(post_fx)
+    };
+
+    (resolved_scene, resolved_bg, resolved_fx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3365,5 +3484,172 @@ mod tests {
             playback_repaint_delay(Duration::from_millis(50), target),
             None
         );
+    }
+
+    #[test]
+    fn resolve_preview_assets_resolves_all_relative_slots_without_mutating_originals() {
+        use std::borrow::Cow;
+        use std::path::Path;
+        use tc_core::project::{
+            Anchor, BackgroundMode, CalloutStyle, Layer, LayerKind, MapBackground,
+            OrientationMode, Overlay2DStyle, PolygonStyle, PostFxSettings, Scene,
+        };
+
+        let base = Path::new("/bundle_dir");
+        let abs_img = std::env::temp_dir().join("abs_keep.png");
+        let mut scene = Scene::default_indonesia("S1");
+        scene.background = Some(MapBackground {
+            mode: BackgroundMode::Image,
+            image_path: Some(PathBuf::from("assets/scene_bg.png")),
+            ..MapBackground::default()
+        });
+        let anchor = Anchor {
+            lon: 106.8,
+            lat: -6.2,
+            height: 0.0,
+            orientation: OrientationMode::Billboard,
+            ref_zoom: None,
+            scale_with_zoom: false,
+            show_shadow: false,
+            show_stem: false,
+        };
+        scene.layers.push(Layer::new(
+            "RelImg",
+            4.0,
+            LayerKind::Image {
+                path: PathBuf::from("assets/ship.png"),
+                anchor,
+                width_px: 64.0,
+                height_px: 64.0,
+                path_layer_id: None,
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "AbsImg",
+            4.0,
+            LayerKind::Image {
+                path: abs_img.clone(),
+                anchor,
+                width_px: 64.0,
+                height_px: 64.0,
+                path_layer_id: None,
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Poly",
+            4.0,
+            LayerKind::Polygon {
+                rings: vec![],
+                style: PolygonStyle {
+                    fill_image_path: Some(PathBuf::from("assets/tex.png")),
+                    ..PolygonStyle::default()
+                },
+                draw_on_s: None,
+                bezier_nodes: vec![],
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Callout",
+            4.0,
+            LayerKind::Callout {
+                title: "T".into(),
+                subtitle: "".into(),
+                anchor,
+                style: CalloutStyle {
+                    image_path: Some(PathBuf::from("assets/card.png")),
+                    ..CalloutStyle::default()
+                },
+            },
+        ));
+        scene.layers.push(Layer::new(
+            "Overlay",
+            4.0,
+            LayerKind::Overlay2D {
+                title: "O".into(),
+                subtitle: "".into(),
+                x_pct: 0.5,
+                y_pct: 0.5,
+                width_pct: 0.3,
+                style: Overlay2DStyle {
+                    image_path: Some(PathBuf::from("assets/ov.png")),
+                    ..Overlay2DStyle::default()
+                },
+            },
+        ));
+        let bg = MapBackground {
+            mode: BackgroundMode::Image,
+            image_path: Some(PathBuf::from("assets/default_bg.png")),
+            ..MapBackground::default()
+        };
+        let post_fx = PostFxSettings {
+            watermark_path: Some(PathBuf::from("assets/wm.png")),
+            ..PostFxSettings::default()
+        };
+
+        let (r_scene, r_bg, r_fx) = resolve_preview_assets(&scene, &bg, &post_fx, Some(base));
+
+        assert_eq!(
+            r_bg.image_path.as_deref(),
+            Some(base.join("assets/default_bg.png").as_path())
+        );
+        assert_eq!(
+            r_fx.watermark_path.as_deref(),
+            Some(base.join("assets/wm.png").as_path())
+        );
+        assert_eq!(
+            r_scene.background.as_ref().unwrap().image_path.as_deref(),
+            Some(base.join("assets/scene_bg.png").as_path())
+        );
+    match &r_scene.layers[0].kind {
+        LayerKind::Image { path, .. } => assert_eq!(*path, base.join("assets/ship.png")),
+        _ => panic!("expected image"),
+    }
+    match &r_scene.layers[1].kind {
+        LayerKind::Image { path, .. } => assert_eq!(*path, abs_img),
+        _ => panic!("expected abs image"),
+    }
+        match &r_scene.layers[2].kind {
+            LayerKind::Polygon { style, .. } => {
+                assert_eq!(
+                    style.fill_image_path.as_deref(),
+                    Some(base.join("assets/tex.png").as_path())
+                );
+            }
+            _ => panic!("expected polygon"),
+        }
+        match &r_scene.layers[3].kind {
+            LayerKind::Callout { style, .. } => {
+                assert_eq!(
+                    style.image_path.as_deref(),
+                    Some(base.join("assets/card.png").as_path())
+                );
+            }
+            _ => panic!("expected callout"),
+        }
+        match &r_scene.layers[4].kind {
+            LayerKind::Overlay2D { style, .. } => {
+                assert_eq!(
+                    style.image_path.as_deref(),
+                    Some(base.join("assets/ov.png").as_path())
+                );
+            }
+            _ => panic!("expected overlay2d"),
+        }
+
+        // Originals remain portable relative paths.
+        assert_eq!(
+            bg.image_path.as_deref(),
+            Some(Path::new("assets/default_bg.png"))
+        );
+        assert_eq!(
+            post_fx.watermark_path.as_deref(),
+            Some(Path::new("assets/wm.png"))
+        );
+
+        // Unsaved project (base_dir = None) returns borrowed originals unchanged.
+        let (u_scene, u_bg, u_fx) = resolve_preview_assets(&scene, &bg, &post_fx, None);
+        assert!(matches!(u_scene, Cow::Borrowed(_)));
+        assert!(matches!(u_bg, Cow::Borrowed(_)));
+        assert!(matches!(u_fx, Cow::Borrowed(_)));
     }
 }

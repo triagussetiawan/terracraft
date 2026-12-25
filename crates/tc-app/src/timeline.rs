@@ -434,7 +434,12 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         if app.playing {
                             app.last_tick = std::time::Instant::now();
                             app.camera_override = None;
-                            app.audio.play_from(&app.project.audio_tracks, app.playhead_s);
+                            let base_dir = app.project_asset_base_dir().map(std::path::PathBuf::from);
+                            app.audio.play_from(
+                                &app.project.audio_tracks,
+                                app.playhead_s,
+                                base_dir.as_deref(),
+                            );
                         } else {
                             app.audio.stop();
                         }
