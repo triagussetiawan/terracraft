@@ -1,7 +1,9 @@
 use crate::camera::CameraState;
 use glam::{DVec3, Mat4, Vec2, Vec3, Vec4};
 use std::f64::consts::PI;
-use tc_core::project::{Anchor, Layer, LayerKeyframe, LayerKind, OrientationMode};
+use tc_core::project::{
+    Anchor, EntranceAnim, IdleAnim, Layer, LayerKeyframe, LayerKind, OrientationMode,
+};
 use tc_geo::projection::{
     lonlat_to_mercator, lonlat_to_sphere, shortest_lon_delta, wrap_lon, MAX_MERCATOR_LAT,
 };
@@ -78,6 +80,124 @@ pub fn evaluate_layer_entrance(
     };
 
     (opacity_mul, scale_mul)
+}
+
+/// Pure motion modifier returned by `evaluate_layer_motion` for entrance & idle presets.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayerMotionMod {
+    pub offset_px: [f32; 2],
+    pub height_add_px: f64,
+    pub char_frac: f32,
+    pub tracking_add_px: f32,
+    pub wipe_frac: f32,
+    pub pulse_mul: f32,
+    pub glow_boost: f32,
+}
+
+impl LayerMotionMod {
+    pub const IDENTITY: Self = Self {
+        offset_px: [0.0, 0.0],
+        height_add_px: 0.0,
+        char_frac: 1.0,
+        tracking_add_px: 0.0,
+        wipe_frac: 1.0,
+        pulse_mul: 1.0,
+        glow_boost: 0.0,
+    };
+}
+
+#[inline]
+fn ease_out_bounce(t: f64) -> f64 {
+    const N1: f64 = 7.5625;
+    const D1: f64 = 2.75;
+    if t < 1.0 / D1 {
+        N1 * t * t
+    } else if t < 2.0 / D1 {
+        let u = t - 1.5 / D1;
+        N1 * u * u + 0.75
+    } else if t < 2.5 / D1 {
+        let u = t - 2.25 / D1;
+        N1 * u * u + 0.9375
+    } else {
+        let u = t - 2.625 / D1;
+        N1 * u * u + 0.984375
+    }
+}
+
+/// Evaluates deterministic entrance & idle motion preset modifiers for a layer at `time_s`.
+/// Returns exact `LayerMotionMod::IDENTITY` when both `entrance_anim` and `idle_anim` are `None`.
+pub fn evaluate_layer_motion(layer: &Layer, time_s: f64, rs: f32) -> LayerMotionMod {
+    if layer.entrance_anim == EntranceAnim::None && layer.idle_anim == IdleAnim::None {
+        return LayerMotionMod::IDENTITY;
+    }
+
+    let mut m = LayerMotionMod::IDENTITY;
+    let u = ((time_s - layer.in_s) / layer.anim_in_s.max(1e-4)).clamp(0.0, 1.0);
+    let ease_out_cubic = 1.0 - (1.0 - u).powi(3);
+
+    match layer.entrance_anim {
+        EntranceAnim::None => {}
+        EntranceAnim::Typewriter => {
+            m.char_frac = u as f32;
+        }
+        EntranceAnim::SlideUp => {
+            m.offset_px[1] += ((1.0 - ease_out_cubic) * 28.0) as f32 * rs;
+        }
+        EntranceAnim::SlideLeft => {
+            m.offset_px[0] += ((1.0 - ease_out_cubic) * 36.0) as f32 * rs;
+        }
+        EntranceAnim::DropIn => {
+            m.height_add_px += (1.0 - ease_out_bounce(u)) * 110.0;
+        }
+        EntranceAnim::WipeLeftToRight | EntranceAnim::WipeTopToBottom => {
+            m.wipe_frac = ease_out_cubic as f32;
+        }
+        EntranceAnim::TrackingExpand => {
+            m.tracking_add_px = ((1.0 - ease_out_cubic) * 8.0) as f32 * rs;
+        }
+    }
+
+    let idle_phase = (time_s - layer.in_s).max(0.0)
+        * layer.idle_speed.clamp(0.1, 8.0) as f64
+        * std::f64::consts::TAU
+        * 0.5;
+    match layer.idle_anim {
+        IdleAnim::None => {}
+        IdleAnim::PulseGlow => {
+            let wave = (0.5 + 0.5 * idle_phase.sin()) as f32;
+            m.pulse_mul = 0.72 + 0.28 * wave;
+            m.glow_boost = 4.0 + 4.0 * wave;
+        }
+        IdleAnim::Float => {
+            m.height_add_px += idle_phase.sin() * 10.0;
+        }
+    }
+
+    m
+}
+
+/// Returns a UTF-8 char-boundary-safe prefix of `text` scaled by `frac` in `[0.0, 1.0]`.
+pub fn slice_typewriter_text(text: &str, frac: f32) -> &str {
+    if frac >= 0.999 {
+        return text;
+    }
+    if frac <= 0.0 || text.is_empty() {
+        return "";
+    }
+    let total = text.chars().count();
+    let keep = ((total as f32) * frac.clamp(0.0, 1.0)).round() as usize;
+    if keep == 0 {
+        return "";
+    }
+    if keep >= total {
+        return text;
+    }
+    let byte_idx = text
+        .char_indices()
+        .nth(keep)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    &text[..byte_idx]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

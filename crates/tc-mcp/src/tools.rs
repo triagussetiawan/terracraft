@@ -8,8 +8,9 @@ use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
-    CameraKeyframe, EasingKind, FontFamily, Layer, LayerKind, OrientationMode, PolygonStyle,
-    Project, ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
+    CameraKeyframe, EasingKind, EntranceAnim, FontFamily, IdleAnim, Layer, LayerKind,
+    OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle, Scene, SubtitleCue,
+    TextStyle, WatermarkCorner,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
@@ -248,6 +249,8 @@ pub fn tool_definitions() -> Value {
                     "fill": rgba_schema,
                     "stroke": rgba_schema,
                     "stroke_width": { "type": "number", "minimum": 0 },
+                    "stroke_dashed": { "type": "boolean", "description": "Enable dashed polygon border." },
+                    "stroke_dash_speed_px_s": { "type": "number", "description": "Animated border dash speed in px/s (0 = static, negative reverses)." },
                     "glow": { "type": "number", "minimum": 0 },
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
                     "mainland_only": { "type": "boolean", "description": "Keep only the single largest polygon ring when rendering (non-destructive)." },
@@ -265,6 +268,10 @@ pub fn tool_definitions() -> Value {
                     },
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "motion_blur": { "type": "boolean" }
                 },
                 "required": ["path", "query"],
@@ -292,6 +299,10 @@ pub fn tool_definitions() -> Value {
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
                     "pop_in_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "parent_id": { "type": ["string", "null"] },
                     "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
@@ -321,6 +332,10 @@ pub fn tool_definitions() -> Value {
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
                     "pop_in_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "parent_id": { "type": ["string", "null"] },
                     "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
@@ -357,7 +372,17 @@ pub fn tool_definitions() -> Value {
                     "color": rgba_schema,
                     "width": { "type": "number", "exclusiveMinimum": 0 },
                     "dashed": { "type": "boolean" },
+                    "dash_speed_px_s": { "type": "number", "description": "Animated marching-ants speed in px/s (0 = static, negative reverses)." },
                     "arrow_head": { "type": "boolean" },
+                    "casing_width": { "type": "number", "minimum": 0 },
+                    "casing_color": rgba_schema,
+                    "glow": { "type": "number", "minimum": 0 },
+                    "chevron_enabled": { "type": "boolean" },
+                    "chevron_spacing_px": { "type": "number", "minimum": 12, "maximum": 160 },
+                    "chevron_speed_px_s": { "type": "number" },
+                    "comet_enabled": { "type": "boolean" },
+                    "comet_period_s": { "type": "number", "minimum": 0.3, "maximum": 12.0 },
+                    "comet_color": rgba_schema,
                     "curved_arc": { "type": "boolean" },
                     "draw_on_s": {
                         "type": ["array", "null"],
@@ -369,6 +394,10 @@ pub fn tool_definitions() -> Value {
                     "out_s": { "type": "number", "minimum": 0 },
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "motion_blur": { "type": "boolean" }
                 },
                 "required": ["path", "points"],
@@ -397,6 +426,10 @@ pub fn tool_definitions() -> Value {
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
                     "pop_in_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "parent_id": { "type": ["string", "null"] },
                     "motion_blur": { "type": "boolean" },
                     "in_s": { "type": "number", "minimum": 0 },
@@ -441,17 +474,34 @@ pub fn tool_definitions() -> Value {
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
                     "pop_in_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "motion_blur": { "type": "boolean" },
                     "show_shadow": { "type": "boolean" },
                     "show_stem": { "type": "boolean" },
                     "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Text/Callout only: bundled font family." },
                     "mainland_only": { "type": "boolean", "description": "Polygon only: render only the single largest ring (non-destructive)." },
                     "min_island_ratio": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: hide rings smaller than this fraction of the largest ring area (0.0..=1.0, non-destructive)." },
+                    "stroke_dashed": { "type": "boolean", "description": "Polygon only: enable dashed border." },
+                    "stroke_dash_speed_px_s": { "type": "number", "description": "Polygon only: animated dashed border speed in px/s." },
                     "hatch_enabled": { "type": "boolean", "description": "Polygon only: enable clipped diagonal hatch fill." },
                     "hatch_angle_deg": { "type": "number", "minimum": 0, "maximum": 180, "description": "Polygon only: diagonal hatch line angle in degrees." },
                     "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Polygon only: spacing between diagonal hatch lines in px." },
                     "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Polygon only: width of diagonal hatch lines in px." },
                     "hatch_color": rgba_schema,
+                    "dashed": { "type": "boolean", "description": "Route only: enable dashed stroke." },
+                    "dash_speed_px_s": { "type": "number", "description": "Route only: animated marching-ants speed in px/s." },
+                    "casing_width": { "type": "number", "minimum": 0, "description": "Route only: outer casing width per side." },
+                    "casing_color": rgba_schema,
+                    "glow": { "type": "number", "minimum": 0, "description": "Route only: outer glow width." },
+                    "chevron_enabled": { "type": "boolean", "description": "Route only: enable marching chevrons." },
+                    "chevron_spacing_px": { "type": "number", "minimum": 12, "maximum": 160, "description": "Route only: chevron spacing in px." },
+                    "chevron_speed_px_s": { "type": "number", "description": "Route only: chevron speed in px/s." },
+                    "comet_enabled": { "type": "boolean", "description": "Route only: enable looping comet light pulse." },
+                    "comet_period_s": { "type": "number", "minimum": 0.3, "maximum": 12.0, "description": "Route only: comet pulse loop period in seconds." },
+                    "comet_color": rgba_schema,
                     "pulse_enabled": { "type": "boolean", "description": "Pin only: enable animated radar pulse rings." },
                     "pulse_period_s": { "type": "number", "minimum": 0.3, "maximum": 6.0, "description": "Pin only: pulse cycle period in seconds." },
                     "pulse_max_radius_px": { "type": "number", "minimum": 8, "maximum": 160, "description": "Pin only: maximum expanded pulse ring radius in px." },
@@ -495,6 +545,10 @@ pub fn tool_definitions() -> Value {
                     "fade_in_s": { "type": "number", "minimum": 0 },
                     "fade_out_s": { "type": "number", "minimum": 0 },
                     "pop_in_s": { "type": "number", "minimum": 0 },
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
                     "parent_id": { "type": ["string", "null"] }
                 },
                 "required": ["path", "title", "lon", "lat"],
@@ -516,6 +570,8 @@ pub fn tool_definitions() -> Value {
                     "fill": rgba_schema,
                     "stroke": rgba_schema,
                     "stroke_width": { "type": "number", "minimum": 0 },
+                    "stroke_dashed": { "type": "boolean", "description": "Enable dashed polygon border." },
+                    "stroke_dash_speed_px_s": { "type": "number", "description": "Animated border dash speed in px/s (0 = static, negative reverses)." },
                     "glow": { "type": "number", "minimum": 0 },
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
                     "draw_on_s": {
@@ -810,6 +866,10 @@ fn layer_summary(layer: &Layer) -> Value {
         "fade_in_s": layer.fade_in_s,
         "fade_out_s": layer.fade_out_s,
         "pop_in_s": layer.pop_in_s,
+        "entrance_anim": entrance_anim_to_str(layer.entrance_anim),
+        "anim_in_s": layer.anim_in_s,
+        "idle_anim": idle_anim_to_str(layer.idle_anim),
+        "idle_speed": layer.idle_speed,
         "motion_blur": layer.motion_blur,
         "point_count": point_count,
         "keyframe_count": layer.keyframes.len()
@@ -826,11 +886,26 @@ fn layer_summary(layer: &Layer) -> Value {
         LayerKind::Polygon { style, .. } => {
             obj["mainland_only"] = json!(style.mainland_only);
             obj["min_island_ratio"] = json!(style.min_island_ratio);
+            obj["stroke_dashed"] = json!(style.stroke_dashed);
+            obj["stroke_dash_speed_px_s"] = json!(style.stroke_dash_speed_px_s);
             obj["hatch_enabled"] = json!(style.hatch_enabled);
             obj["hatch_angle_deg"] = json!(style.hatch_angle_deg);
             obj["hatch_spacing_px"] = json!(style.hatch_spacing_px);
             obj["hatch_width_px"] = json!(style.hatch_width_px);
             obj["hatch_color"] = json!(style.hatch_color);
+        }
+        LayerKind::Route { style, .. } => {
+            obj["dashed"] = json!(style.dashed);
+            obj["dash_speed_px_s"] = json!(style.dash_speed_px_s);
+            obj["casing_width"] = json!(style.casing_width);
+            obj["casing_color"] = json!(style.casing_color);
+            obj["glow"] = json!(style.glow);
+            obj["chevron_enabled"] = json!(style.chevron_enabled);
+            obj["chevron_spacing_px"] = json!(style.chevron_spacing_px);
+            obj["chevron_speed_px_s"] = json!(style.chevron_speed_px_s);
+            obj["comet_enabled"] = json!(style.comet_enabled);
+            obj["comet_period_s"] = json!(style.comet_period_s);
+            obj["comet_color"] = json!(style.comet_color);
         }
         LayerKind::Pin {
             pulse_enabled,
@@ -1286,8 +1361,16 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
     if let Some(v) = args.get("hatch_color") {
         style.hatch_color = parse_rgba_value(v, "hatch_color")?;
     }
+    if let Some(sd) = opt_bool(args, "stroke_dashed")? {
+        style.stroke_dashed = sd;
+    }
+    if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
+        style.stroke_dash_speed_px_s = sp as f32;
+    }
     let mainland_only = style.mainland_only;
     let min_island_ratio = style.min_island_ratio;
+    let stroke_dashed = style.stroke_dashed;
+    let stroke_dash_speed_px_s = style.stroke_dash_speed_px_s;
     let hatch_enabled = style.hatch_enabled;
     let hatch_angle_deg = style.hatch_angle_deg;
     let hatch_spacing_px = style.hatch_spacing_px;
@@ -1327,6 +1410,8 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         "bbox": bbox,
         "mainland_only": mainland_only,
         "min_island_ratio": min_island_ratio,
+        "stroke_dashed": stroke_dashed,
+        "stroke_dash_speed_px_s": stroke_dash_speed_px_s,
         "hatch_enabled": hatch_enabled,
         "hatch_angle_deg": hatch_angle_deg,
         "hatch_spacing_px": hatch_spacing_px,
@@ -1530,9 +1615,40 @@ fn tool_add_route_layer(args: &Value) -> Result<Value, String> {
     if let Some(d) = opt_bool(args, "dashed")? {
         style.dashed = d;
     }
+    if let Some(ds) = opt_f64(args, "dash_speed_px_s")? {
+        style.dash_speed_px_s = ds as f32;
+    }
     if let Some(a) = opt_bool(args, "arrow_head")? {
         style.arrow_head = a;
     }
+    if let Some(cw) = opt_f64(args, "casing_width")? {
+        style.casing_width = cw.max(0.0) as f32;
+    }
+    if let Some(v) = args.get("casing_color") {
+        style.casing_color = parse_rgba_value(v, "casing_color")?;
+    }
+    if let Some(g) = opt_f64(args, "glow")? {
+        style.glow = g.max(0.0) as f32;
+    }
+    if let Some(ce) = opt_bool(args, "chevron_enabled")? {
+        style.chevron_enabled = ce;
+    }
+    if let Some(cs) = opt_f64(args, "chevron_spacing_px")? {
+        style.chevron_spacing_px = (cs as f32).clamp(12.0, 160.0);
+    }
+    if let Some(cv) = opt_f64(args, "chevron_speed_px_s")? {
+        style.chevron_speed_px_s = cv as f32;
+    }
+    if let Some(cm) = opt_bool(args, "comet_enabled")? {
+        style.comet_enabled = cm;
+    }
+    if let Some(cp) = opt_f64(args, "comet_period_s")? {
+        style.comet_period_s = (cp as f32).clamp(0.3, 12.0);
+    }
+    if let Some(v) = args.get("comet_color") {
+        style.comet_color = parse_rgba_value(v, "comet_color")?;
+    }
+    let route_style_out = style.clone();
     let curved_arc = opt_bool(args, "curved_arc")?.unwrap_or(false);
     let draw_on_s = opt_draw_on(args)?;
 
@@ -1562,7 +1678,18 @@ fn tool_add_route_layer(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "layer_id": layer_id,
         "name": name,
-        "point_count": point_count
+        "point_count": point_count,
+        "dashed": route_style_out.dashed,
+        "dash_speed_px_s": route_style_out.dash_speed_px_s,
+        "casing_width": route_style_out.casing_width,
+        "casing_color": route_style_out.casing_color,
+        "glow": route_style_out.glow,
+        "chevron_enabled": route_style_out.chevron_enabled,
+        "chevron_spacing_px": route_style_out.chevron_spacing_px,
+        "chevron_speed_px_s": route_style_out.chevron_speed_px_s,
+        "comet_enabled": route_style_out.comet_enabled,
+        "comet_period_s": route_style_out.comet_period_s,
+        "comet_color": route_style_out.comet_color
     }))
 }
 
@@ -1734,6 +1861,27 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         None | Some(Value::Null) => None,
         Some(v) => Some(parse_rgba_value(v, "hatch_color")?),
     };
+    let stroke_dashed_arg = opt_bool(args, "stroke_dashed")?;
+    let stroke_dash_speed_arg = opt_f64(args, "stroke_dash_speed_px_s")?.map(|v| v as f32);
+    let route_dashed_arg = opt_bool(args, "dashed")?;
+    let route_dash_speed_arg = opt_f64(args, "dash_speed_px_s")?.map(|v| v as f32);
+    let route_casing_width_arg = opt_f64(args, "casing_width")?.map(|v| v.max(0.0) as f32);
+    let route_casing_color_arg = match args.get("casing_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "casing_color")?),
+    };
+    let route_glow_arg = opt_f64(args, "glow")?.map(|v| v.max(0.0) as f32);
+    let route_chevron_enabled_arg = opt_bool(args, "chevron_enabled")?;
+    let route_chevron_spacing_arg =
+        opt_f64(args, "chevron_spacing_px")?.map(|v| (v as f32).clamp(12.0, 160.0));
+    let route_chevron_speed_arg = opt_f64(args, "chevron_speed_px_s")?.map(|v| v as f32);
+    let route_comet_enabled_arg = opt_bool(args, "comet_enabled")?;
+    let route_comet_period_arg =
+        opt_f64(args, "comet_period_s")?.map(|v| (v as f32).clamp(0.3, 12.0));
+    let route_comet_color_arg = match args.get("comet_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "comet_color")?),
+    };
     let pulse_enabled_arg = opt_bool(args, "pulse_enabled")?;
     let pulse_period_arg = opt_f64(args, "pulse_period_s")?.map(|v| (v as f32).clamp(0.3, 6.0));
     let pulse_max_radius_arg =
@@ -1762,8 +1910,13 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         fade_in_s,
         fade_out_s,
         pop_in_s,
+        entrance_anim,
+        anim_in_s,
+        idle_anim,
+        idle_speed,
         motion_blur,
         poly_filter,
+        route_ani,
         pin_pulse,
         updated_font_family,
     ) = {
@@ -1797,6 +1950,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         }
         let mut updated_font_family = None;
         let mut pin_pulse = None;
+        let mut route_ani = None;
         let poly_filter = match &mut layer.kind {
             LayerKind::Polygon { style, .. } => {
                 if let Some(m) = mainland_arg {
@@ -1804,6 +1958,12 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 }
                 if let Some(r) = min_ratio_arg {
                     style.min_island_ratio = r;
+                }
+                if let Some(sd) = stroke_dashed_arg {
+                    style.stroke_dashed = sd;
+                }
+                if let Some(sp) = stroke_dash_speed_arg {
+                    style.stroke_dash_speed_px_s = sp;
                 }
                 if let Some(he) = hatch_enabled_arg {
                     style.hatch_enabled = he;
@@ -1823,12 +1983,51 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 Some((
                     style.mainland_only,
                     style.min_island_ratio,
+                    style.stroke_dashed,
+                    style.stroke_dash_speed_px_s,
                     style.hatch_enabled,
                     style.hatch_angle_deg,
                     style.hatch_spacing_px,
                     style.hatch_width_px,
                     style.hatch_color,
                 ))
+            }
+            LayerKind::Route { style, .. } => {
+                if let Some(v) = route_dashed_arg {
+                    style.dashed = v;
+                }
+                if let Some(v) = route_dash_speed_arg {
+                    style.dash_speed_px_s = v;
+                }
+                if let Some(v) = route_casing_width_arg {
+                    style.casing_width = v;
+                }
+                if let Some(v) = route_casing_color_arg {
+                    style.casing_color = v;
+                }
+                if let Some(v) = route_glow_arg {
+                    style.glow = v;
+                }
+                if let Some(v) = route_chevron_enabled_arg {
+                    style.chevron_enabled = v;
+                }
+                if let Some(v) = route_chevron_spacing_arg {
+                    style.chevron_spacing_px = v;
+                }
+                if let Some(v) = route_chevron_speed_arg {
+                    style.chevron_speed_px_s = v;
+                }
+                if let Some(v) = route_comet_enabled_arg {
+                    style.comet_enabled = v;
+                }
+                if let Some(v) = route_comet_period_arg {
+                    style.comet_period_s = v;
+                }
+                if let Some(v) = route_comet_color_arg {
+                    style.comet_color = v;
+                }
+                route_ani = Some(style.clone());
+                None
             }
             LayerKind::Pin {
                 pulse_enabled,
@@ -1882,8 +2081,13 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             layer.fade_in_s,
             layer.fade_out_s,
             layer.pop_in_s,
+            layer.entrance_anim,
+            layer.anim_in_s,
+            layer.idle_anim,
+            layer.idle_speed,
             layer.motion_blur,
             poly_filter,
+            route_ani,
             pin_pulse,
             updated_font_family,
         )
@@ -1902,11 +2106,17 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         "fade_in_s": fade_in_s,
         "fade_out_s": fade_out_s,
         "pop_in_s": pop_in_s,
+        "entrance_anim": entrance_anim_to_str(entrance_anim),
+        "anim_in_s": anim_in_s,
+        "idle_anim": idle_anim_to_str(idle_anim),
+        "idle_speed": idle_speed,
         "motion_blur": motion_blur
     });
     if let Some((
         mainland_only,
         min_island_ratio,
+        stroke_dashed,
+        stroke_dash_speed_px_s,
         hatch_enabled,
         hatch_angle_deg,
         hatch_spacing_px,
@@ -1916,11 +2126,26 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
     {
         out["mainland_only"] = json!(mainland_only);
         out["min_island_ratio"] = json!(min_island_ratio);
+        out["stroke_dashed"] = json!(stroke_dashed);
+        out["stroke_dash_speed_px_s"] = json!(stroke_dash_speed_px_s);
         out["hatch_enabled"] = json!(hatch_enabled);
         out["hatch_angle_deg"] = json!(hatch_angle_deg);
         out["hatch_spacing_px"] = json!(hatch_spacing_px);
         out["hatch_width_px"] = json!(hatch_width_px);
         out["hatch_color"] = json!(hatch_color);
+    }
+    if let Some(rs) = route_ani {
+        out["dashed"] = json!(rs.dashed);
+        out["dash_speed_px_s"] = json!(rs.dash_speed_px_s);
+        out["casing_width"] = json!(rs.casing_width);
+        out["casing_color"] = json!(rs.casing_color);
+        out["glow"] = json!(rs.glow);
+        out["chevron_enabled"] = json!(rs.chevron_enabled);
+        out["chevron_spacing_px"] = json!(rs.chevron_spacing_px);
+        out["chevron_speed_px_s"] = json!(rs.chevron_speed_px_s);
+        out["comet_enabled"] = json!(rs.comet_enabled);
+        out["comet_period_s"] = json!(rs.comet_period_s);
+        out["comet_color"] = json!(rs.comet_color);
     }
     if let Some((pulse_enabled, pulse_period_s, pulse_max_radius_px, pulse_rings)) = pin_pulse {
         out["pulse_enabled"] = json!(pulse_enabled);
@@ -2805,6 +3030,54 @@ fn parse_watermark_corner(s: &str) -> Result<WatermarkCorner, String> {
     }
 }
 
+fn parse_entrance_anim(s: &str) -> Result<EntranceAnim, String> {
+    match s {
+        "none" => Ok(EntranceAnim::None),
+        "typewriter" => Ok(EntranceAnim::Typewriter),
+        "slide_up" => Ok(EntranceAnim::SlideUp),
+        "slide_left" => Ok(EntranceAnim::SlideLeft),
+        "drop_in" => Ok(EntranceAnim::DropIn),
+        "wipe_left_to_right" => Ok(EntranceAnim::WipeLeftToRight),
+        "wipe_top_to_bottom" => Ok(EntranceAnim::WipeTopToBottom),
+        "tracking_expand" => Ok(EntranceAnim::TrackingExpand),
+        other => Err(format!(
+            "Invalid entrance_anim '{other}': expected none, typewriter, slide_up, slide_left, drop_in, wipe_left_to_right, wipe_top_to_bottom, or tracking_expand"
+        )),
+    }
+}
+
+fn entrance_anim_to_str(anim: EntranceAnim) -> &'static str {
+    match anim {
+        EntranceAnim::None => "none",
+        EntranceAnim::Typewriter => "typewriter",
+        EntranceAnim::SlideUp => "slide_up",
+        EntranceAnim::SlideLeft => "slide_left",
+        EntranceAnim::DropIn => "drop_in",
+        EntranceAnim::WipeLeftToRight => "wipe_left_to_right",
+        EntranceAnim::WipeTopToBottom => "wipe_top_to_bottom",
+        EntranceAnim::TrackingExpand => "tracking_expand",
+    }
+}
+
+fn parse_idle_anim(s: &str) -> Result<IdleAnim, String> {
+    match s {
+        "none" => Ok(IdleAnim::None),
+        "pulse_glow" => Ok(IdleAnim::PulseGlow),
+        "float" => Ok(IdleAnim::Float),
+        other => Err(format!(
+            "Invalid idle_anim '{other}': expected none, pulse_glow, or float"
+        )),
+    }
+}
+
+fn idle_anim_to_str(anim: IdleAnim) -> &'static str {
+    match anim {
+        IdleAnim::None => "none",
+        IdleAnim::PulseGlow => "pulse_glow",
+        IdleAnim::Float => "float",
+    }
+}
+
 fn apply_layer_fx(layer: &mut Layer, args: &Value) -> Result<(), String> {
     if let Some(v) = opt_f64(args, "fade_in_s")? {
         if v < 0.0 {
@@ -2823,6 +3096,27 @@ fn apply_layer_fx(layer: &mut Layer, args: &Value) -> Result<(), String> {
             return Err("Parameter 'pop_in_s' must be >= 0".into());
         }
         layer.pop_in_s = v;
+    }
+    if let Some(v) = args.get("entrance_anim") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "Parameter 'entrance_anim' must be a string".to_string())?;
+        layer.entrance_anim = parse_entrance_anim(s)?;
+    }
+    if let Some(v) = opt_f64(args, "anim_in_s")? {
+        if v < 0.0 {
+            return Err("Parameter 'anim_in_s' must be >= 0".into());
+        }
+        layer.anim_in_s = v;
+    }
+    if let Some(v) = args.get("idle_anim") {
+        let s = v
+            .as_str()
+            .ok_or_else(|| "Parameter 'idle_anim' must be a string".to_string())?;
+        layer.idle_anim = parse_idle_anim(s)?;
+    }
+    if let Some(v) = opt_f64(args, "idle_speed")? {
+        layer.idle_speed = (v as f32).clamp(0.1, 8.0);
     }
     if let Some(mb) = opt_bool(args, "motion_blur")? {
         layer.motion_blur = mb;

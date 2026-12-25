@@ -9,8 +9,8 @@ use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
     Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind,
-    FontFamily, Layer, LayerKind, MapStyle, OrientationMode, PolygonStyle, Project, ProjectionMode,
-    RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
+    EntranceAnim, FontFamily, IdleAnim, Layer, LayerKind, MapStyle, OrientationMode, PolygonStyle,
+    Project, ProjectionMode, RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -2005,6 +2005,8 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut wants_camera = false;
                 let mut polygon_preset_prev: Option<(bool, f32)> = None;
                 let mut hatch_undo: Option<(PolygonHatchState, EffectUndoFlags)> = None;
+                let mut route_undo: Option<(RouteAniState, EffectUndoFlags)> = None;
+                let mut motion_undo: Option<(LayerMotionState, EffectUndoFlags)> = None;
                 let mut pulse_undo: Option<(PinPulseState, EffectUndoFlags)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut callout_preset_prev: Option<CalloutPreset> = None;
@@ -2104,14 +2106,14 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                         curved_arc,
                                         ..
                                     } => {
-                                        edit_route_style(
+                                        route_undo = Some(edit_route_style(
                                             ui,
                                             style,
                                             draw_on_s,
                                             layer.in_s,
                                             layer.out_s,
                                             curved_arc,
-                                        );
+                                        ));
                                     }
                                     LayerKind::Text { text, style, .. } => {
                                         prop_row(ui, "Text", |ui| {
@@ -2581,6 +2583,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             }
                                         });
                                     });
+                                    motion_undo = Some(edit_layer_motion(ui, layer));
                                 });
                         },
                     );
@@ -2638,6 +2641,103 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             .and_then(|s| s.layers.get(idx)),
                                     )
                                     .map(|(a, b)| a.kind != b.kind)
+                                    .unwrap_or(false);
+                                if changed {
+                                    app.record_snapshot(prev);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((old_route, flags)) = route_undo {
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        if let Some(LayerKind::Route { style, .. }) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            old_route.restore_into(style);
+                        }
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            if let Some(LayerKind::Route { style, .. }) = prev
+                                .scenes
+                                .get_mut(app.active_scene_idx)
+                                .and_then(|s| s.layers.get_mut(idx))
+                                .map(|l| &mut l.kind)
+                            {
+                                old_route.restore_into(style);
+                            }
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                let changed = prev
+                                    .scenes
+                                    .get(app.active_scene_idx)
+                                    .and_then(|s| s.layers.get(idx))
+                                    .zip(
+                                        app.project
+                                            .scenes
+                                            .get(app.active_scene_idx)
+                                            .and_then(|s| s.layers.get(idx)),
+                                    )
+                                    .map(|(a, b)| a.kind != b.kind)
+                                    .unwrap_or(false);
+                                if changed {
+                                    app.record_snapshot(prev);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((old_motion, flags)) = motion_undo {
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        if let Some(l) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                        {
+                            old_motion.restore_into(l);
+                        }
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            if let Some(l) = prev
+                                .scenes
+                                .get_mut(app.active_scene_idx)
+                                .and_then(|s| s.layers.get_mut(idx))
+                            {
+                                old_motion.restore_into(l);
+                            }
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                let changed = prev
+                                    .scenes
+                                    .get(app.active_scene_idx)
+                                    .and_then(|s| s.layers.get(idx))
+                                    .zip(
+                                        app.project
+                                            .scenes
+                                            .get(app.active_scene_idx)
+                                            .and_then(|s| s.layers.get(idx)),
+                                    )
+                                    .map(|(a, b)| {
+                                        a.entrance_anim != b.entrance_anim
+                                            || (a.anim_in_s - b.anim_in_s).abs() > 1e-6
+                                            || a.idle_anim != b.idle_anim
+                                            || (a.idle_speed - b.idle_speed).abs() > 1e-6
+                                    })
                                     .unwrap_or(false);
                                 if changed {
                                     app.record_snapshot(prev);
@@ -3838,6 +3938,8 @@ impl EffectUndoFlags {
 
 #[derive(Clone, Copy)]
 struct PolygonHatchState {
+    stroke_dashed: bool,
+    stroke_dash_speed_px_s: f32,
     hatch_enabled: bool,
     hatch_angle_deg: f32,
     hatch_spacing_px: f32,
@@ -3848,6 +3950,8 @@ struct PolygonHatchState {
 impl PolygonHatchState {
     fn from_style(style: &PolygonStyle) -> Self {
         Self {
+            stroke_dashed: style.stroke_dashed,
+            stroke_dash_speed_px_s: style.stroke_dash_speed_px_s,
             hatch_enabled: style.hatch_enabled,
             hatch_angle_deg: style.hatch_angle_deg,
             hatch_spacing_px: style.hatch_spacing_px,
@@ -3857,12 +3961,182 @@ impl PolygonHatchState {
     }
 
     fn restore_into(&self, style: &mut PolygonStyle) {
+        style.stroke_dashed = self.stroke_dashed;
+        style.stroke_dash_speed_px_s = self.stroke_dash_speed_px_s;
         style.hatch_enabled = self.hatch_enabled;
         style.hatch_angle_deg = self.hatch_angle_deg;
         style.hatch_spacing_px = self.hatch_spacing_px;
         style.hatch_width_px = self.hatch_width_px;
         style.hatch_color = self.hatch_color;
     }
+}
+
+#[derive(Clone, Copy)]
+struct RouteAniState {
+    dashed: bool,
+    dash_speed_px_s: f32,
+    casing_width: f32,
+    casing_color: [u8; 4],
+    glow: f32,
+    chevron_enabled: bool,
+    chevron_spacing_px: f32,
+    chevron_speed_px_s: f32,
+    comet_enabled: bool,
+    comet_period_s: f32,
+    comet_color: [u8; 4],
+}
+
+impl RouteAniState {
+    fn from_style(style: &RouteStyle) -> Self {
+        Self {
+            dashed: style.dashed,
+            dash_speed_px_s: style.dash_speed_px_s,
+            casing_width: style.casing_width,
+            casing_color: style.casing_color,
+            glow: style.glow,
+            chevron_enabled: style.chevron_enabled,
+            chevron_spacing_px: style.chevron_spacing_px,
+            chevron_speed_px_s: style.chevron_speed_px_s,
+            comet_enabled: style.comet_enabled,
+            comet_period_s: style.comet_period_s,
+            comet_color: style.comet_color,
+        }
+    }
+
+    fn restore_into(&self, style: &mut RouteStyle) {
+        style.dashed = self.dashed;
+        style.dash_speed_px_s = self.dash_speed_px_s;
+        style.casing_width = self.casing_width;
+        style.casing_color = self.casing_color;
+        style.glow = self.glow;
+        style.chevron_enabled = self.chevron_enabled;
+        style.chevron_spacing_px = self.chevron_spacing_px;
+        style.chevron_speed_px_s = self.chevron_speed_px_s;
+        style.comet_enabled = self.comet_enabled;
+        style.comet_period_s = self.comet_period_s;
+        style.comet_color = self.comet_color;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct LayerMotionState {
+    entrance_anim: EntranceAnim,
+    anim_in_s: f64,
+    idle_anim: IdleAnim,
+    idle_speed: f32,
+}
+
+impl LayerMotionState {
+    fn from_layer(layer: &Layer) -> Self {
+        Self {
+            entrance_anim: layer.entrance_anim,
+            anim_in_s: layer.anim_in_s,
+            idle_anim: layer.idle_anim,
+            idle_speed: layer.idle_speed,
+        }
+    }
+
+    fn restore_into(&self, layer: &mut Layer) {
+        layer.entrance_anim = self.entrance_anim;
+        layer.anim_in_s = self.anim_in_s;
+        layer.idle_anim = self.idle_anim;
+        layer.idle_speed = self.idle_speed;
+    }
+}
+
+fn entrance_anim_label(anim: EntranceAnim) -> &'static str {
+    match anim {
+        EntranceAnim::None => "None",
+        EntranceAnim::Typewriter => "Typewriter",
+        EntranceAnim::SlideUp => "Slide Up",
+        EntranceAnim::SlideLeft => "Slide Left",
+        EntranceAnim::DropIn => "Drop-In",
+        EntranceAnim::WipeLeftToRight => "Wipe L->R",
+        EntranceAnim::WipeTopToBottom => "Wipe T->B",
+        EntranceAnim::TrackingExpand => "Tracking Expand",
+    }
+}
+
+fn idle_anim_label(anim: IdleAnim) -> &'static str {
+    match anim {
+        IdleAnim::None => "None",
+        IdleAnim::PulseGlow => "Pulse Glow",
+        IdleAnim::Float => "Float",
+    }
+}
+
+fn edit_layer_motion(ui: &mut egui::Ui, layer: &mut Layer) -> (LayerMotionState, EffectUndoFlags) {
+    let old = LayerMotionState::from_layer(layer);
+    let mut flags = EffectUndoFlags::default();
+
+    prop_row(ui, "Entrance", |ui| {
+        egui::ComboBox::from_id_salt("layer_entrance_anim_combo")
+            .selected_text(entrance_anim_label(layer.entrance_anim))
+            .show_ui(ui, |ui| {
+                for opt in [
+                    EntranceAnim::None,
+                    EntranceAnim::Typewriter,
+                    EntranceAnim::SlideUp,
+                    EntranceAnim::SlideLeft,
+                    EntranceAnim::DropIn,
+                    EntranceAnim::WipeLeftToRight,
+                    EntranceAnim::WipeTopToBottom,
+                    EntranceAnim::TrackingExpand,
+                ] {
+                    let selected = layer.entrance_anim == opt;
+                    if ui
+                        .selectable_label(selected, entrance_anim_label(opt))
+                        .clicked()
+                        && !selected
+                    {
+                        layer.entrance_anim = opt;
+                        flags.discrete_changed = true;
+                    }
+                }
+            });
+    });
+    if layer.entrance_anim != EntranceAnim::None {
+        prop_row(ui, "Anim In (s)", |ui| {
+            let r = ui.add(
+                egui::DragValue::new(&mut layer.anim_in_s)
+                    .speed(0.05)
+                    .range(0.05..=10.0)
+                    .fixed_decimals(2)
+                    .suffix("s"),
+            );
+            flags.record_slider(&r);
+        });
+    }
+    prop_row(ui, "Idle", |ui| {
+        egui::ComboBox::from_id_salt("layer_idle_anim_combo")
+            .selected_text(idle_anim_label(layer.idle_anim))
+            .show_ui(ui, |ui| {
+                for opt in [IdleAnim::None, IdleAnim::PulseGlow, IdleAnim::Float] {
+                    let selected = layer.idle_anim == opt;
+                    if ui
+                        .selectable_label(selected, idle_anim_label(opt))
+                        .clicked()
+                        && !selected
+                    {
+                        layer.idle_anim = opt;
+                        flags.discrete_changed = true;
+                    }
+                }
+            });
+    });
+    if layer.idle_anim != IdleAnim::None {
+        prop_row(ui, "Idle Speed", |ui| {
+            let r = ui.add(
+                egui::Slider::new(&mut layer.idle_speed, 0.1..=8.0)
+                    .fixed_decimals(2)
+                    .suffix("x")
+                    .show_value(true),
+            );
+            flags.record_slider(&r);
+        });
+    }
+
+    (old, flags)
 }
 
 #[derive(Clone, Copy)]
@@ -3891,6 +4165,28 @@ fn edit_polygon_style(
     });
     prop_row(ui, "Stroke W", |ui| {
         ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).show_value(true));
+    });
+    prop_row(ui, "Dashed Border", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(&mut style.stroke_dashed, "Enable")
+                .on_hover_text("Render animated marching-ants dashed polygon border")
+                .changed()
+            {
+                hatch_flags.discrete_changed = true;
+            }
+            if style.stroke_dashed {
+                let r = ui
+                    .add(
+                        egui::Slider::new(&mut style.stroke_dash_speed_px_s, -160.0..=160.0)
+                            .fixed_decimals(0)
+                            .suffix("px/s")
+                            .show_value(true),
+                    )
+                    .on_hover_text("Dash scroll speed (0 = static, negative reverses)");
+                hatch_flags.record_slider(&r);
+            }
+        });
     });
     prop_row(ui, "Glow", |ui| {
         ui.add(egui::Slider::new(&mut style.glow, 0.0..=28.0).show_value(true));
@@ -4033,20 +4329,127 @@ fn edit_route_style(
     in_s: f64,
     out_s: f64,
     curved_arc: &mut bool,
-) {
+) -> (RouteAniState, EffectUndoFlags) {
+    let old = RouteAniState::from_style(style);
+    let mut flags = EffectUndoFlags::default();
+
     prop_row(ui, "Color", |ui| {
         ui.color_edit_button_srgba_unmultiplied(&mut style.color);
     });
     prop_row(ui, "Width", |ui| {
         ui.add(egui::Slider::new(&mut style.width, 1.0..=16.0).show_value(true));
     });
+    prop_row(ui, "Casing", |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .color_edit_button_srgba_unmultiplied(&mut style.casing_color)
+                .on_hover_text("Contrasting stroke drawn underneath the route")
+                .changed()
+            {
+                flags.discrete_changed = true;
+            }
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.casing_width, 0.0..=12.0)
+                        .fixed_decimals(1)
+                        .suffix("px")
+                        .show_value(true),
+                )
+                .on_hover_text("Outer casing stroke width per side (0 = off)");
+            flags.record_slider(&r);
+        });
+    });
+    prop_row(ui, "Glow", |ui| {
+        let r = ui
+            .add(
+                egui::Slider::new(&mut style.glow, 0.0..=28.0)
+                    .fixed_decimals(1)
+                    .show_value(true),
+            )
+            .on_hover_text("Soft outer glow around the route");
+        flags.record_slider(&r);
+    });
     prop_row(ui, "Style", |ui| {
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut style.dashed, "Dashed");
+            if ui.checkbox(&mut style.dashed, "Dashed").changed() {
+                flags.discrete_changed = true;
+            }
             ui.checkbox(&mut style.arrow_head, "Arrow");
             ui.checkbox(curved_arc, "Curved");
         });
     });
+    if style.dashed {
+        prop_row(ui, "Dash Speed", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.dash_speed_px_s, -160.0..=160.0)
+                        .fixed_decimals(0)
+                        .suffix("px/s")
+                        .show_value(true),
+                )
+                .on_hover_text("Animated marching-ants speed (+ start->end, - reverses)");
+            flags.record_slider(&r);
+        });
+    }
+    prop_row(ui, "Chevrons", |ui| {
+        if ui
+            .checkbox(&mut style.chevron_enabled, "Enable")
+            .on_hover_text("Draw marching directional chevrons along the route")
+            .changed()
+        {
+            flags.discrete_changed = true;
+        }
+    });
+    if style.chevron_enabled {
+        prop_row(ui, "Spacing", |ui| {
+            let r = ui.add(
+                egui::Slider::new(&mut style.chevron_spacing_px, 12.0..=160.0)
+                    .fixed_decimals(0)
+                    .suffix("px")
+                    .show_value(true),
+            );
+            flags.record_slider(&r);
+        });
+        prop_row(ui, "Speed", |ui| {
+            let r = ui.add(
+                egui::Slider::new(&mut style.chevron_speed_px_s, -160.0..=160.0)
+                    .fixed_decimals(0)
+                    .suffix("px/s")
+                    .show_value(true),
+            );
+            flags.record_slider(&r);
+        });
+    }
+    prop_row(ui, "Comet Pulse", |ui| {
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut style.comet_enabled, "Enable")
+                .on_hover_text("Send a looping bright light pulse along the route")
+                .changed()
+            {
+                flags.discrete_changed = true;
+            }
+            if style.comet_enabled
+                && ui
+                    .color_edit_button_srgba_unmultiplied(&mut style.comet_color)
+                    .on_hover_text("Comet pulse color")
+                    .changed()
+            {
+                flags.discrete_changed = true;
+            }
+        });
+    });
+    if style.comet_enabled {
+        prop_row(ui, "Period (s)", |ui| {
+            let r = ui.add(
+                egui::Slider::new(&mut style.comet_period_s, 0.3..=12.0)
+                    .fixed_decimals(2)
+                    .suffix("s")
+                    .show_value(true),
+            );
+            flags.record_slider(&r);
+        });
+    }
     prop_row(ui, "Draw-On", |ui| {
         ui.horizontal_wrapped(|ui| {
             let mut anim = draw_on_s.is_some();
@@ -4063,6 +4466,8 @@ fn edit_route_style(
             }
         });
     });
+
+    (old, flags)
 }
 
 fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {

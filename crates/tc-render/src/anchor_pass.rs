@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tc_anim::anchor::{
-    camera_view_proj, evaluate_layer_entrance, evaluate_layer_keyframe,
+    camera_view_proj, evaluate_layer_entrance, evaluate_layer_keyframe, evaluate_layer_motion,
     lonlat_to_local_world_scaled, project_anchor, project_anchor_with_globe, project_world_point,
-    sample_path_at, viewport_scale, AnchorScreenTransform, GlobeCamera,
+    sample_path_at, slice_typewriter_text, viewport_scale, AnchorScreenTransform, GlobeCamera,
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, CalloutPreset, CalloutStyle, FontFamily, Layer, LayerKind, OrientationMode,
-    ProjectionMode, Scene, TextStyle,
+    Anchor, CalloutPreset, CalloutStyle, EntranceAnim, FontFamily, Layer, LayerKind,
+    OrientationMode, ProjectionMode, Scene, TextStyle,
 };
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
 use tiny_skia::{
@@ -142,15 +142,18 @@ pub fn render_anchor_layers(
         if opacity_mul <= 0.001 {
             continue;
         }
+        let motion = evaluate_layer_motion(layer, time_s, rs);
         let parent_delta = resolve_parent_delta(layer, layers, time_s);
         let kf = evaluate_layer_keyframe(&layer.keyframes, time_s);
         let kf_scale = kf.as_ref().map(|k| k.scale.max(0.05)).unwrap_or(1.0);
         let kf_alpha = kf.as_ref().map(|k| k.opacity.clamp(0.0, 1.0)).unwrap_or(1.0);
-        let eff_opacity = (kf_alpha * opacity_mul).clamp(0.0, 1.0);
+        let eff_opacity = (kf_alpha * opacity_mul * motion.pulse_mul).clamp(0.0, 1.0);
         if eff_opacity <= 0.001 {
             continue;
         }
         let eff_scale_mul = kf_scale * pop_scale;
+        let is_typewriter = layer.entrance_anim == EntranceAnim::Typewriter;
+        let tracking_add = motion.tracking_add_px;
         let override_anchor = |base: &Anchor| -> Anchor {
             if let Some(ref k) = kf {
                 Anchor {
@@ -170,7 +173,7 @@ pub fn render_anchor_layers(
         let apply_delta = |mut a: Anchor| -> Anchor {
             a.lon = wrap_lon(a.lon + parent_delta.0);
             a.lat += parent_delta.1;
-            a.height += parent_delta.2;
+            a.height += parent_delta.2 + motion.height_add_px;
             a
         };
         let zoom_scale = |a: &Anchor| -> f32 {
@@ -219,14 +222,16 @@ pub fn render_anchor_layers(
                         rs,
                     );
                     let squash = standing_squash_dispatch(gc_ref, &eff, cam.pitch);
+                    let base_x = tx.screen_pos.x + motion.offset_px[0];
+                    let base_y = tx.screen_pos.y + motion.offset_px[1];
                     let (pin_cx, pin_cy) = if eff.orientation == OrientationMode::Standing3D {
                         let lift = r * squash + 2.0 * rs;
                         (
-                            tx.screen_pos.x + lift * tx.rotation_rad.sin(),
-                            tx.screen_pos.y - lift * tx.rotation_rad.cos(),
+                            base_x + lift * tx.rotation_rad.sin(),
+                            base_y - lift * tx.rotation_rad.cos(),
                         )
                     } else {
-                        (tx.screen_pos.x, tx.screen_pos.y)
+                        (base_x, base_y)
                     };
                     if *pulse_enabled {
                         let pulse_y_squash = if eff.orientation == OrientationMode::FlatOnMap {
@@ -285,7 +290,7 @@ pub fn render_anchor_layers(
                                     1.0,
                                 )
                             };
-                        draw_text_transformed(
+                        draw_text_transformed_tracked(
                             pixmap,
                             bundled_font(FontFamily::Sans),
                             label,
@@ -294,6 +299,7 @@ pub fn render_anchor_layers(
                             &style,
                             lbl_rot,
                             lbl_squash,
+                            0.0,
                         );
                     }
                 }
@@ -359,16 +365,24 @@ pub fn render_anchor_layers(
                             }
                             _ => 1.0,
                         };
-                        draw_text_transformed(
-                            pixmap,
-                            bundled_font(style.font_family),
-                            text,
-                            tx.screen_pos.x,
-                            tx.screen_pos.y,
-                            &scaled,
-                            tx.rotation_rad,
-                            pitch_squash,
-                        );
+                        let shown_text = if is_typewriter {
+                            slice_typewriter_text(text, motion.char_frac)
+                        } else {
+                            text.as_str()
+                        };
+                        if !shown_text.is_empty() {
+                            draw_text_transformed_tracked(
+                                pixmap,
+                                bundled_font(style.font_family),
+                                shown_text,
+                                tx.screen_pos.x + motion.offset_px[0],
+                                tx.screen_pos.y + motion.offset_px[1],
+                                &scaled,
+                                tx.rotation_rad,
+                                pitch_squash,
+                                tracking_add,
+                            );
+                        }
                     }
                 }
             }
@@ -410,14 +424,16 @@ pub fn render_anchor_layers(
                         h,
                         rs,
                     );
+                    let base_x = tx.screen_pos.x + motion.offset_px[0];
+                    let base_y = tx.screen_pos.y + motion.offset_px[1];
                     let (cx, cy, draw_h) = if effective_anchor.orientation == OrientationMode::Standing3D {
                         let dh_eff = (dh * standing_squash_dispatch(gc_ref, &effective_anchor, cam.pitch)).max(1.0);
                         // Position bottom-center at `tx.screen_pos` so standing image rests on ground/stem.
-                        let cx = tx.screen_pos.x + dh_eff * 0.5 * tx.rotation_rad.sin();
-                        let cy = tx.screen_pos.y - dh_eff * 0.5 * tx.rotation_rad.cos();
+                        let cx = base_x + dh_eff * 0.5 * tx.rotation_rad.sin();
+                        let cy = base_y - dh_eff * 0.5 * tx.rotation_rad.cos();
                         (cx, cy, dh_eff)
                     } else {
-                        (tx.screen_pos.x, tx.screen_pos.y, dh)
+                        (base_x, base_y, dh)
                     };
                     blit_image_rotated(
                         pixmap,
@@ -469,13 +485,40 @@ pub fn render_anchor_layers(
                         let progress = ((eff_counter_t - layer.in_s)
                             / (layer.out_s - layer.in_s).max(1e-6))
                         .clamp(0.0, 1.0);
+                        let (shown_title, shown_subtitle) = if is_typewriter {
+                            let t_len = title.chars().count();
+                            let s_len = subtitle.chars().count();
+                            let total = t_len + s_len;
+                            if total == 0 {
+                                ("", "")
+                            } else {
+                                let keep = ((total as f32) * motion.char_frac.clamp(0.0, 1.0))
+                                    .round() as usize;
+                                let t_frac = if t_len > 0 {
+                                    (keep.min(t_len) as f32) / (t_len as f32)
+                                } else {
+                                    1.0
+                                };
+                                let s_frac = if s_len > 0 {
+                                    (keep.saturating_sub(t_len).min(s_len) as f32) / (s_len as f32)
+                                } else {
+                                    1.0
+                                };
+                                (
+                                    slice_typewriter_text(title, t_frac),
+                                    slice_typewriter_text(subtitle, s_frac),
+                                )
+                            }
+                        } else {
+                            (title.as_str(), subtitle.as_str())
+                        };
                         draw_callout_layer(
                             pixmap,
                             bundled_font(style.font_family),
-                            tx.screen_pos.x,
-                            tx.screen_pos.y,
-                            title,
-                            subtitle,
+                            tx.screen_pos.x + motion.offset_px[0],
+                            tx.screen_pos.y + motion.offset_px[1],
+                            shown_title,
+                            shown_subtitle,
                             style,
                             s,
                             eff_opacity,
@@ -1369,7 +1412,7 @@ fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4], 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_transformed(
+fn draw_text_transformed_tracked(
     pixmap: &mut Pixmap,
     font: &FontArc,
     text: &str,
@@ -1378,14 +1421,20 @@ fn draw_text_transformed(
     style: &TextStyle,
     rot_rad: f32,
     y_squash: f32,
+    tracking_add_px: f32,
 ) {
     let scale = PxScale::from(style.font_size);
     let scaled = font.as_scaled(scale);
+    let char_count = text.chars().count();
+    let tracking = if char_count > 1 { tracking_add_px } else { 0.0 };
 
     let mut total_w = 0.0_f32;
-    for ch in text.chars() {
+    for (idx, ch) in text.chars().enumerate() {
         let id = scaled.glyph_id(ch);
         total_w += scaled.h_advance(id);
+        if idx + 1 < char_count {
+            total_w += tracking;
+        }
     }
 
     let mut x = -total_w * 0.5;
@@ -1398,7 +1447,7 @@ fn draw_text_transformed(
     for ch in text.chars() {
         let gid = scaled.glyph_id(ch);
         let glyph = gid.with_scale_and_position(scale, ab_glyph::point(x, 0.0));
-        x += scaled.h_advance(gid);
+        x += scaled.h_advance(gid) + tracking;
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, cov| {

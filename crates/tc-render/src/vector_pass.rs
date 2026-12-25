@@ -2,15 +2,17 @@ use crate::terrain::ElevationField;
 use glam::DVec3;
 use std::f64::consts::PI;
 use tc_anim::anchor::{
-    camera_view_proj, evaluate_layer_entrance, lonlat_to_local_world_scaled, project_world_point,
-    viewport_scale, GlobeCamera,
+    camera_view_proj, evaluate_layer_entrance, evaluate_layer_motion,
+    lonlat_to_local_world_scaled, project_world_point, viewport_scale, GlobeCamera, LayerMotionMod,
 };
 use tc_anim::camera::CameraState;
-use tc_core::project::{LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene};
+use tc_core::project::{
+    EntranceAnim, LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene,
+};
 use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash,
-    Transform,
+    Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Rect, Stroke,
+    StrokeDash, Transform,
 };
 
 pub fn render_vector_layers(
@@ -44,6 +46,12 @@ pub fn render_vector_layers(
         if opacity_mul <= 0.001 {
             continue;
         }
+        let rs = viewport_scale(h as f64) as f32;
+        let motion = evaluate_layer_motion(layer, time_s, rs);
+        let eff_opacity = (opacity_mul * motion.pulse_mul).clamp(0.0, 1.0);
+        if eff_opacity <= 0.001 {
+            continue;
+        }
         match &layer.kind {
             LayerKind::Polygon {
                 rings,
@@ -59,7 +67,10 @@ pub fn render_vector_layers(
                         rings,
                         style,
                         progress,
-                        opacity_mul,
+                        eff_opacity,
+                        time_s,
+                        layer.entrance_anim,
+                        &motion,
                         elev_opt,
                     );
                 } else {
@@ -70,7 +81,10 @@ pub fn render_vector_layers(
                         rings,
                         style,
                         progress,
-                        opacity_mul,
+                        eff_opacity,
+                        time_s,
+                        layer.entrance_anim,
+                        &motion,
                         elev_opt,
                     );
                 }
@@ -91,7 +105,10 @@ pub fn render_vector_layers(
                         style,
                         progress,
                         *curved_arc,
-                        opacity_mul,
+                        eff_opacity,
+                        time_s,
+                        layer.in_s,
+                        &motion,
                         elev_opt,
                     );
                 } else {
@@ -103,7 +120,10 @@ pub fn render_vector_layers(
                         style,
                         progress,
                         *curved_arc,
-                        opacity_mul,
+                        eff_opacity,
+                        time_s,
+                        layer.in_s,
+                        &motion,
                         elev_opt,
                     );
                 }
@@ -262,6 +282,62 @@ pub fn filter_polygon_rings<'a>(
         .collect()
 }
 
+fn build_wipe_rect_path(
+    fill_path: &Path,
+    entrance: EntranceAnim,
+    wipe_frac: f32,
+) -> Option<Path> {
+    if wipe_frac >= 0.999 {
+        return None;
+    }
+    let bounds = fill_path.bounds();
+    let bw = bounds.width();
+    let bh = bounds.height();
+    let frac = wipe_frac.clamp(0.0, 1.0);
+    let rect = match entrance {
+        EntranceAnim::WipeLeftToRight => {
+            let cw = bw * frac;
+            if cw <= 0.01 || bh <= 0.01 {
+                return None;
+            }
+            Rect::from_xywh(bounds.left(), bounds.top() - 2.0, cw, bh + 4.0)?
+        }
+        EntranceAnim::WipeTopToBottom => {
+            let ch = bh * frac;
+            if bw <= 0.01 || ch <= 0.01 {
+                return None;
+            }
+            Rect::from_xywh(bounds.left() - 2.0, bounds.top(), bw + 4.0, ch)?
+        }
+        _ => return None,
+    };
+    Some(PathBuilder::from_rect(rect))
+}
+
+fn is_wipe_entrance(entrance: EntranceAnim) -> bool {
+    matches!(
+        entrance,
+        EntranceAnim::WipeLeftToRight | EntranceAnim::WipeTopToBottom
+    )
+}
+
+fn animated_dash(
+    enabled: bool,
+    stroke_w: f32,
+    speed_px_s: f32,
+    time_s: f64,
+    rs: f32,
+) -> Option<StrokeDash> {
+    if !enabled {
+        return None;
+    }
+    let dash_len = (stroke_w * 3.0).max(4.0 * rs);
+    let gap_len = (stroke_w * 2.0).max(3.0 * rs);
+    let period = dash_len + gap_len;
+    let phase = (-(time_s as f32 * speed_px_s * rs)).rem_euclid(period);
+    StrokeDash::new(vec![dash_len, gap_len], phase)
+}
+
 /// Strokes parallel diagonal hatch lines clipped inside `fill_path` using an antialiased EvenOdd mask.
 pub fn draw_polygon_hatch(
     pixmap: &mut Pixmap,
@@ -269,6 +345,17 @@ pub fn draw_polygon_hatch(
     style: &PolygonStyle,
     opacity_mul: f32,
     rs: f32,
+) {
+    draw_polygon_hatch_clipped(pixmap, fill_path, style, opacity_mul, rs, None);
+}
+
+fn draw_polygon_hatch_clipped(
+    pixmap: &mut Pixmap,
+    fill_path: &Path,
+    style: &PolygonStyle,
+    opacity_mul: f32,
+    rs: f32,
+    wipe_rect: Option<&Path>,
 ) {
     if !style.hatch_enabled || opacity_mul <= 0.001 || style.hatch_color[3] == 0 {
         return;
@@ -283,6 +370,9 @@ pub fn draw_polygon_hatch(
         return;
     };
     mask.fill_path(fill_path, FillRule::EvenOdd, true, Transform::identity());
+    if let Some(wr) = wipe_rect {
+        mask.intersect_path(wr, FillRule::Winding, true, Transform::identity());
+    }
 
     let bounds = fill_path.bounds();
     let min_x = bounds.left().floor().clamp(0.0, w as f32);
@@ -351,6 +441,9 @@ fn draw_polygon_layer(
     style: &PolygonStyle,
     progress: f32,
     opacity_mul: f32,
+    time_s: f64,
+    entrance: EntranceAnim,
+    motion: &LayerMotionMod,
     elevation: Option<&ElevationField>,
 ) {
     if opacity_mul <= 0.001 {
@@ -364,7 +457,8 @@ fn draw_polygon_layer(
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
     let stroke_w = style.stroke_width * rs;
-    let glow_w = style.glow * rs;
+    let eff_glow = style.glow + motion.glow_boost;
+    let glow_w = eff_glow * rs;
     let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
     let projected: Vec<Vec<(f32, f32)>> = filtered
         .into_iter()
@@ -400,8 +494,9 @@ fn draw_polygon_layer(
         }
     }
 
-    // Polygon fill + optional clipped diagonal hatch
-    if style.fill[3] > 0 || style.hatch_enabled {
+    // Polygon fill + optional clipped diagonal hatch (with optional wipe sweep)
+    let wipe_active = is_wipe_entrance(entrance) && motion.wipe_frac < 0.999;
+    if (style.fill[3] > 0 || style.hatch_enabled) && (!wipe_active || motion.wipe_frac > 0.001) {
         let mut pb = PathBuilder::new();
         for ring in &projected {
             pb.move_to(ring[0].0, ring[0].1);
@@ -411,20 +506,55 @@ fn draw_polygon_layer(
             pb.close();
         }
         if let Some(path) = pb.finish() {
+            let wipe_rect = if wipe_active {
+                build_wipe_rect_path(&path, entrance, motion.wipe_frac)
+            } else {
+                None
+            };
+            let fill_mask = if let Some(ref wr) = wipe_rect {
+                let mut m = Mask::new(pixmap.width(), pixmap.height());
+                if let Some(ref mut mask) = m {
+                    mask.fill_path(wr, FillRule::Winding, true, Transform::identity());
+                }
+                m
+            } else {
+                None
+            };
             if style.fill[3] > 0 {
                 let mut paint = Paint::default();
                 let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
                 paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::EvenOdd,
+                    Transform::identity(),
+                    fill_mask.as_ref(),
+                );
             }
             if style.hatch_enabled {
-                draw_polygon_hatch(pixmap, &path, style, opacity_mul * progress, rs);
+                draw_polygon_hatch_clipped(
+                    pixmap,
+                    &path,
+                    style,
+                    opacity_mul * progress,
+                    rs,
+                    wipe_rect.as_ref(),
+                );
             }
         }
     }
 
-    // Glow + crisp outline stroke (supports draw-on trim)
+    // Glow + crisp outline stroke (supports draw-on trim and animated dashes)
+    let dash = animated_dash(
+        style.stroke_dashed,
+        stroke_w,
+        style.stroke_dash_speed_px_s,
+        time_s,
+        rs,
+    );
+    let glow_alpha = ((64.0 + motion.glow_boost * 6.0) * opacity_mul).clamp(0.0, 180.0) as u8;
     for ring in &projected {
         let trimmed = trim_points(ring, progress);
         if trimmed.len() < 2 {
@@ -440,19 +570,20 @@ fn draw_polygon_layer(
         }
         let Some(path) = pb.finish() else { continue };
 
-        if style.glow > 0.5 {
+        if eff_glow > 0.5 && glow_alpha > 0 {
             let mut g_paint = Paint::default();
             g_paint.set_color(Color::from_rgba8(
                 style.stroke[0],
                 style.stroke[1],
                 style.stroke[2],
-                (64.0 * opacity_mul) as u8,
+                glow_alpha,
             ));
             g_paint.anti_alias = true;
             let g_stroke = Stroke {
                 width: stroke_w + glow_w * 1.4,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
+                dash: dash.clone(),
                 ..Stroke::default()
             };
             pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
@@ -470,9 +601,258 @@ fn draw_polygon_layer(
             width: stroke_w,
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
+            dash: dash.clone(),
             ..Stroke::default()
         };
         pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn polyline_length(pts: &[(f32, f32)]) -> f32 {
+    pts.windows(2)
+        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+        .sum()
+}
+
+fn sample_screen_polyline(pts: &[(f32, f32)], dist: f32) -> Option<((f32, f32), (f32, f32))> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let mut accum = 0.0_f32;
+    for w in pts.windows(2) {
+        let dx = w[1].0 - w[0].0;
+        let dy = w[1].1 - w[0].1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 1e-5 {
+            continue;
+        }
+        if dist <= accum + len {
+            let u = ((dist - accum) / len).clamp(0.0, 1.0);
+            let px = w[0].0 + dx * u;
+            let py = w[0].1 + dy * u;
+            return Some(((px, py), (dx / len, dy / len)));
+        }
+        accum += len;
+    }
+    None
+}
+
+fn draw_route_chevrons_on_arcs(
+    pixmap: &mut Pixmap,
+    arcs: &[Vec<(f32, f32)>],
+    route_w: f32,
+    style: &RouteStyle,
+    time_s: f64,
+    opacity_mul: f32,
+    rsf: f32,
+) {
+    if !style.chevron_enabled || opacity_mul <= 0.001 {
+        return;
+    }
+    let spacing = style.chevron_spacing_px.clamp(12.0, 160.0) * rsf;
+    if spacing <= 1.0 {
+        return;
+    }
+    let offset = (time_s as f32 * style.chevron_speed_px_s * rsf).rem_euclid(spacing);
+    let half_len = (route_w * 0.9).max(4.0 * rsf);
+    let wing = (route_w * 0.85).max(4.0 * rsf);
+    let stroke_w = (route_w * 0.34).max(1.6 * rsf);
+
+    let mut pb = PathBuilder::new();
+    let mut any = false;
+    let mut global_accum = 0.0_f32;
+    for arc in arcs {
+        let alen = polyline_length(arc);
+        if alen <= 1e-3 {
+            continue;
+        }
+        let mut d = offset - (global_accum.rem_euclid(spacing));
+        if d < 0.0 {
+            d += spacing;
+        }
+        while d < alen {
+            if let Some(((px, py), (tx, ty))) = sample_screen_polyline(arc, d) {
+                let nx = -ty;
+                let ny = tx;
+                pb.move_to(px - tx * half_len + nx * wing, py - ty * half_len + ny * wing);
+                pb.line_to(px + tx * half_len, py + ty * half_len);
+                pb.line_to(px - tx * half_len - nx * wing, py - ty * half_len - ny * wing);
+                any = true;
+            }
+            d += spacing;
+        }
+        global_accum += alen;
+    }
+    if !any {
+        return;
+    }
+    let Some(path) = pb.finish() else {
+        return;
+    };
+
+    // Crisp subtle dark backing + bright chevron stroke so chevrons pop over any basemap
+    let mut back_paint = Paint::default();
+    back_paint.set_color(Color::from_rgba8(
+        0,
+        0,
+        0,
+        (130.0 * opacity_mul).clamp(0.0, 255.0) as u8,
+    ));
+    back_paint.anti_alias = true;
+    let back_stroke = Stroke {
+        width: stroke_w + 1.8 * rsf,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &back_paint, &back_stroke, Transform::identity(), None);
+
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        255,
+        255,
+        255,
+        (235.0 * opacity_mul).clamp(0.0, 255.0) as u8,
+    ));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: stroke_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+fn slice_arcs_range(arcs: &[Vec<(f32, f32)>], start_d: f32, end_d: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let mut accum = 0.0_f32;
+    for arc in arcs {
+        if arc.len() < 2 {
+            continue;
+        }
+        for w in arc.windows(2) {
+            let dx = w[1].0 - w[0].0;
+            let dy = w[1].1 - w[0].1;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 1e-5 {
+                continue;
+            }
+            let s0 = accum;
+            let s1 = accum + len;
+            accum = s1;
+            if s1 <= start_d || s0 >= end_d {
+                continue;
+            }
+            let u0 = ((start_d - s0) / len).clamp(0.0, 1.0);
+            let u1 = ((end_d - s0) / len).clamp(0.0, 1.0);
+            let p0 = (w[0].0 + dx * u0, w[0].1 + dy * u0);
+            let p1 = (w[0].0 + dx * u1, w[0].1 + dy * u1);
+            if out.is_empty() {
+                out.push(p0);
+            }
+            out.push(p1);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_route_comet_on_arcs(
+    pixmap: &mut Pixmap,
+    arcs: &[Vec<(f32, f32)>],
+    route_w: f32,
+    style: &RouteStyle,
+    time_s: f64,
+    in_s: f64,
+    opacity_mul: f32,
+    rsf: f32,
+) {
+    if !style.comet_enabled || opacity_mul <= 0.001 || style.comet_color[3] == 0 {
+        return;
+    }
+    let total_len: f32 = arcs.iter().map(|a| polyline_length(a)).sum();
+    if total_len <= 1.0 {
+        return;
+    }
+    let period = style.comet_period_s.clamp(0.3, 12.0) as f64;
+    let u = ((time_s - in_s).max(0.0) / period).fract() as f32;
+    let head_d = u * total_len;
+    let tail_len = (total_len * 0.14).clamp(18.0 * rsf, 140.0 * rsf).min(total_len);
+    let tail_start = (head_d - tail_len).max(0.0);
+    let c = style.comet_color;
+    let base_a = (c[3] as f32 / 255.0) * opacity_mul;
+
+    const SEGMENTS: usize = 8;
+    let span = (head_d - tail_start).max(0.0);
+    if span > 0.5 {
+        for i in 0..SEGMENTS {
+            let f0 = i as f32 / SEGMENTS as f32;
+            let f1 = (i + 1) as f32 / SEGMENTS as f32;
+            let d0 = tail_start + span * f0;
+            let d1 = tail_start + span * f1;
+            let seg = slice_arcs_range(arcs, d0, d1);
+            if seg.len() < 2 {
+                continue;
+            }
+            let mut pb = PathBuilder::new();
+            pb.move_to(seg[0].0, seg[0].1);
+            for p in &seg[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            let Some(path) = pb.finish() else { continue };
+            let alpha = ((f1.powf(1.6) * base_a) * 255.0).clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(c[0], c[1], c[2], alpha));
+            paint.anti_alias = true;
+            let stroke = Stroke {
+                width: route_w * (0.45 + 0.85 * f1),
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    // Find head position across arcs
+    let mut accum = 0.0_f32;
+    let mut head_pos = None;
+    for arc in arcs {
+        let alen = polyline_length(arc);
+        if head_d <= accum + alen {
+            head_pos = sample_screen_polyline(arc, head_d - accum).map(|(p, _)| p);
+            break;
+        }
+        accum += alen;
+    }
+    if let Some((hx, hy)) = head_pos {
+        let head_r = (route_w * 1.15).max(4.0 * rsf);
+        if let Some(halo) = PathBuilder::from_circle(hx, hy, head_r * 2.1) {
+            let mut hp = Paint::default();
+            hp.set_color(Color::from_rgba8(
+                c[0],
+                c[1],
+                c[2],
+                (base_a * 85.0).clamp(0.0, 255.0) as u8,
+            ));
+            hp.anti_alias = true;
+            pixmap.fill_path(&halo, &hp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(dot) = PathBuilder::from_circle(hx, hy, head_r) {
+            let mut dp = Paint::default();
+            dp.set_color(Color::from_rgba8(
+                c[0],
+                c[1],
+                c[2],
+                (base_a * 255.0).clamp(0.0, 255.0) as u8,
+            ));
+            dp.anti_alias = true;
+            pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+        }
     }
 }
 
@@ -486,6 +866,9 @@ fn draw_route_layer(
     progress: f32,
     curved_arc: bool,
     opacity_mul: f32,
+    time_s: f64,
+    in_s: f64,
+    motion: &LayerMotionMod,
     elevation: Option<&ElevationField>,
 ) {
     if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
@@ -564,6 +947,49 @@ fn draw_route_layer(
     }
     let Some(path) = pb.finish() else { return };
 
+    // 1. Soft outer glow
+    let eff_glow = (style.glow + motion.glow_boost).max(0.0);
+    if eff_glow > 0.5 {
+        let glow_alpha = ((68.0 + motion.glow_boost * 6.0) * opacity_mul).clamp(0.0, 180.0) as u8;
+        if glow_alpha > 0 {
+            let mut g_paint = Paint::default();
+            g_paint.set_color(Color::from_rgba8(
+                style.color[0],
+                style.color[1],
+                style.color[2],
+                glow_alpha,
+            ));
+            g_paint.anti_alias = true;
+            let g_stroke = Stroke {
+                width: route_w + style.casing_width.max(0.0) * 2.0 * rsf + eff_glow * 1.5 * rsf,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
+        }
+    }
+
+    // 2. Contrasting casing stroke underneath
+    if style.casing_width > 0.01 && style.casing_color[3] > 0 {
+        let mut c_paint = Paint::default();
+        c_paint.set_color(Color::from_rgba8(
+            style.casing_color[0],
+            style.casing_color[1],
+            style.casing_color[2],
+            ((style.casing_color[3] as f32) * opacity_mul).clamp(0.0, 255.0) as u8,
+        ));
+        c_paint.anti_alias = true;
+        let c_stroke = Stroke {
+            width: route_w + style.casing_width * 2.0 * rsf,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &c_paint, &c_stroke, Transform::identity(), None);
+    }
+
+    // 3. Main route stroke (with optional animated dashes)
     let mut paint = Paint::default();
     paint.set_color(Color::from_rgba8(
         style.color[0],
@@ -572,11 +998,7 @@ fn draw_route_layer(
         ((style.color[3] as f32) * opacity_mul) as u8,
     ));
     paint.anti_alias = true;
-    let dash = if style.dashed {
-        StrokeDash::new(vec![route_w * 3.0, route_w * 2.0], 0.0)
-    } else {
-        None
-    };
+    let dash = animated_dash(style.dashed, route_w, style.dash_speed_px_s, time_s, rsf);
     let stroke = Stroke {
         width: route_w,
         line_cap: LineCap::Round,
@@ -585,6 +1007,20 @@ fn draw_route_layer(
         ..Stroke::default()
     };
     pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+
+    // 4. Marching chevrons & 5. Looping comet light pulse
+    let single_arc = [trimmed.clone()];
+    draw_route_chevrons_on_arcs(pixmap, &single_arc, route_w, style, time_s, opacity_mul, rsf);
+    draw_route_comet_on_arcs(
+        pixmap,
+        &single_arc,
+        route_w,
+        style,
+        time_s,
+        in_s,
+        opacity_mul,
+        rsf,
+    );
 
     if style.arrow_head {
         let a = trimmed[trimmed.len() - 2];
@@ -869,6 +1305,9 @@ fn draw_polygon_layer_globe(
     style: &PolygonStyle,
     progress: f32,
     opacity_mul: f32,
+    time_s: f64,
+    entrance: EntranceAnim,
+    motion: &LayerMotionMod,
     elevation: Option<&ElevationField>,
 ) {
     if opacity_mul <= 0.001 {
@@ -882,7 +1321,8 @@ fn draw_polygon_layer_globe(
     let h = pixmap.height() as f32;
     let rs = viewport_scale(h as f64) as f32;
     let stroke_w = style.stroke_width * rs;
-    let glow_w = style.glow * rs;
+    let eff_glow = style.glow + motion.glow_boost;
+    let glow_w = eff_glow * rs;
     let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
 
     struct RingGlobeData {
@@ -976,7 +1416,8 @@ fn draw_polygon_layer_globe(
         }
     }
 
-    if style.fill[3] > 0 || style.hatch_enabled {
+    let wipe_active = is_wipe_entrance(entrance) && motion.wipe_frac < 0.999;
+    if (style.fill[3] > 0 || style.hatch_enabled) && (!wipe_active || motion.wipe_frac > 0.001) {
         let mut pb = PathBuilder::new();
         for rd in &ring_data {
             if rd.fill_ring.len() >= 3 {
@@ -988,20 +1429,55 @@ fn draw_polygon_layer_globe(
             }
         }
         if let Some(path) = pb.finish() {
+            let wipe_rect = if wipe_active {
+                build_wipe_rect_path(&path, entrance, motion.wipe_frac)
+            } else {
+                None
+            };
+            let fill_mask = if let Some(ref wr) = wipe_rect {
+                let mut m = Mask::new(pixmap.width(), pixmap.height());
+                if let Some(ref mut mask) = m {
+                    mask.fill_path(wr, FillRule::Winding, true, Transform::identity());
+                }
+                m
+            } else {
+                None
+            };
             if style.fill[3] > 0 {
                 let mut paint = Paint::default();
                 let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
                 paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
                 paint.anti_alias = true;
-                pixmap.fill_path(&path, &paint, FillRule::EvenOdd, Transform::identity(), None);
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::EvenOdd,
+                    Transform::identity(),
+                    fill_mask.as_ref(),
+                );
             }
             if style.hatch_enabled {
-                draw_polygon_hatch(pixmap, &path, style, opacity_mul * progress, rs);
+                draw_polygon_hatch_clipped(
+                    pixmap,
+                    &path,
+                    style,
+                    opacity_mul * progress,
+                    rs,
+                    wipe_rect.as_ref(),
+                );
             }
         }
     }
 
     // Glow + crisp outline stroke along each visible arc (never drawing chords across clipped horizon).
+    let dash = animated_dash(
+        style.stroke_dashed,
+        stroke_w,
+        style.stroke_dash_speed_px_s,
+        time_s,
+        rs,
+    );
+    let glow_alpha = ((64.0 + motion.glow_boost * 6.0) * opacity_mul).clamp(0.0, 180.0) as u8;
     for rd in &ring_data {
         let can_close = !rd.any_clipped && rd.arcs.len() == 1 && progress >= 0.999;
         for arc in &rd.arcs {
@@ -1019,19 +1495,20 @@ fn draw_polygon_layer_globe(
             }
             let Some(path) = pb.finish() else { continue };
 
-            if style.glow > 0.5 {
+            if eff_glow > 0.5 && glow_alpha > 0 {
                 let mut g_paint = Paint::default();
                 g_paint.set_color(Color::from_rgba8(
                     style.stroke[0],
                     style.stroke[1],
                     style.stroke[2],
-                    (64.0 * opacity_mul) as u8,
+                    glow_alpha,
                 ));
                 g_paint.anti_alias = true;
                 let g_stroke = Stroke {
                     width: stroke_w + glow_w * 1.4,
                     line_cap: LineCap::Round,
                     line_join: LineJoin::Round,
+                    dash: dash.clone(),
                     ..Stroke::default()
                 };
                 pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
@@ -1049,6 +1526,7 @@ fn draw_polygon_layer_globe(
                 width: stroke_w,
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
+                dash: dash.clone(),
                 ..Stroke::default()
             };
             pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
@@ -1065,6 +1543,9 @@ fn draw_route_layer_globe(
     progress: f32,
     curved_arc: bool,
     opacity_mul: f32,
+    time_s: f64,
+    in_s: f64,
+    motion: &LayerMotionMod,
     elevation: Option<&ElevationField>,
 ) {
     if points.len() < 2 || progress <= 0.001 || opacity_mul <= 0.001 {
@@ -1117,27 +1598,7 @@ fn draw_route_layer_globe(
     }
     let target_len = total_len * progress.clamp(0.0, 1.0);
 
-    let mut paint = Paint::default();
-    paint.set_color(Color::from_rgba8(
-        style.color[0],
-        style.color[1],
-        style.color[2],
-        ((style.color[3] as f32) * opacity_mul) as u8,
-    ));
-    paint.anti_alias = true;
-    let dash = if style.dashed {
-        StrokeDash::new(vec![route_w * 3.0, route_w * 2.0], 0.0)
-    } else {
-        None
-    };
-    let stroke = Stroke {
-        width: route_w,
-        line_cap: LineCap::Round,
-        line_join: LineJoin::Round,
-        dash,
-        ..Stroke::default()
-    };
-
+    let mut trimmed_arcs: Vec<Vec<(f32, f32)>> = Vec::with_capacity(arcs.len());
     let mut accum = 0.0_f32;
     let mut last_tip: Option<((f32, f32), (f32, f32))> = None;
     for (idx, arc) in arcs.iter().enumerate() {
@@ -1156,19 +1617,101 @@ fn draw_route_layer_globe(
         } else {
             break;
         };
-
         if trimmed.len() >= 2 {
-            let mut pb = PathBuilder::new();
-            pb.move_to(trimmed[0].0, trimmed[0].1);
-            for p in &trimmed[1..] {
-                pb.line_to(p.0, p.1);
-            }
-            if let Some(path) = pb.finish() {
-                pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-            }
             last_tip = Some((trimmed[trimmed.len() - 2], trimmed[trimmed.len() - 1]));
+            trimmed_arcs.push(trimmed);
         }
     }
+    if trimmed_arcs.is_empty() {
+        return;
+    }
+
+    let dash = animated_dash(style.dashed, route_w, style.dash_speed_px_s, time_s, rsf);
+    let eff_glow = (style.glow + motion.glow_boost).max(0.0);
+    let glow_alpha = ((68.0 + motion.glow_boost * 6.0) * opacity_mul).clamp(0.0, 180.0) as u8;
+    let stroke = Stroke {
+        width: route_w,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        dash,
+        ..Stroke::default()
+    };
+
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        style.color[0],
+        style.color[1],
+        style.color[2],
+        ((style.color[3] as f32) * opacity_mul) as u8,
+    ));
+    paint.anti_alias = true;
+
+    for trimmed in &trimmed_arcs {
+        let mut pb = PathBuilder::new();
+        pb.move_to(trimmed[0].0, trimmed[0].1);
+        for p in &trimmed[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        let Some(path) = pb.finish() else { continue };
+
+        if eff_glow > 0.5 && glow_alpha > 0 {
+            let mut g_paint = Paint::default();
+            g_paint.set_color(Color::from_rgba8(
+                style.color[0],
+                style.color[1],
+                style.color[2],
+                glow_alpha,
+            ));
+            g_paint.anti_alias = true;
+            let g_stroke = Stroke {
+                width: route_w + style.casing_width.max(0.0) * 2.0 * rsf + eff_glow * 1.5 * rsf,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &g_paint, &g_stroke, Transform::identity(), None);
+        }
+
+        if style.casing_width > 0.01 && style.casing_color[3] > 0 {
+            let mut c_paint = Paint::default();
+            c_paint.set_color(Color::from_rgba8(
+                style.casing_color[0],
+                style.casing_color[1],
+                style.casing_color[2],
+                ((style.casing_color[3] as f32) * opacity_mul).clamp(0.0, 255.0) as u8,
+            ));
+            c_paint.anti_alias = true;
+            let c_stroke = Stroke {
+                width: route_w + style.casing_width * 2.0 * rsf,
+                line_cap: LineCap::Round,
+                line_join: LineJoin::Round,
+                ..Stroke::default()
+            };
+            pixmap.stroke_path(&path, &c_paint, &c_stroke, Transform::identity(), None);
+        }
+
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+
+    draw_route_chevrons_on_arcs(
+        pixmap,
+        &trimmed_arcs,
+        route_w,
+        style,
+        time_s,
+        opacity_mul,
+        rsf,
+    );
+    draw_route_comet_on_arcs(
+        pixmap,
+        &trimmed_arcs,
+        route_w,
+        style,
+        time_s,
+        in_s,
+        opacity_mul,
+        rsf,
+    );
 
     if style.arrow_head && (progress < 0.999 || end_visible) {
         if let Some((a, b)) = last_tip {

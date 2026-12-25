@@ -1664,3 +1664,116 @@ fn set_project_settings_depth_haze_hex_and_rgba_surface_and_render() {
     let png_bytes = std::fs::read(&png_path).expect("vis03 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn ani01_route_label_motion_presets_roundtrip_and_render() {
+    let tools = tc_mcp::tools::tool_definitions();
+    assert_eq!(tools.as_array().unwrap().len(), 18, "must keep exactly 18 MCP tools");
+
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("ani01.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "title": "ANI-01 Motion Presets", "duration_s": 8.0 }),
+    );
+    assert!(!is_err);
+
+    // Route with marching ants, casing, glow, chevrons, and comet pulse
+    let (is_err, route) = call_tool(
+        &ctx,
+        2,
+        "add_route_layer",
+        json!({
+            "path": proj_str,
+            "name": "Silk Sea Lane",
+            "points": [[106.8, -6.2], [114.5, -2.0], [119.4, -5.1]],
+            "dashed": true,
+            "dash_speed_px_s": 48.0,
+            "casing_width": 2.0,
+            "casing_color": [10, 14, 20, 220],
+            "glow": 8.0,
+            "chevron_enabled": true,
+            "chevron_spacing_px": 36.0,
+            "chevron_speed_px_s": 42.0,
+            "comet_enabled": true,
+            "comet_period_s": 2.0,
+            "comet_color": [255, 250, 220, 255]
+        }),
+    );
+    assert!(!is_err, "add_route_layer failed: {route}");
+    let route_id = route["layer_id"].as_str().unwrap().to_string();
+    assert_eq!(route["dash_speed_px_s"], 48.0);
+    assert_eq!(route["chevron_enabled"], true);
+    assert_eq!(route["comet_enabled"], true);
+
+    // Label with typewriter entrance
+    let (is_err, lbl) = call_tool(
+        &ctx,
+        3,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "NUSANTARA",
+            "lon": 114.5,
+            "lat": -1.5,
+            "entrance_anim": "typewriter",
+            "anim_in_s": 1.2
+        }),
+    );
+    assert!(!is_err, "add_label_layer failed: {lbl}");
+    let lbl_id = lbl["layer_id"].as_str().unwrap().to_string();
+
+    // Update route with pulse_glow idle preset
+    let (is_err, upd) = call_tool(
+        &ctx,
+        4,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": route_id,
+            "idle_anim": "pulse_glow",
+            "idle_speed": 1.5,
+            "chevron_speed_px_s": -50.0
+        }),
+    );
+    assert!(!is_err, "update_or_remove_layer failed: {upd}");
+    assert_eq!(upd["idle_anim"], "pulse_glow");
+    assert_eq!(upd["idle_speed"], 1.5);
+    assert_eq!(upd["chevron_speed_px_s"], -50.0);
+
+    // Verify summary surfaces new fields cleanly
+    let (is_err, summary) = call_tool(&ctx, 5, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    let route_sum = layers.iter().find(|l| l["id"] == route_id).unwrap();
+    let lbl_sum = layers.iter().find(|l| l["id"] == lbl_id).unwrap();
+    assert_eq!(route_sum["idle_anim"], "pulse_glow");
+    assert_eq!(route_sum["dash_speed_px_s"], 48.0);
+    assert_eq!(route_sum["comet_enabled"], true);
+    assert_eq!(lbl_sum["entrance_anim"], "typewriter");
+    assert_eq!(lbl_sum["anim_in_s"], 1.2);
+
+    // Render frame via render_frame_png
+    let png_path = tmp.path().join("ani01_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        6,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 0.6,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("ani01 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

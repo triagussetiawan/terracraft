@@ -610,6 +610,37 @@ fn default_opacity() -> f32 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EntranceAnim {
+    #[default]
+    None,
+    Typewriter,
+    SlideUp,
+    SlideLeft,
+    DropIn,
+    WipeLeftToRight,
+    WipeTopToBottom,
+    TrackingExpand,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum IdleAnim {
+    #[default]
+    None,
+    PulseGlow,
+    Float,
+}
+
+pub fn default_anim_in_s() -> f64 {
+    0.6
+}
+
+pub fn default_idle_speed() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Layer {
     pub id: String,
@@ -629,6 +660,14 @@ pub struct Layer {
     pub fade_out_s: f64,
     #[serde(default)]
     pub pop_in_s: f64,
+    #[serde(default)]
+    pub entrance_anim: EntranceAnim,
+    #[serde(default = "default_anim_in_s")]
+    pub anim_in_s: f64,
+    #[serde(default)]
+    pub idle_anim: IdleAnim,
+    #[serde(default = "default_idle_speed")]
+    pub idle_speed: f32,
     #[serde(default)]
     pub motion_blur: bool,
     #[serde(default)]
@@ -650,6 +689,10 @@ impl Layer {
             fade_in_s: 0.0,
             fade_out_s: 0.0,
             pop_in_s: 0.0,
+            entrance_anim: EntranceAnim::default(),
+            anim_in_s: default_anim_in_s(),
+            idle_anim: IdleAnim::default(),
+            idle_speed: default_idle_speed(),
             motion_blur: false,
             keyframes: Vec::new(),
             kind,
@@ -946,11 +989,35 @@ pub fn default_hatch_color() -> [u8; 4] {
     [255, 255, 255, 160]
 }
 
+pub fn default_route_casing_color() -> [u8; 4] {
+    [12, 16, 24, 220]
+}
+
+pub fn default_chevron_spacing() -> f32 {
+    32.0
+}
+
+pub fn default_chevron_speed() -> f32 {
+    40.0
+}
+
+pub fn default_comet_period_s() -> f32 {
+    2.2
+}
+
+pub fn default_comet_color() -> [u8; 4] {
+    [255, 255, 255, 240]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolygonStyle {
     pub fill: [u8; 4],
     pub stroke: [u8; 4],
     pub stroke_width: f32,
+    #[serde(default)]
+    pub stroke_dashed: bool,
+    #[serde(default)]
+    pub stroke_dash_speed_px_s: f32,
     #[serde(default)]
     pub glow: f32,
     #[serde(default)]
@@ -977,6 +1044,8 @@ impl Default for PolygonStyle {
             fill: [255, 118, 128, 72],
             stroke: [255, 118, 128, 255],
             stroke_width: 4.0,
+            stroke_dashed: false,
+            stroke_dash_speed_px_s: 0.0,
             glow: 10.0,
             dim_outside: 0.0,
             mainland_only: false,
@@ -997,7 +1066,27 @@ pub struct RouteStyle {
     #[serde(default)]
     pub dashed: bool,
     #[serde(default)]
+    pub dash_speed_px_s: f32,
+    #[serde(default)]
     pub arrow_head: bool,
+    #[serde(default)]
+    pub casing_width: f32,
+    #[serde(default = "default_route_casing_color")]
+    pub casing_color: [u8; 4],
+    #[serde(default)]
+    pub glow: f32,
+    #[serde(default)]
+    pub chevron_enabled: bool,
+    #[serde(default = "default_chevron_spacing")]
+    pub chevron_spacing_px: f32,
+    #[serde(default = "default_chevron_speed")]
+    pub chevron_speed_px_s: f32,
+    #[serde(default)]
+    pub comet_enabled: bool,
+    #[serde(default = "default_comet_period_s")]
+    pub comet_period_s: f32,
+    #[serde(default = "default_comet_color")]
+    pub comet_color: [u8; 4],
 }
 
 impl Default for RouteStyle {
@@ -1006,7 +1095,17 @@ impl Default for RouteStyle {
             color: [255, 218, 92, 255],
             width: 5.0,
             dashed: false,
+            dash_speed_px_s: 0.0,
             arrow_head: true,
+            casing_width: 0.0,
+            casing_color: default_route_casing_color(),
+            glow: 0.0,
+            chevron_enabled: false,
+            chevron_spacing_px: default_chevron_spacing(),
+            chevron_speed_px_s: default_chevron_speed(),
+            comet_enabled: false,
+            comet_period_s: default_comet_period_s(),
+            comet_color: default_comet_color(),
         }
     }
 }
@@ -1434,5 +1533,107 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
         assert!((rt.depth_haze - 0.65).abs() < 1e-6);
         assert_eq!(rt.depth_haze_color, [210, 195, 175, 255]);
+    }
+
+    #[test]
+    fn legacy_route_polygon_and_layer_without_ani01_fields_default_and_roundtrip() {
+        let legacy_route: RouteStyle = serde_json::from_value(serde_json::json!({
+            "color": [255, 218, 92, 255],
+            "width": 5.0
+        }))
+        .unwrap();
+        assert!(!legacy_route.dashed);
+        assert_eq!(legacy_route.dash_speed_px_s, 0.0);
+        assert_eq!(legacy_route.casing_width, 0.0);
+        assert_eq!(legacy_route.casing_color, [12, 16, 24, 220]);
+        assert_eq!(legacy_route.glow, 0.0);
+        assert!(!legacy_route.chevron_enabled);
+        assert!((legacy_route.chevron_spacing_px - 32.0).abs() < 1e-6);
+        assert!((legacy_route.chevron_speed_px_s - 40.0).abs() < 1e-6);
+        assert!(!legacy_route.comet_enabled);
+        assert!((legacy_route.comet_period_s - 2.2).abs() < 1e-6);
+        assert_eq!(legacy_route.comet_color, [255, 255, 255, 240]);
+
+        let legacy_poly: PolygonStyle = serde_json::from_value(serde_json::json!({
+            "fill": [255, 118, 128, 72],
+            "stroke": [255, 118, 128, 255],
+            "stroke_width": 4.0
+        }))
+        .unwrap();
+        assert!(!legacy_poly.stroke_dashed);
+        assert_eq!(legacy_poly.stroke_dash_speed_px_s, 0.0);
+
+        let mut layer = Layer::new(
+            "Animated",
+            8.0,
+            LayerKind::Route {
+                points: vec![[100.0, 0.0], [110.0, 2.0]],
+                style: RouteStyle::default(),
+                draw_on_s: None,
+                curved_arc: false,
+                bezier_nodes: Vec::new(),
+            },
+        );
+        let mut layer_val = serde_json::to_value(&layer).unwrap();
+        let obj = layer_val.as_object_mut().unwrap();
+        obj.remove("entrance_anim");
+        obj.remove("anim_in_s");
+        obj.remove("idle_anim");
+        obj.remove("idle_speed");
+        let parsed_layer: Layer = serde_json::from_value(layer_val).unwrap();
+        assert_eq!(parsed_layer.entrance_anim, EntranceAnim::None);
+        assert!((parsed_layer.anim_in_s - 0.6).abs() < 1e-9);
+        assert_eq!(parsed_layer.idle_anim, IdleAnim::None);
+        assert!((parsed_layer.idle_speed - 1.0).abs() < 1e-6);
+
+        layer.entrance_anim = EntranceAnim::WipeLeftToRight;
+        layer.anim_in_s = 1.25;
+        layer.idle_anim = IdleAnim::PulseGlow;
+        layer.idle_speed = 2.0;
+        if let LayerKind::Route { ref mut style, .. } = layer.kind {
+            style.dashed = true;
+            style.dash_speed_px_s = 48.0;
+            style.casing_width = 2.5;
+            style.casing_color = [5, 10, 15, 255];
+            style.glow = 12.0;
+            style.chevron_enabled = true;
+            style.chevron_spacing_px = 40.0;
+            style.chevron_speed_px_s = -35.0;
+            style.comet_enabled = true;
+            style.comet_period_s = 1.8;
+            style.comet_color = [255, 230, 160, 255];
+        }
+        let rt_layer: Layer =
+            serde_json::from_str(&serde_json::to_string(&layer).unwrap()).unwrap();
+        assert_eq!(rt_layer, layer);
+
+        let poly = PolygonStyle {
+            stroke_dashed: true,
+            stroke_dash_speed_px_s: 30.0,
+            ..PolygonStyle::default()
+        };
+        let rt_poly: PolygonStyle =
+            serde_json::from_str(&serde_json::to_string(&poly).unwrap()).unwrap();
+        assert_eq!(rt_poly, poly);
+
+        for (anim, expected) in [
+            (EntranceAnim::None, "\"none\""),
+            (EntranceAnim::Typewriter, "\"typewriter\""),
+            (EntranceAnim::SlideUp, "\"slide_up\""),
+            (EntranceAnim::SlideLeft, "\"slide_left\""),
+            (EntranceAnim::DropIn, "\"drop_in\""),
+            (EntranceAnim::WipeLeftToRight, "\"wipe_left_to_right\""),
+            (EntranceAnim::WipeTopToBottom, "\"wipe_top_to_bottom\""),
+            (EntranceAnim::TrackingExpand, "\"tracking_expand\""),
+        ] {
+            assert_eq!(serde_json::to_string(&anim).unwrap(), expected);
+        }
+        for (idle, expected) in [
+            (IdleAnim::None, "\"none\""),
+            (IdleAnim::PulseGlow, "\"pulse_glow\""),
+            (IdleAnim::Float, "\"float\""),
+        ] {
+            assert_eq!(serde_json::to_string(&idle).unwrap(), expected);
+        }
     }
 }

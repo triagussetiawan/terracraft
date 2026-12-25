@@ -2398,6 +2398,7 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
                     hatch_spacing_px: 10.0,
                     hatch_width_px: 3.0,
                     hatch_color: [255, 255, 255, 220],
+                    ..PolygonStyle::default()
                 },
                 draw_on_s: None,
                 bezier_nodes: Vec::new(),
@@ -2661,5 +2662,172 @@ fn depth_haze_factor_math_and_horizon_pixel_shift() {
     assert_eq!(
         top_draft, top_off,
         "draft_fx=true must skip depth haze cleanly"
+    );
+}
+
+#[test]
+fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
+    use tc_core::project::{EntranceAnim, RouteStyle};
+
+    let w = 320u32;
+    let h = 240u32;
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+
+    // 1. Animated dashed route shifts pixels between t = 0.0 and t = 0.25
+    let mut dash_scene = Scene::default_indonesia("Dash Route");
+    dash_scene.layers.push(Layer::new(
+        "Shipping",
+        10.0,
+        LayerKind::Route {
+            points: vec![[108.0, 0.0], [121.0, 0.0]],
+            style: RouteStyle {
+                color: [255, 210, 60, 255],
+                width: 8.0,
+                dashed: true,
+                dash_speed_px_s: 60.0,
+                arrow_head: false,
+                casing_width: 2.0,
+                glow: 4.0,
+                chevron_enabled: true,
+                ..RouteStyle::default()
+            },
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    ));
+    let mut pm_t0 = Pixmap::new(w, h).unwrap();
+    let mut pm_t25 = Pixmap::new(w, h).unwrap();
+    render_vector_layers(&mut pm_t0, &cam, &dash_scene, 0.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_t25, &cam, &dash_scene, 0.25, ProjectionMode::Mercator, None);
+    assert_ne!(
+        pm_t0.data(),
+        pm_t25.data(),
+        "animated dashed route with chevrons must shift pixels between t=0.0 and t=0.25"
+    );
+
+    // 2. Comet pulse draws bright white pixels along the route path
+    let mut no_comet_scene = Scene::default_indonesia("No Comet");
+    let base_route = RouteStyle {
+        color: [20, 60, 140, 255],
+        width: 8.0,
+        dashed: false,
+        arrow_head: false,
+        ..RouteStyle::default()
+    };
+    no_comet_scene.layers.push(Layer::new(
+        "Trade",
+        10.0,
+        LayerKind::Route {
+            points: vec![[108.0, 0.0], [121.0, 0.0]],
+            style: base_route.clone(),
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    ));
+    let mut comet_scene = Scene::default_indonesia("Comet");
+    comet_scene.layers.push(Layer::new(
+        "Trade",
+        10.0,
+        LayerKind::Route {
+            points: vec![[108.0, 0.0], [121.0, 0.0]],
+            style: RouteStyle {
+                comet_enabled: true,
+                comet_period_s: 2.0,
+                comet_color: [255, 255, 255, 255],
+                ..base_route
+            },
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    ));
+    let mut pm_plain = Pixmap::new(w, h).unwrap();
+    let mut pm_comet = Pixmap::new(w, h).unwrap();
+    render_vector_layers(&mut pm_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_comet, &cam, &comet_scene, 1.0, ProjectionMode::Mercator, None);
+    let bright_comet_px = (0..(w * h) as usize)
+        .filter(|&i| {
+            let idx = i * 4;
+            pm_comet.data()[idx] > pm_plain.data()[idx].saturating_add(120)
+                && pm_comet.data()[idx + 1] > pm_plain.data()[idx + 1].saturating_add(120)
+        })
+        .count();
+    assert!(
+        bright_comet_px > 20,
+        "expected bright comet pulse pixels along route at t=1.0s, got {bright_comet_px}"
+    );
+
+    // Confirm Globe mode also executes comet/chevron/casing/dash path cleanly
+    let mut pm_globe_comet = Pixmap::new(w, h).unwrap();
+    let mut pm_globe_plain = Pixmap::new(w, h).unwrap();
+    render_vector_layers(&mut pm_globe_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Globe, None);
+    render_vector_layers(&mut pm_globe_comet, &cam, &comet_scene, 1.0, ProjectionMode::Globe, None);
+    assert_ne!(
+        pm_globe_plain.data(),
+        pm_globe_comet.data(),
+        "Globe mode comet pulse must alter rendered pixels"
+    );
+
+    // 3. WipeLeftToRight leaves the right side of the polygon fill uncolored at u = 0.4
+    let rect = vec![
+        [109.0, -3.0],
+        [120.0, -3.0],
+        [120.0, 3.0],
+        [109.0, 3.0],
+        [109.0, -3.0],
+    ];
+    let mut wipe_scene = Scene::default_indonesia("Wipe");
+    let mut wipe_layer = Layer::new(
+        "Empire",
+        10.0,
+        LayerKind::Polygon {
+            rings: vec![rect],
+            style: PolygonStyle {
+                fill: [220, 90, 70, 200],
+                stroke: [255, 255, 255, 0],
+                stroke_width: 0.0,
+                glow: 0.0,
+                ..PolygonStyle::default()
+            },
+            draw_on_s: None,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    wipe_layer.in_s = 0.0;
+    wipe_layer.anim_in_s = 1.0;
+    wipe_layer.entrance_anim = EntranceAnim::WipeLeftToRight;
+    wipe_scene.layers.push(wipe_layer);
+
+    let mut pm_full = Pixmap::new(w, h).unwrap();
+    render_vector_layers(&mut pm_full, &cam, &wipe_scene, 1.0, ProjectionMode::Mercator, None);
+    let mid_y = h / 2;
+    let filled_xs: Vec<u32> = (0..w)
+        .filter(|&x| pm_full.pixel(x, mid_y).unwrap().alpha() > 100)
+        .collect();
+    assert!(filled_xs.len() > 40, "full polygon must span >40px horizontally, got {}", filled_xs.len());
+    let min_x = *filled_xs.first().unwrap();
+    let max_x = *filled_xs.last().unwrap();
+    let left_x = min_x + (max_x - min_x) / 4;
+    let right_x = min_x + ((max_x - min_x) * 9) / 10;
+
+    let mut pm_wipe = Pixmap::new(w, h).unwrap();
+    // At u = 0.4, ease_out_cubic = 1 - 0.6^3 = 0.784 -> 90% across bbox must be uncolored
+    render_vector_layers(&mut pm_wipe, &cam, &wipe_scene, 0.4, ProjectionMode::Mercator, None);
+    let left_alpha = pm_wipe.pixel(left_x, mid_y).unwrap().alpha();
+    let right_wipe_alpha = pm_wipe.pixel(right_x, mid_y).unwrap().alpha();
+    assert!(left_alpha > 100, "left side of wiped polygon should be filled, got alpha={left_alpha}");
+    assert_eq!(
+        right_wipe_alpha, 0,
+        "right side (x={right_x}, bbox {min_x}..{max_x}) of wiped polygon should stay uncolored at u=0.4, got alpha={right_wipe_alpha}"
     );
 }

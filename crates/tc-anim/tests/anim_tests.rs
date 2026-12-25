@@ -1,11 +1,12 @@
 use tc_anim::anchor::{
-    evaluate_layer_entrance, project_anchor, resolve_layer_world_anchor, sample_path_at,
+    evaluate_layer_entrance, evaluate_layer_motion, project_anchor, resolve_layer_world_anchor,
+    sample_path_at, slice_typewriter_text, LayerMotionMod,
 };
 use tc_anim::camera::{evaluate_camera, evaluate_scene_camera, CameraState};
 use tc_anim::easing::eval_easing;
 use tc_core::project::{
-    Anchor, CameraKeyframe, EasingKind, Layer, LayerKeyframe, LayerKind, OrientationMode,
-    RouteStyle, Scene,
+    Anchor, CameraKeyframe, EasingKind, EntranceAnim, IdleAnim, Layer, LayerKeyframe, LayerKind,
+    OrientationMode, RouteStyle, Scene,
 };
 
 #[test]
@@ -563,4 +564,95 @@ fn evaluate_projection_handles_sticky_carry_instant_cut_and_smoothstep_crossfade
     ];
     let smid = evaluate_projection(&short_seg, ProjectionMode::Mercator, 0.2);
     assert!((smid.blend - 0.5).abs() < 1e-6);
+}
+
+#[test]
+fn evaluate_layer_motion_presets_and_utf8_typewriter() {
+    let base_layer = Layer::new(
+        "Test",
+        5.0,
+        LayerKind::Route {
+            points: vec![[100.0, 0.0], [110.0, 2.0]],
+            style: RouteStyle::default(),
+            draw_on_s: None,
+            curved_arc: false,
+            bezier_nodes: Vec::new(),
+        },
+    );
+    assert_eq!(
+        evaluate_layer_motion(&base_layer, 1.23, 1.5),
+        LayerMotionMod::IDENTITY
+    );
+
+    // DropIn height decays from 110 -> 0 over anim_in_s
+    let mut drop = base_layer.clone();
+    drop.in_s = 1.0;
+    drop.anim_in_s = 0.8;
+    drop.entrance_anim = EntranceAnim::DropIn;
+    let m0 = evaluate_layer_motion(&drop, 1.0, 1.0);
+    let m_mid = evaluate_layer_motion(&drop, 1.25, 1.0);
+    let m_end = evaluate_layer_motion(&drop, 1.8, 1.0);
+    assert!((m0.height_add_px - 110.0).abs() < 1e-6);
+    assert!(m_mid.height_add_px > 0.0 && m_mid.height_add_px < 110.0);
+    assert!(m_end.height_add_px.abs() < 1e-6);
+
+    // Float oscillates smoothly around 0 in [-10, 10]
+    let mut floater = base_layer.clone();
+    floater.in_s = 0.0;
+    floater.idle_anim = IdleAnim::Float;
+    floater.idle_speed = 1.0;
+    let f0 = evaluate_layer_motion(&floater, 0.0, 1.0);
+    let f_peak = evaluate_layer_motion(&floater, 0.5, 1.0);
+    let f_trough = evaluate_layer_motion(&floater, 1.5, 1.0);
+    assert!(f0.height_add_px.abs() < 1e-6);
+    assert!((f_peak.height_add_px - 10.0).abs() < 1e-5);
+    assert!((f_trough.height_add_px + 10.0).abs() < 1e-5);
+
+    // PulseGlow oscillates in [0.72, 1.0] with positive glow boost
+    let mut pulse = base_layer.clone();
+    pulse.in_s = 0.0;
+    pulse.idle_anim = IdleAnim::PulseGlow;
+    pulse.idle_speed = 1.0;
+    let p_peak = evaluate_layer_motion(&pulse, 0.5, 1.0);
+    let p_trough = evaluate_layer_motion(&pulse, 1.5, 1.0);
+    assert!((p_peak.pulse_mul - 1.0).abs() < 1e-5);
+    assert!((p_trough.pulse_mul - 0.72).abs() < 1e-5);
+    assert!(p_peak.glow_boost > p_trough.glow_boost && p_trough.glow_boost >= 4.0);
+
+    // WipeLeftToRight goes 0 -> 1 eased
+    let mut wipe = base_layer.clone();
+    wipe.in_s = 0.0;
+    wipe.anim_in_s = 1.0;
+    wipe.entrance_anim = EntranceAnim::WipeLeftToRight;
+    assert!(evaluate_layer_motion(&wipe, 0.0, 1.0).wipe_frac.abs() < 1e-6);
+    let w_mid = evaluate_layer_motion(&wipe, 0.5, 1.0).wipe_frac;
+    assert!(w_mid > 0.5 && w_mid < 1.0);
+    assert!((evaluate_layer_motion(&wipe, 1.0, 1.0).wipe_frac - 1.0).abs() < 1e-6);
+
+    // SlideUp, SlideLeft, TrackingExpand scale by rs
+    let mut su = base_layer.clone();
+    su.entrance_anim = EntranceAnim::SlideUp;
+    assert!((evaluate_layer_motion(&su, 0.0, 2.0).offset_px[1] - 56.0).abs() < 1e-4);
+    assert!(evaluate_layer_motion(&su, 1.0, 2.0).offset_px[1].abs() < 1e-4);
+
+    let mut sl = base_layer.clone();
+    sl.entrance_anim = EntranceAnim::SlideLeft;
+    assert!((evaluate_layer_motion(&sl, 0.0, 2.0).offset_px[0] - 72.0).abs() < 1e-4);
+
+    let mut tr = base_layer.clone();
+    tr.entrance_anim = EntranceAnim::TrackingExpand;
+    assert!((evaluate_layer_motion(&tr, 0.0, 2.0).tracking_add_px - 16.0).abs() < 1e-4);
+    assert!(evaluate_layer_motion(&tr, 1.0, 2.0).tracking_add_px.abs() < 1e-4);
+
+    // Typewriter UTF-8 safety with multi-byte chars and emoji
+    let mut tw = base_layer;
+    tw.in_s = 0.0;
+    tw.anim_in_s = 1.0;
+    tw.entrance_anim = EntranceAnim::Typewriter;
+    assert!((evaluate_layer_motion(&tw, 0.4, 1.0).char_frac - 0.4).abs() < 1e-5);
+    assert_eq!(slice_typewriter_text("héllo 🌍", 0.0), "");
+    assert_eq!(slice_typewriter_text("héllo 🌍", 0.29), "hé");
+    assert_eq!(slice_typewriter_text("héllo 🌍", 1.0), "héllo 🌍");
+    assert_eq!(slice_typewriter_text("日韓中", 0.34), "日");
+    assert_eq!(slice_typewriter_text("日韓中", 0.67), "日韓");
 }
