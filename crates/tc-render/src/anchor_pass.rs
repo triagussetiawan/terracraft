@@ -15,9 +15,9 @@ use tc_anim::anchor::{
 use tc_anim::camera::CameraState;
 use tc_core::project::{
     Anchor, CalloutPreset, CalloutStyle, EntranceAnim, FontFamily, Layer, LayerKind,
-    OrientationMode, ProjectionMode, Scene, TextStyle,
+    OrientationMode, PinMarkerStyle, ProjectionMode, Scene, TextStyle,
 };
-use tc_geo::projection::{shortest_lon_delta, wrap_lon};
+use tc_geo::projection::{shortest_lon_delta, subdivide_geodesic_segment, wrap_lon};
 use tc_tiles::flags::FlagCache;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
@@ -197,6 +197,7 @@ pub fn render_anchor_layers(
                 anchor,
                 color,
                 radius_px,
+                marker_style,
                 pulse_enabled,
                 pulse_period_s,
                 pulse_max_radius_px,
@@ -238,7 +239,8 @@ pub fn render_anchor_layers(
                     } else {
                         (base_x, base_y)
                     };
-                    if *pulse_enabled {
+                    let elapsed_s = (time_s - layer.in_s).max(0.0);
+                    if *pulse_enabled && *marker_style != PinMarkerStyle::Shockwave {
                         let pulse_y_squash = if eff.orientation == OrientationMode::FlatOnMap {
                             if let Some(gc) = gc_ref {
                                 let p = gc.lonlat_to_world(eff.lon, eff.lat, eff.height);
@@ -249,7 +251,6 @@ pub fn render_anchor_layers(
                         } else {
                             1.0
                         };
-                        let elapsed_s = (time_s - layer.in_s).max(0.0);
                         let max_r = (*pulse_max_radius_px * s).clamp(0.0, 512.0 * rs);
                         draw_pin_pulse_rings(
                             pixmap,
@@ -269,7 +270,27 @@ pub fn render_anchor_layers(
                     }
                     let mut col = *color;
                     col[3] = (col[3] as f32 * eff_opacity) as u8;
-                    draw_pin(pixmap, pin_cx, pin_cy, r, col, eff_opacity);
+                    match *marker_style {
+                        PinMarkerStyle::Dot => draw_pin(pixmap, pin_cx, pin_cy, r, col, eff_opacity),
+                        PinMarkerStyle::TargetReticle => {
+                            draw_pin_target_reticle(pixmap, pin_cx, pin_cy, r, col, eff_opacity, elapsed_s, rs);
+                        }
+                        PinMarkerStyle::Shockwave => {
+                            let max_r = (*pulse_max_radius_px * s).max(r * 2.6).clamp(10.0 * rs, 512.0 * rs);
+                            draw_pin_shockwave(
+                                pixmap,
+                                pin_cx,
+                                pin_cy,
+                                r,
+                                max_r,
+                                *pulse_period_s,
+                                elapsed_s,
+                                col,
+                                eff_opacity,
+                                rs,
+                            );
+                        }
+                    }
                     if !label.is_empty() && s > 0.08 * rs {
                         let style = TextStyle {
                             font_family: FontFamily::Sans,
@@ -277,6 +298,7 @@ pub fn render_anchor_layers(
                             font_size: (24.0 * s).clamp(4.0, 320.0 * rs),
                             stroke_color: [0, 0, 0, (220.0 * eff_opacity) as u8],
                             stroke_width: 3.0 * rs,
+                            letter_spacing: 0.0,
                         };
                         let (lbl_x, lbl_y, lbl_rot, lbl_squash) =
                             if eff.orientation == OrientationMode::Standing3D {
@@ -313,6 +335,7 @@ pub fn render_anchor_layers(
                 text,
                 anchor,
                 style,
+                path_points,
             } => {
                 let eff = apply_delta(override_anchor(anchor));
                 let ground_h_px =
@@ -322,7 +345,46 @@ pub fn render_anchor_layers(
                     ..eff
                 };
                 let zs = zoom_scale(&eff);
-                if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &draped, None, w, h) {
+                let shown_text = if is_typewriter {
+                    slice_typewriter_text(text, motion.char_frac)
+                } else {
+                    text.as_str()
+                };
+                if path_points.len() >= 2 && !shown_text.is_empty() {
+                    let screen_pts = project_text_path_screen(
+                        cam,
+                        vp,
+                        gc_ref,
+                        path_points,
+                        elev_opt,
+                        w,
+                        h,
+                        rs,
+                    );
+                    if screen_pts.len() >= 2 {
+                        let fs = (style.font_size * eff_scale_mul * zs * rs).clamp(4.0, 260.0 * rs);
+                        let mut c = style.color;
+                        c[3] = (c[3] as f32 * eff_opacity) as u8;
+                        let mut sc = style.stroke_color;
+                        sc[3] = (sc[3] as f32 * eff_opacity) as u8;
+                        let scaled = TextStyle {
+                            color: c,
+                            stroke_color: sc,
+                            font_size: fs,
+                            stroke_width: style.stroke_width * rs,
+                            letter_spacing: style.letter_spacing * rs + tracking_add,
+                            ..style.clone()
+                        };
+                        draw_text_along_path(
+                            pixmap,
+                            bundled_font(style.font_family),
+                            shown_text,
+                            &screen_pts,
+                            &scaled,
+                            motion.offset_px,
+                        );
+                    }
+                } else if let Some(tx) = project_anchor_dispatch(gc_ref, cam, &draped, None, w, h) {
                     let fs = style.font_size * tx.scale * eff_scale_mul * zs * rs;
                     // Real 3D fly-through feel: hide smoothly when zoomed too far out
                     // or when camera flies right through/past the floating label
@@ -370,11 +432,6 @@ pub fn render_anchor_layers(
                             }
                             _ => 1.0,
                         };
-                        let shown_text = if is_typewriter {
-                            slice_typewriter_text(text, motion.char_frac)
-                        } else {
-                            text.as_str()
-                        };
                         if !shown_text.is_empty() {
                             draw_text_transformed_tracked(
                                 pixmap,
@@ -385,7 +442,7 @@ pub fn render_anchor_layers(
                                 &scaled,
                                 tx.rotation_rad,
                                 pitch_squash,
-                                tracking_add,
+                                tracking_add + style.letter_spacing * tx.scale * eff_scale_mul * zs * rs,
                             );
                         }
                     }
@@ -1714,7 +1771,7 @@ pub(crate) fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn stroke_rounded_rect(
+pub(crate) fn stroke_rounded_rect(
     pixmap: &mut Pixmap,
     x: f32,
     y: f32,
@@ -1747,7 +1804,7 @@ pub(crate) fn measure_text_width(font: &FontArc, text: &str, font_size: f32) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_text_aligned(
+pub(crate) fn draw_text_aligned(
     pixmap: &mut Pixmap,
     font: &FontArc,
     text: &str,
@@ -1831,6 +1888,337 @@ fn draw_pin(pixmap: &mut Pixmap, cx: f32, cy: f32, radius: f32, color: [u8; 4], 
         p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
         p.anti_alias = true;
         pixmap.fill_path(&inner, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_target_reticle(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    color: [u8; 4],
+    opacity: f32,
+    elapsed_s: f64,
+    rs: f32,
+) {
+    let outer_r = (radius * 1.9).max(10.0 * rs);
+    let rot = (elapsed_s * 0.75) as f32;
+    let stroke_w = (2.0 * rs).max(1.25);
+
+    // Rotating 4 segmented outer arcs
+    let mut pb = PathBuilder::new();
+    let seg_span = 0.95_f32;
+    const STEPS: usize = 8;
+    for q in 0..4 {
+        let base_a = rot + q as f32 * std::f32::consts::FRAC_PI_2 - seg_span * 0.5;
+        for s in 0..=STEPS {
+            let a = base_a + seg_span * (s as f32 / STEPS as f32);
+            let px = cx + a.cos() * outer_r;
+            let py = cy + a.sin() * outer_r;
+            if s == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+    }
+    if let Some(arcs_path) = pb.finish() {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(
+            color[0],
+            color[1],
+            color[2],
+            (235.0 * opacity).clamp(0.0, 255.0) as u8,
+        ));
+        p.anti_alias = true;
+        let st = Stroke {
+            width: stroke_w,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&arcs_path, &p, &st, Transform::identity(), None);
+    }
+
+    // 4 cardinal crosshair ticks (white crisp backing + accent ticks)
+    let mut ticks = PathBuilder::new();
+    let t_in = outer_r * 0.52;
+    let t_out = outer_r * 1.28;
+    for q in 0..4 {
+        let a = rot + q as f32 * std::f32::consts::FRAC_PI_2;
+        ticks.move_to(cx + a.cos() * t_in, cy + a.sin() * t_in);
+        ticks.line_to(cx + a.cos() * t_out, cy + a.sin() * t_out);
+    }
+    if let Some(tick_path) = ticks.finish() {
+        let mut tp = Paint::default();
+        tp.set_color(Color::from_rgba8(
+            255,
+            255,
+            255,
+            (225.0 * opacity).clamp(0.0, 255.0) as u8,
+        ));
+        tp.anti_alias = true;
+        let st = Stroke {
+            width: (1.5 * rs).max(1.0),
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&tick_path, &tp, &st, Transform::identity(), None);
+    }
+
+    // Center dot
+    let dot_r = (radius * 0.42).max(2.5 * rs);
+    if let Some(inner) = PathBuilder::from_circle(cx, cy, dot_r) {
+        let mut p = Paint::default();
+        p.set_color(Color::from_rgba8(color[0], color[1], color[2], color[3]));
+        p.anti_alias = true;
+        pixmap.fill_path(&inner, &p, FillRule::Winding, Transform::identity(), None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pin_shockwave(
+    pixmap: &mut Pixmap,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    max_r: f32,
+    period_s: f32,
+    elapsed_s: f64,
+    color: [u8; 4],
+    opacity: f32,
+    rs: f32,
+) {
+    let period = (period_s.min(1.2)).max(0.25) as f64;
+    let phase = (elapsed_s.max(0.0) / period).fract() as f32;
+    let eased = 1.0 - (1.0 - phase).powi(3);
+    let ring_r = radius * 0.6 + (max_r - radius * 0.6).max(4.0 * rs) * eased;
+    let ring_a = ((1.0 - phase).powf(1.4) * 245.0 * opacity).clamp(0.0, 255.0) as u8;
+    if ring_a > 0 {
+        let ring_w = (3.0 * rs * (1.0 - phase * 0.55)).max(1.0);
+        stroke_ellipse(
+            pixmap,
+            cx,
+            cy,
+            ring_r,
+            ring_r,
+            ring_w,
+            [color[0], color[1], color[2], ring_a],
+        );
+    }
+
+    // Secondary trailing shock ring
+    let phase2 = (phase - 0.14).rem_euclid(1.0);
+    let eased2 = 1.0 - (1.0 - phase2).powi(3);
+    let ring_r2 = radius * 0.4 + (max_r * 0.78 - radius * 0.4).max(2.0 * rs) * eased2;
+    let ring_a2 = ((1.0 - phase2).powf(1.8) * 185.0 * opacity).clamp(0.0, 255.0) as u8;
+    if ring_a2 > 0 {
+        stroke_ellipse(
+            pixmap,
+            cx,
+            cy,
+            ring_r2,
+            ring_r2,
+            (1.6 * rs).max(0.8),
+            [255, 255, 255, ring_a2],
+        );
+    }
+
+    // Fast white inner flash during initial impact burst
+    if phase < 0.25 {
+        let flash = (1.0 - phase / 0.25) * opacity;
+        let fr = radius * (1.0 + 0.9 * (phase / 0.25));
+        if let Some(c) = PathBuilder::from_circle(cx, cy, fr) {
+            let mut fp = Paint::default();
+            fp.set_color(Color::from_rgba8(
+                255,
+                255,
+                255,
+                (flash * 210.0).clamp(0.0, 255.0) as u8,
+            ));
+            fp.anti_alias = true;
+            pixmap.fill_path(&c, &fp, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    draw_pin(pixmap, cx, cy, (radius * 0.75).max(2.5 * rs), color, opacity);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_text_path_screen(
+    cam: &CameraState,
+    vp: glam::Mat4,
+    globe_cam: Option<&GlobeCamera>,
+    path_points: &[[f64; 2]],
+    elevation: Option<&ElevationField>,
+    w: f32,
+    h: f32,
+    rs: f32,
+) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    if let Some(gc) = globe_cam {
+        let mut dense = Vec::new();
+        for win in path_points.windows(2) {
+            let seg = subdivide_geodesic_segment(win[0], win[1], 2.0);
+            if dense.is_empty() {
+                dense.extend_from_slice(&seg);
+            } else {
+                dense.extend_from_slice(&seg[1..]);
+            }
+        }
+        for p in dense {
+            let gh = elevation.map_or(0.0, |e| e.ground_height_px_globe(p[0], p[1], gc));
+            if let Some((sp, _)) = gc.project_lonlat(p[0], p[1], gh) {
+                out.push((sp.x, sp.y));
+            }
+        }
+    } else {
+        for p in path_points {
+            let gh = elevation.map_or(0.0, |e| e.ground_height_px_flat(p[0], p[1], cam));
+            let world = lonlat_to_local_world_scaled(cam, p[0], p[1], gh, rs as f64);
+            if let Some((sp, _)) = project_world_point(vp, world, w, h) {
+                out.push((sp.x, sp.y));
+            }
+        }
+    }
+    out
+}
+
+fn sample_screen_tangent(pts: &[(f32, f32)], dist: f32) -> Option<((f32, f32), (f32, f32))> {
+    let mut accum = 0.0_f32;
+    for win in pts.windows(2) {
+        let dx = win[1].0 - win[0].0;
+        let dy = win[1].1 - win[0].1;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 1e-4 {
+            continue;
+        }
+        if dist <= accum + len || dist <= 0.0 {
+            let u = ((dist - accum) / len).clamp(0.0, 1.0);
+            return Some(((win[0].0 + dx * u, win[0].1 + dy * u), (dx / len, dy / len)));
+        }
+        accum += len;
+    }
+    if let (Some(a), Some(b)) = (pts.get(pts.len().saturating_sub(2)), pts.last()) {
+        let dx = b.0 - a.0;
+        let dy = b.1 - a.1;
+        let len = (dx * dx + dy * dy).sqrt().max(1e-4);
+        return Some((*b, (dx / len, dy / len)));
+    }
+    None
+}
+
+fn draw_text_along_path(
+    pixmap: &mut Pixmap,
+    font: &FontArc,
+    text: &str,
+    raw_pts: &[(f32, f32)],
+    style: &TextStyle,
+    offset_px: [f32; 2],
+) {
+    if text.is_empty() || raw_pts.len() < 2 || style.color[3] == 0 {
+        return;
+    }
+    let mut pts = raw_pts.to_vec();
+    // Auto-reverse right-to-left paths so glyphs never render upside down.
+    if pts.last().unwrap().0 < pts[0].0 - 1.0 {
+        pts.reverse();
+    }
+    let total_len: f32 = pts
+        .windows(2)
+        .map(|w| ((w[1].0 - w[0].0).powi(2) + (w[1].1 - w[0].1).powi(2)).sqrt())
+        .sum();
+    if total_len <= 1.0 {
+        return;
+    }
+
+    let scale = PxScale::from(style.font_size);
+    let scaled = font.as_scaled(scale);
+    let char_count = text.chars().count();
+    let tracking = if char_count > 1 { style.letter_spacing } else { 0.0 };
+    let advances: Vec<f32> = text
+        .chars()
+        .map(|ch| scaled.h_advance(scaled.glyph_id(ch)))
+        .collect();
+    let total_w: f32 =
+        advances.iter().sum::<f32>() + tracking * char_count.saturating_sub(1) as f32;
+
+    let mut cur_d = ((total_len - total_w) * 0.5).clamp(0.0, total_len);
+    let w = pixmap.width() as i32;
+    let h = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+    let baseline_shift = style.font_size * 0.34;
+    let stroke_enabled = style.stroke_width > 0.2 && style.stroke_color[3] > 0;
+    let stroke_r = (style.stroke_width * 0.45).round().clamp(1.0, 4.0) as i32;
+
+    for (idx, ch) in text.chars().enumerate() {
+        let adv = advances[idx];
+        let center_d = (cur_d + adv * 0.5).clamp(0.0, total_len);
+        cur_d += adv + tracking;
+        let Some(((px, py), (tx, ty))) = sample_screen_tangent(&pts, center_d) else {
+            continue;
+        };
+        let rot = ty.atan2(tx);
+        let cos_r = rot.cos();
+        let sin_r = rot.sin();
+        let cx = px + offset_px[0];
+        let cy = py + offset_px[1];
+        let gid = scaled.glyph_id(ch);
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(-adv * 0.5, baseline_shift));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            if stroke_enabled {
+                let sa_base = style.stroke_color[3] as f32 / 255.0;
+                outlined.draw(|gx, gy, cov| {
+                    let lx = bounds.min.x + gx as f32;
+                    let ly = bounds.min.y + gy as f32;
+                    let bx = (cx + lx * cos_r - ly * sin_r).round() as i32;
+                    let by = (cy + lx * sin_r + ly * cos_r).round() as i32;
+                    let a = (cov * sa_base).clamp(0.0, 1.0);
+                    if a <= 0.01 {
+                        return;
+                    }
+                    for oy in -stroke_r..=stroke_r {
+                        let py_i = by + oy;
+                        if py_i < 0 || py_i >= h {
+                            continue;
+                        }
+                        for ox in -stroke_r..=stroke_r {
+                            if ox * ox + oy * oy > stroke_r * stroke_r {
+                                continue;
+                            }
+                            let px_i = bx + ox;
+                            if px_i < 0 || px_i >= w {
+                                continue;
+                            }
+                            let pi = ((py_i * w + px_i) * 4) as usize;
+                            let inv = 1.0 - a;
+                            data[pi] = (data[pi] as f32 * inv + style.stroke_color[0] as f32 * a) as u8;
+                            data[pi + 1] = (data[pi + 1] as f32 * inv + style.stroke_color[1] as f32 * a) as u8;
+                            data[pi + 2] = (data[pi + 2] as f32 * inv + style.stroke_color[2] as f32 * a) as u8;
+                            data[pi + 3] = 255;
+                        }
+                    }
+                });
+            }
+            let fa_base = style.color[3] as f32 / 255.0;
+            outlined.draw(|gx, gy, cov| {
+                let lx = bounds.min.x + gx as f32;
+                let ly = bounds.min.y + gy as f32;
+                let px_i = (cx + lx * cos_r - ly * sin_r).round() as i32;
+                let py_i = (cy + lx * sin_r + ly * cos_r).round() as i32;
+                if px_i < 0 || py_i < 0 || px_i >= w || py_i >= h {
+                    return;
+                }
+                let a = (cov * fa_base).clamp(0.0, 1.0);
+                let pi = ((py_i * w + px_i) * 4) as usize;
+                let inv = 1.0 - a;
+                data[pi] = (data[pi] as f32 * inv + style.color[0] as f32 * a) as u8;
+                data[pi + 1] = (data[pi + 1] as f32 * inv + style.color[1] as f32 * a) as u8;
+                data[pi + 2] = (data[pi + 2] as f32 * inv + style.color[2] as f32 * a) as u8;
+                data[pi + 3] = 255;
+            });
+        }
     }
 }
 

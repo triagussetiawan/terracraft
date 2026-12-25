@@ -38,7 +38,7 @@ fn call_tool(ctx: &McpContext, id: u64, name: &str, args: Value) -> (bool, Value
 }
 
 #[test]
-fn initialize_and_tools_list_expose_18_brand_neutral_tools() {
+fn initialize_and_tools_list_expose_19_brand_neutral_tools() {
     let tmp = tempdir().unwrap();
     let ctx = make_ctx(tmp.path());
 
@@ -84,6 +84,7 @@ fn initialize_and_tools_list_expose_18_brand_neutral_tools() {
         "add_image_layer",
         "add_audio_track",
         "update_or_remove_layer",
+        "add_overlay_layer",
         "add_callout_layer",
         "add_historical_border",
         "manage_subtitles",
@@ -1233,7 +1234,7 @@ fn font_family_parity_across_label_callout_update_subtitles_and_render_png() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18, "must keep exactly 18 MCP tools");
+    assert_eq!(tools.len(), 19, "must expose 19 MCP tools");
 
     for tname in ["add_label_layer", "add_callout_layer", "update_or_remove_layer"] {
         let tool = tools.iter().find(|t| t["name"] == tname).unwrap();
@@ -1453,7 +1454,7 @@ fn vis02_hatch_and_pulse_mcp_roundtrip_and_render_png() {
         json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {} }),
     );
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     for tool_name in ["add_border_layer", "update_or_remove_layer"] {
         let props = &tools
             .iter()
@@ -1668,7 +1669,7 @@ fn set_project_settings_depth_haze_hex_and_rgba_surface_and_render() {
 #[test]
 fn ani01_route_label_motion_presets_roundtrip_and_render() {
     let tools = tc_mcp::tools::tool_definitions();
-    assert_eq!(tools.as_array().unwrap().len(), 18, "must keep exactly 18 MCP tools");
+    assert_eq!(tools.as_array().unwrap().len(), 19, "must expose 19 MCP tools");
 
     let tmp = tempdir().unwrap();
     let ctx = make_ctx(tmp.path());
@@ -1924,5 +1925,143 @@ fn vis04_border_flag_lift_and_new_callout_presets_roundtrip_and_render() {
     );
     assert!(!is_err, "render_frame_png failed: {render}");
     let png_bytes = std::fs::read(&png_path).expect("vis04 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}
+
+#[test]
+fn vis05_mcp_parity_overlay_curved_label_pin_graticule_and_render() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("vis05.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    let (is_err, _) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({ "path": proj_str, "aspect": "16:9", "duration_s": 8.0 }),
+    );
+    assert!(!is_err);
+
+    let (is_err, settings) = call_tool(
+        &ctx,
+        2,
+        "set_project_settings",
+        json!({
+            "path": proj_str,
+            "graticule": {
+                "enabled": true,
+                "step_deg": 15.0,
+                "color": "#aaccff80",
+                "width_px": 1.5
+            },
+            "camera_fx": {
+                "drift_amount": 0.4,
+                "drift_speed": 0.5,
+                "shakes": [{ "t": 2.0, "duration_s": 0.4, "intensity": 0.9 }]
+            }
+        }),
+    );
+    assert!(!is_err, "set_project_settings failed: {settings}");
+    assert_eq!(settings["graticule"]["enabled"], true);
+    assert_eq!(settings["camera_fx"]["shakes"].as_array().unwrap().len(), 1);
+
+    let (is_err, lbl) = call_tool(
+        &ctx,
+        3,
+        "add_label_layer",
+        json!({
+            "path": proj_str,
+            "text": "JAVA SEA",
+            "lon": 112.0,
+            "lat": -5.0,
+            "font_family": "serif",
+            "letter_spacing": 5.0,
+            "path_points": [[108.0, -5.5], [112.0, -4.5], [116.0, -5.2]]
+        }),
+    );
+    assert!(!is_err, "curved add_label_layer failed: {lbl}");
+    assert_eq!(lbl["path_point_count"], 3);
+    assert_eq!(lbl["letter_spacing"], 5.0);
+
+    let (is_err, pin) = call_tool(
+        &ctx,
+        4,
+        "add_pin_layer",
+        json!({
+            "path": proj_str,
+            "label": "Strait",
+            "lon": 114.5,
+            "lat": 0.5,
+            "marker_style": "target_reticle"
+        }),
+    );
+    assert!(!is_err, "target_reticle add_pin_layer failed: {pin}");
+    assert_eq!(pin["marker_style"], "target_reticle");
+
+    let (is_err, ov) = call_tool(
+        &ctx,
+        5,
+        "add_overlay_layer",
+        json!({
+            "path": proj_str,
+            "title": "Chapter I",
+            "subtitle": "The Spice Islands",
+            "preset": "chapter_title",
+            "x_pct": 0.5,
+            "y_pct": 0.25,
+            "width_pct": 0.5,
+            "in_s": 0.5,
+            "out_s": 5.0,
+            "font_family": "condensed",
+            "entrance_anim": "slide_up",
+            "fade_in_s": 0.25
+        }),
+    );
+    assert!(!is_err, "add_overlay_layer failed: {ov}");
+    let ov_id = ov["layer_id"].as_str().unwrap().to_string();
+    assert_eq!(ov["preset"], "chapter_title");
+
+    // Update overlay preset & title via update_or_remove_layer
+    let (is_err, ov_up) = call_tool(
+        &ctx,
+        6,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": ov_id,
+            "preset": "fact_box",
+            "title": "Key Fact"
+        }),
+    );
+    assert!(!is_err, "update overlay failed: {ov_up}");
+
+    let (is_err, summary) = call_tool(&ctx, 7, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    assert_eq!(summary["graticule"]["enabled"], true);
+    assert_eq!(summary["camera_fx"]["shakes"].as_array().unwrap().len(), 1);
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    assert_eq!(layers[0]["path_point_count"], 3);
+    assert_eq!(layers[1]["marker_style"], "target_reticle");
+    assert_eq!(layers[2]["type"], "overlay2d");
+    assert_eq!(layers[2]["preset"], "fact_box");
+
+    // Offline render_frame_png succeeds and produces a valid PNG
+    let png_path = tmp.path().join("vis05_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        8,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 2.1,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("vis05 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }

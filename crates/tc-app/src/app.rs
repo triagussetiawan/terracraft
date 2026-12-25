@@ -82,6 +82,8 @@ pub struct TerraCraftApp {
     pub post_fx_drag_undo_snapshot: Option<Project>,
     pub globe_atmo_drag_undo_snapshot: Option<Project>,
     pub terrain_drag_undo_snapshot: Option<Project>,
+    pub graticule_drag_undo_snapshot: Option<Project>,
+    pub camera_fx_drag_undo_snapshot: Option<Project>,
     pub effect_drag_undo_snapshot: Option<Project>,
     pub auto_keyframe: bool,
     pub auto_kf_camera_dirty: bool,
@@ -206,6 +208,8 @@ impl TerraCraftApp {
             post_fx_drag_undo_snapshot: None,
             globe_atmo_drag_undo_snapshot: None,
             terrain_drag_undo_snapshot: None,
+            graticule_drag_undo_snapshot: None,
+            camera_fx_drag_undo_snapshot: None,
             effect_drag_undo_snapshot: None,
             auto_keyframe: false,
             auto_kf_camera_dirty: false,
@@ -728,6 +732,8 @@ impl TerraCraftApp {
                 self.subtitle_drag_undo_snapshot = None;
                 self.globe_atmo_drag_undo_snapshot = None;
                 self.terrain_drag_undo_snapshot = None;
+                self.graticule_drag_undo_snapshot = None;
+                self.camera_fx_drag_undo_snapshot = None;
                 self.effect_drag_undo_snapshot = None;
                 self.timeline_zoom = 1.0;
                 self.timeline_scroll_s = 0.0;
@@ -1123,6 +1129,7 @@ impl TerraCraftApp {
                                     },
                                     color: [125, 225, 255, 255],
                                     radius_px: 10.0,
+                                    marker_style: tc_core::project::PinMarkerStyle::Dot,
                                     pulse_enabled: false,
                                     pulse_period_s: tc_core::project::default_pulse_period_s(),
                                     pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -2168,6 +2175,8 @@ impl eframe::App for TerraCraftApp {
                 || self.pen_dragging_node.is_some()
                 || self.pen_drag_target.is_some()
                 || self.terrain_drag_undo_snapshot.is_some()
+                || self.graticule_drag_undo_snapshot.is_some()
+                || self.camera_fx_drag_undo_snapshot.is_some()
                 || self.map_style_drag_undo_snapshot.is_some()
                 || self.globe_atmo_drag_undo_snapshot.is_some()
                 || response.dragged_by(egui::PointerButton::Primary)
@@ -2193,6 +2202,7 @@ impl eframe::App for TerraCraftApp {
                 projection_blend,
                 atmosphere,
                 &self.project.settings.terrain,
+                &self.project.settings.graticule,
                 cfg,
                 tile_draft,
                 None,
@@ -3007,6 +3017,7 @@ mod tests {
                         show_stem: false,
                     },
                     style: tc_core::project::TextStyle::default(),
+                    path_points: Vec::new(),
                 },
             )
         };
@@ -3051,6 +3062,7 @@ mod tests {
                 },
                 color: [255, 0, 0, 255],
                 radius_px: 10.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: tc_core::project::default_pulse_period_s(),
                 pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -3114,6 +3126,7 @@ mod tests {
                 anchor,
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: tc_core::project::default_pulse_period_s(),
                 pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -3127,6 +3140,7 @@ mod tests {
                 text: "Hello".into(),
                 anchor,
                 style: tc_core::project::TextStyle::default(),
+                path_points: Vec::new(),
             },
         ));
         scene.layers.push(Layer::new(

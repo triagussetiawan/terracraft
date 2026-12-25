@@ -1506,6 +1506,9 @@ pub fn draw_bottom_timeline(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                             LayerKind::Callout { .. } => {
                                                 (Color32::from_rgb(198, 152, 74), None)
                                             }
+                                            LayerKind::Overlay2D { .. } => {
+                                                (Color32::from_rgb(122, 108, 178), None)
+                                            }
                                         };
                                         let p_name = l.parent_id.as_deref().and_then(|pid| {
                                             scene

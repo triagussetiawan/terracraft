@@ -8,9 +8,9 @@ use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
     Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
-    CameraKeyframe, EasingKind, EntranceAnim, FontFamily, IdleAnim, Layer, LayerKind,
-    OrientationMode, PolygonStyle, Project, ProjectionMode, RouteStyle, Scene, SubtitleCue,
-    TextStyle, WatermarkCorner,
+    CameraKeyframe, CameraShakeEvent, EasingKind, EntranceAnim, FontFamily, IdleAnim, Layer,
+    LayerKind, OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle, PolygonStyle,
+    Project, ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
@@ -19,10 +19,11 @@ use tc_geo::formats::GeoGeometry;
 use tc_geo::historical::{HistoricalClient, HistoricalEra, HISTORICAL_ERAS};
 use tc_geo::search::SearchClient;
 use tc_render::anchor_pass::{render_anchor_layers, AnchorAssets};
+use tc_render::overlay_pass::render_overlay2d_layers;
 use tc_render::scene::blend_pixmaps_rgba;
 use tc_render::terrain::{dem_tiles_for_visual_coords, is_3d_relief_active, ElevationField};
 use tc_render::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
-use tc_render::vector_pass::render_vector_layers;
+use tc_render::vector_pass::{render_graticule, render_vector_layers};
 use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::cache::DiskTileCache;
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
@@ -132,6 +133,42 @@ pub fn tool_definitions() -> Value {
                             "hillshade_strength": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
                             "sun_azimuth_deg": { "type": "number", "minimum": 0.0, "maximum": 360.0 },
                             "sun_altitude_deg": { "type": "number", "minimum": 5.0, "maximum": 85.0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "graticule": {
+                        "type": "object",
+                        "properties": {
+                            "enabled": { "type": "boolean" },
+                            "step_deg": { "type": "number", "minimum": 5.0, "maximum": 45.0 },
+                            "color": {
+                                "oneOf": [
+                                    rgba_schema,
+                                    { "type": "string", "description": "Hex color '#rrggbb' or '#rrggbbaa'." }
+                                ]
+                            },
+                            "width_px": { "type": "number", "minimum": 0.5, "maximum": 4.0 }
+                        },
+                        "additionalProperties": false
+                    },
+                    "camera_fx": {
+                        "type": "object",
+                        "properties": {
+                            "drift_amount": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                            "drift_speed": { "type": "number", "minimum": 0.05, "maximum": 2.5 },
+                            "shakes": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "t": { "type": "number", "minimum": 0.0 },
+                                        "duration_s": { "type": "number", "minimum": 0.05, "maximum": 3.0 },
+                                        "intensity": { "type": "number", "minimum": 0.0, "maximum": 2.0 }
+                                    },
+                                    "required": ["t"],
+                                    "additionalProperties": false
+                                }
+                            }
                         },
                         "additionalProperties": false
                     },
@@ -266,12 +303,6 @@ pub fn tool_definitions() -> Value {
                     "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Spacing between diagonal hatch lines in px (default: 12.0)." },
                     "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Width of diagonal hatch lines in px (default: 2.0)." },
                     "hatch_color": rgba_schema,
-                    "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
-                    "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
-                    "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
-                    "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
-                    "lift_side_color": rgba_schema,
-                    "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
                     "draw_on_s": {
                         "type": ["array", "null"],
                         "items": { "type": "number" },
@@ -320,6 +351,17 @@ pub fn tool_definitions() -> Value {
                     "color": rgba_schema,
                     "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"], "description": "Bundled font family (default: 'sans')." },
                     "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                    "letter_spacing": { "type": "number", "description": "Extra letter spacing in logical px (default: 0.0)." },
+                    "path_points": {
+                        "type": "array",
+                        "description": "Optional >= 2 [lon, lat] waypoints for curved text following a geographic path.",
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    },
                     "stroke_color": rgba_schema,
                     "stroke_width": { "type": "number", "minimum": 0 }
                 },
@@ -352,6 +394,7 @@ pub fn tool_definitions() -> Value {
                     "motion_blur": { "type": "boolean" },
                     "color": rgba_schema,
                     "radius_px": { "type": "number", "exclusiveMinimum": 0 },
+                    "marker_style": { "type": "string", "enum": ["dot", "target_reticle", "shockwave"], "description": "Pin marker visual style (default: 'dot')." },
                     "pulse_enabled": { "type": "boolean", "description": "Enable animated radar pulse rings behind this pin." },
                     "pulse_period_s": { "type": "number", "minimum": 0.3, "maximum": 6.0, "description": "Pulse cycle period in seconds (default: 1.6)." },
                     "pulse_max_radius_px": { "type": "number", "minimum": 8, "maximum": 160, "description": "Maximum expanded pulse ring radius in px (default: 34.0)." },
@@ -530,9 +573,64 @@ pub fn tool_definitions() -> Value {
                     "pulse_enabled": { "type": "boolean", "description": "Pin only: enable animated radar pulse rings." },
                     "pulse_period_s": { "type": "number", "minimum": 0.3, "maximum": 6.0, "description": "Pin only: pulse cycle period in seconds." },
                     "pulse_max_radius_px": { "type": "number", "minimum": 8, "maximum": 160, "description": "Pin only: maximum expanded pulse ring radius in px." },
-                    "pulse_rings": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Pin only: number of staggered pulse rings." }
+                    "pulse_rings": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Pin only: number of staggered pulse rings." },
+                    "marker_style": { "type": "string", "enum": ["dot", "target_reticle", "shockwave"], "description": "Pin only: marker style." },
+                    "letter_spacing": { "type": "number", "description": "Text only: extra letter spacing in logical px." },
+                    "path_points": {
+                        "type": "array",
+                        "description": "Text only: [lon, lat] path points for curved text (empty = straight label).",
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 2,
+                            "maxItems": 2
+                        }
+                    },
+                    "title": { "type": "string", "description": "Overlay2D only: title text." },
+                    "subtitle": { "type": "string", "description": "Overlay2D only: subtitle/body text." },
+                    "x_pct": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Overlay2D only: normalized screen X center." },
+                    "y_pct": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Overlay2D only: normalized screen Y center." },
+                    "width_pct": { "type": "number", "minimum": 0.08, "maximum": 0.95, "description": "Overlay2D only: normalized box width." },
+                    "font_size": { "type": "number", "exclusiveMinimum": 0, "description": "Overlay2D only: base font size." },
+                    "bg_color": rgba_schema,
+                    "accent_color": rgba_schema,
+                    "text_color": rgba_schema
                 },
                 "required": ["path", "layer_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "add_overlay_layer",
+            "description": "Append a 2D screen-space timeline overlay (chapter_title, photo_frame, or fact_box) rendered after vignette and before subtitles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "title": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "preset": { "type": "string", "enum": ["chapter_title", "photo_frame", "fact_box"] },
+                    "x_pct": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "y_pct": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "width_pct": { "type": "number", "minimum": 0.08, "maximum": 0.95 },
+                    "in_s": { "type": "number", "minimum": 0 },
+                    "out_s": { "type": "number", "minimum": 0 },
+                    "font_family": { "type": "string", "enum": ["sans", "serif", "condensed", "mono"] },
+                    "font_size": { "type": "number", "exclusiveMinimum": 0 },
+                    "image_path": { "type": ["string", "null"] },
+                    "flag_code": { "type": ["string", "null"] },
+                    "bg_color": rgba_schema,
+                    "accent_color": rgba_schema,
+                    "text_color": rgba_schema,
+                    "entrance_anim": { "type": "string", "enum": ["none", "typewriter", "slide_up", "slide_left", "drop_in", "wipe_left_to_right", "wipe_top_to_bottom", "tracking_expand"] },
+                    "anim_in_s": { "type": "number", "minimum": 0 },
+                    "idle_anim": { "type": "string", "enum": ["none", "pulse_glow", "float"] },
+                    "idle_speed": { "type": "number", "minimum": 0.1, "maximum": 8.0 },
+                    "fade_in_s": { "type": "number", "minimum": 0 },
+                    "fade_out_s": { "type": "number", "minimum": 0 },
+                    "pop_in_s": { "type": "number", "minimum": 0 }
+                },
+                "required": ["path", "title"],
                 "additionalProperties": false
             }
         },
@@ -721,6 +819,7 @@ pub fn execute_tool(name: &str, args: &Value, ctx: &McpContext) -> Result<Value,
         "add_image_layer" => tool_add_image_layer(args),
         "add_audio_track" => tool_add_audio_track(args),
         "update_or_remove_layer" => tool_update_or_remove_layer(args),
+        "add_overlay_layer" => tool_add_overlay_layer(args),
         "add_callout_layer" => tool_add_callout_layer(args),
         "add_historical_border" => tool_add_historical_border(args, ctx),
         "manage_subtitles" => tool_manage_subtitles(args),
@@ -853,6 +952,7 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
                 "name": s.name,
                 "duration_s": s.duration_s,
                 "camera_follow_layer_id": s.camera_follow_layer_id,
+                "camera_fx": s.camera_fx,
                 "background": s.background,
                 "effective_background": s.effective_background(&project.settings),
                 "camera_keyframes": s.camera_keyframes,
@@ -869,6 +969,8 @@ fn tool_get_project_summary(args: &Value) -> Result<Value, String> {
         "projection": project.settings.projection,
         "globe_atmosphere": project.settings.globe_atmosphere,
         "terrain": project.settings.terrain,
+        "graticule": project.settings.graticule,
+        "camera_fx": project.scenes.first().map(|s| s.camera_fx.clone()),
         "map_style": project.settings.map_style,
         "post_fx": project.settings.post_fx,
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
@@ -891,6 +993,7 @@ fn layer_summary(layer: &Layer) -> Value {
         LayerKind::Pin { .. } => ("pin", 1, None),
         LayerKind::Image { .. } => ("image", 1, None),
         LayerKind::Callout { .. } => ("callout", 1, None),
+        LayerKind::Overlay2D { .. } => ("overlay2d", 1, None),
     };
     let mut obj = json!({
         "id": layer.id,
@@ -952,19 +1055,43 @@ fn layer_summary(layer: &Layer) -> Value {
             obj["comet_color"] = json!(style.comet_color);
         }
         LayerKind::Pin {
+            marker_style,
             pulse_enabled,
             pulse_period_s,
             pulse_max_radius_px,
             pulse_rings,
             ..
         } => {
+            obj["marker_style"] = json!(pin_marker_style_to_str(*marker_style));
             obj["pulse_enabled"] = json!(pulse_enabled);
             obj["pulse_period_s"] = json!(pulse_period_s);
             obj["pulse_max_radius_px"] = json!(pulse_max_radius_px);
             obj["pulse_rings"] = json!(pulse_rings);
         }
-        LayerKind::Text { style, .. } => {
+        LayerKind::Text {
+            style, path_points, ..
+        } => {
             obj["font_family"] = json!(font_family_to_str(style.font_family));
+            obj["letter_spacing"] = json!(style.letter_spacing);
+            obj["path_point_count"] = json!(path_points.len());
+        }
+        LayerKind::Overlay2D {
+            title,
+            subtitle,
+            x_pct,
+            y_pct,
+            width_pct,
+            style,
+        } => {
+            obj["preset"] = json!(overlay_preset_to_str(style.preset));
+            obj["font_family"] = json!(font_family_to_str(style.font_family));
+            obj["title"] = json!(title);
+            obj["subtitle"] = json!(subtitle);
+            obj["x_pct"] = json!(x_pct);
+            obj["y_pct"] = json!(y_pct);
+            obj["width_pct"] = json!(width_pct);
+            obj["image_path"] = json!(style.image_path);
+            obj["flag_code"] = json!(style.flag_code);
         }
         LayerKind::Callout {
             title,
@@ -1193,6 +1320,81 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
                 parse_finite_f64_value(v, "post_fx.watermark_opacity")?.clamp(0.0, 1.0) as f32;
         }
     }
+    if let Some(grat_val) = args.get("graticule") {
+        let obj = grat_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'graticule' must be an object".to_string())?;
+        if let Some(v) = obj.get("enabled") {
+            project.settings.graticule.enabled = v
+                .as_bool()
+                .ok_or_else(|| "graticule.enabled must be a boolean".to_string())?;
+        }
+        if let Some(v) = obj.get("step_deg") {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| "graticule.step_deg must be a number".to_string())?;
+            project.settings.graticule.step_deg = (n as f32).clamp(5.0, 45.0);
+        }
+        if let Some(v) = obj.get("width_px") {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| "graticule.width_px must be a number".to_string())?;
+            project.settings.graticule.width_px = (n as f32).clamp(0.5, 4.0);
+        }
+        if let Some(v) = obj.get("color") {
+            project.settings.graticule.color = parse_color_hex_or_rgba(v, "graticule.color")?;
+        }
+    }
+    if let Some(fx_val) = args.get("camera_fx") {
+        let obj = fx_val
+            .as_object()
+            .ok_or_else(|| "Parameter 'camera_fx' must be an object".to_string())?;
+        let scene = ensure_first_scene_mut(&mut project);
+        if let Some(v) = obj.get("drift_amount") {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| "camera_fx.drift_amount must be a number".to_string())?;
+            scene.camera_fx.drift_amount = (n as f32).clamp(0.0, 1.0);
+        }
+        if let Some(v) = obj.get("drift_speed") {
+            let n = v
+                .as_f64()
+                .ok_or_else(|| "camera_fx.drift_speed must be a number".to_string())?;
+            scene.camera_fx.drift_speed = (n as f32).clamp(0.05, 2.5);
+        }
+        if let Some(v) = obj.get("shakes") {
+            let arr = v
+                .as_array()
+                .ok_or_else(|| "camera_fx.shakes must be an array".to_string())?;
+            let mut shakes = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s_obj = item
+                    .as_object()
+                    .ok_or_else(|| "Each shake event must be an object".to_string())?;
+                let t = s_obj
+                    .get("t")
+                    .and_then(Value::as_f64)
+                    .ok_or_else(|| "shake.t must be a number".to_string())?;
+                let duration_s = s_obj
+                    .get("duration_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(tc_core::project::default_shake_duration)
+                    .clamp(0.05, 3.0);
+                let intensity = s_obj
+                    .get("intensity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or_else(|| tc_core::project::default_shake_intensity() as f64)
+                    .clamp(0.0, 2.0) as f32;
+                shakes.push(CameraShakeEvent {
+                    t: t.max(0.0),
+                    duration_s,
+                    intensity,
+                });
+            }
+            shakes.sort_by(|a, b| a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal));
+            scene.camera_fx.shakes = shakes;
+        }
+    }
     if let Some(follow_val) = args.get("camera_follow_layer_id") {
         let scene = ensure_first_scene_mut(&mut project);
         if follow_val.is_null() {
@@ -1221,6 +1423,8 @@ fn tool_set_project_settings(args: &Value) -> Result<Value, String> {
         "projection": project.settings.projection,
         "globe_atmosphere": project.settings.globe_atmosphere,
         "terrain": project.settings.terrain,
+        "graticule": project.settings.graticule,
+        "camera_fx": project.scenes.first().map(|s| s.camera_fx.clone()),
         "duration_s": project.scenes.first().map(|s| s.duration_s).unwrap_or(0.0),
         "camera_follow_layer_id": project.scenes.first().and_then(|s| s.camera_follow_layer_id.clone()),
         "default_background": project.settings.default_background,
@@ -1518,6 +1722,13 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
     if let Some(sw) = opt_f64(args, "stroke_width")? {
         style.stroke_width = sw.max(0.0) as f32;
     }
+    if let Some(ls) = opt_f64(args, "letter_spacing")? {
+        style.letter_spacing = ls as f32;
+    }
+    let path_points = match args.get("path_points") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => parse_optional_path_points(v)?,
+    };
 
     let show_shadow = opt_bool(args, "show_shadow")?.unwrap_or(false);
     let show_stem = opt_bool(args, "show_stem")?.unwrap_or(false);
@@ -1526,6 +1737,8 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
     let scene = ensure_first_scene_mut(&mut project);
     let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
 
+    let path_point_count = path_points.len();
+    let letter_spacing = style.letter_spacing;
     let mut layer = Layer::new(
         text,
         out_s,
@@ -1542,6 +1755,7 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
                 show_stem,
             },
             style,
+            path_points,
         },
     );
     layer.in_s = in_s;
@@ -1561,7 +1775,9 @@ fn tool_add_label_layer(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "layer_id": layer_id,
         "name": text,
-        "font_family": font_family_str
+        "font_family": font_family_str,
+        "letter_spacing": letter_spacing,
+        "path_point_count": path_point_count
     }))
 }
 
@@ -1582,6 +1798,10 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
         Some(r) if r > 0.0 => r as f32,
         Some(_) => return Err("Parameter 'radius_px' must be > 0".into()),
         None => 10.0,
+    };
+    let marker_style = match opt_str(args, "marker_style") {
+        None => PinMarkerStyle::Dot,
+        Some(s) => parse_pin_marker_style(s)?,
     };
     let pulse_enabled = opt_bool(args, "pulse_enabled")?.unwrap_or(false);
     let pulse_period_s = opt_f64(args, "pulse_period_s")?
@@ -1615,6 +1835,7 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
             },
             color,
             radius_px,
+            marker_style,
             pulse_enabled,
             pulse_period_s,
             pulse_max_radius_px,
@@ -1634,6 +1855,7 @@ fn tool_add_pin_layer(args: &Value) -> Result<Value, String> {
     Ok(json!({
         "layer_id": layer_id,
         "name": label,
+        "marker_style": pin_marker_style_to_str(marker_style),
         "pulse_enabled": pulse_enabled,
         "pulse_period_s": pulse_period_s,
         "pulse_max_radius_px": pulse_max_radius_px,
@@ -1938,10 +2160,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         Some(v) => Some(parse_rgba_value(v, "lift_side_color")?),
     };
     let poly_vis04_lift_shadow = opt_f64(args, "lift_shadow")?.map(|v| (v as f32).clamp(0.0, 1.0));
-    let callout_preset_arg = match opt_str(args, "preset") {
-        None => None,
-        Some(s) => Some(parse_callout_preset(s)?),
-    };
+    let callout_preset_arg = opt_str(args, "preset").map(String::from);
     let callout_img_arg = opt_nullable_path(args, "image_path")?;
     let callout_stat_a_lbl = opt_str(args, "stat_a_label").map(String::from);
     let callout_stat_a_val = opt_f64(args, "stat_a_value")?;
@@ -1976,6 +2195,38 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         opt_f64(args, "pulse_max_radius_px")?.map(|v| (v as f32).clamp(8.0, 160.0));
     let pulse_rings_arg =
         opt_f64(args, "pulse_rings")?.map(|v| (v.round() as i64).clamp(1, 4) as u8);
+    let marker_style_arg = match opt_str(args, "marker_style") {
+        None => None,
+        Some(s) => Some(parse_pin_marker_style(s)?),
+    };
+    let letter_spacing_arg = opt_f64(args, "letter_spacing")?.map(|v| v as f32);
+    let path_points_arg = match args.get("path_points") {
+        None => None,
+        Some(Value::Null) => Some(Vec::new()),
+        Some(v) => Some(parse_optional_path_points(v)?),
+    };
+    let ov_title_arg = opt_str(args, "title").map(String::from);
+    let ov_subtitle_arg = opt_str(args, "subtitle").map(String::from);
+    let ov_x_arg = opt_f64(args, "x_pct")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let ov_y_arg = opt_f64(args, "y_pct")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let ov_w_arg = opt_f64(args, "width_pct")?.map(|v| (v as f32).clamp(0.08, 0.95));
+    let ov_fs_arg = opt_f64(args, "font_size")?.map(|v| (v as f32).max(6.0));
+    let ov_bg_arg = match args.get("bg_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "bg_color")?),
+    };
+    let ov_accent_arg = match args.get("accent_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "accent_color")?),
+    };
+    let ov_text_col_arg = match args.get("text_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "text_color")?),
+    };
+    let ov_preset_arg = match opt_str(args, "preset") {
+        None => None,
+        Some(s) => Some(s.to_string()),
+    };
     let font_family_arg = match args.get("font_family") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -2144,12 +2395,16 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 None
             }
             LayerKind::Pin {
+                marker_style,
                 pulse_enabled,
                 pulse_period_s,
                 pulse_max_radius_px,
                 pulse_rings,
                 ..
             } => {
+                if let Some(ms) = marker_style_arg {
+                    *marker_style = ms;
+                }
                 if let Some(pe) = pulse_enabled_arg {
                     *pulse_enabled = pe;
                 }
@@ -2170,9 +2425,67 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 ));
                 None
             }
-            LayerKind::Text { style, .. } => {
+            LayerKind::Text {
+                style, path_points, ..
+            } => {
                 if let Some(ff) = font_family_arg {
                     style.font_family = ff;
+                }
+                if let Some(ls) = letter_spacing_arg {
+                    style.letter_spacing = ls;
+                }
+                if let Some(pts) = path_points_arg {
+                    *path_points = pts;
+                }
+                updated_font_family = Some(font_family_to_str(style.font_family));
+                None
+            }
+            LayerKind::Overlay2D {
+                title,
+                subtitle,
+                x_pct,
+                y_pct,
+                width_pct,
+                style,
+            } => {
+                if let Some(ref p) = ov_preset_arg {
+                    style.preset = parse_overlay_preset(p)?;
+                }
+                if let Some(ref t) = ov_title_arg {
+                    *title = t.clone();
+                }
+                if let Some(ref s) = ov_subtitle_arg {
+                    *subtitle = s.clone();
+                }
+                if let Some(x) = ov_x_arg {
+                    *x_pct = x;
+                }
+                if let Some(y) = ov_y_arg {
+                    *y_pct = y;
+                }
+                if let Some(w) = ov_w_arg {
+                    *width_pct = w;
+                }
+                if let Some(ff) = font_family_arg {
+                    style.font_family = ff;
+                }
+                if let Some(fs) = ov_fs_arg {
+                    style.font_size = fs;
+                }
+                if let Some(ref ip) = callout_img_arg {
+                    style.image_path = ip.clone();
+                }
+                if let Some(ref fc) = poly_vis04_flag_code {
+                    style.flag_code = fc.as_deref().map(|s| s.to_ascii_lowercase());
+                }
+                if let Some(c) = ov_bg_arg {
+                    style.bg_color = c;
+                }
+                if let Some(c) = ov_accent_arg {
+                    style.accent_color = c;
+                }
+                if let Some(c) = ov_text_col_arg {
+                    style.text_color = c;
                 }
                 updated_font_family = Some(font_family_to_str(style.font_family));
                 None
@@ -2181,8 +2494,8 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(ff) = font_family_arg {
                     style.font_family = ff;
                 }
-                if let Some(p) = callout_preset_arg {
-                    style.preset = p;
+                if let Some(ref p) = callout_preset_arg {
+                    style.preset = parse_callout_preset(p)?;
                 }
                 if let Some(ref fc) = poly_vis04_flag_code {
                     style.flag_code = fc.as_deref().map(|s| s.to_ascii_lowercase());
@@ -2319,6 +2632,145 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         out["stat_b_color"] = json!(cs.stat_b_color);
     }
     Ok(out)
+}
+
+fn parse_pin_marker_style(s: &str) -> Result<PinMarkerStyle, String> {
+    match s {
+        "dot" => Ok(PinMarkerStyle::Dot),
+        "target_reticle" => Ok(PinMarkerStyle::TargetReticle),
+        "shockwave" => Ok(PinMarkerStyle::Shockwave),
+        other => Err(format!(
+            "Invalid marker_style '{other}' (expected dot, target_reticle, or shockwave)"
+        )),
+    }
+}
+
+fn pin_marker_style_to_str(m: PinMarkerStyle) -> &'static str {
+    match m {
+        PinMarkerStyle::Dot => "dot",
+        PinMarkerStyle::TargetReticle => "target_reticle",
+        PinMarkerStyle::Shockwave => "shockwave",
+    }
+}
+
+fn parse_overlay_preset(s: &str) -> Result<Overlay2DPreset, String> {
+    match s {
+        "chapter_title" => Ok(Overlay2DPreset::ChapterTitle),
+        "photo_frame" => Ok(Overlay2DPreset::PhotoFrame),
+        "fact_box" => Ok(Overlay2DPreset::FactBox),
+        other => Err(format!(
+            "Invalid overlay preset '{other}' (expected chapter_title, photo_frame, or fact_box)"
+        )),
+    }
+}
+
+fn overlay_preset_to_str(p: Overlay2DPreset) -> &'static str {
+    match p {
+        Overlay2DPreset::ChapterTitle => "chapter_title",
+        Overlay2DPreset::PhotoFrame => "photo_frame",
+        Overlay2DPreset::FactBox => "fact_box",
+    }
+}
+
+fn parse_optional_path_points(v: &Value) -> Result<Vec<[f64; 2]>, String> {
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "Parameter 'path_points' must be an array of [lon, lat]".to_string())?;
+    if !arr.is_empty() && arr.len() < 2 {
+        return Err("Parameter 'path_points' must be empty or contain at least 2 points".into());
+    }
+    let mut pts = Vec::with_capacity(arr.len());
+    for item in arr {
+        let pair = item
+            .as_array()
+            .ok_or_else(|| "Each path point must be [lon, lat]".to_string())?;
+        if pair.len() != 2 {
+            return Err("Each path point must have exactly 2 elements".into());
+        }
+        let lon = pair[0]
+            .as_f64()
+            .ok_or_else(|| "Path point lon must be numeric".to_string())?;
+        let lat = pair[1]
+            .as_f64()
+            .ok_or_else(|| "Path point lat must be numeric".to_string())?;
+        pts.push([lon, lat]);
+    }
+    Ok(pts)
+}
+
+fn tool_add_overlay_layer(args: &Value) -> Result<Value, String> {
+    let path = req_path(args, "path")?;
+    let title = req_str(args, "title")?.to_string();
+    let subtitle = opt_str(args, "subtitle").unwrap_or("").to_string();
+    let preset = match opt_str(args, "preset") {
+        None => Overlay2DPreset::ChapterTitle,
+        Some(s) => parse_overlay_preset(s)?,
+    };
+    let x_pct = opt_f64(args, "x_pct")?.unwrap_or(0.5).clamp(0.0, 1.0) as f32;
+    let y_pct = opt_f64(args, "y_pct")?.unwrap_or(0.22).clamp(0.0, 1.0) as f32;
+    let width_pct = opt_f64(args, "width_pct")?.unwrap_or(0.42).clamp(0.08, 0.95) as f32;
+
+    let mut style = Overlay2DStyle {
+        preset,
+        ..Overlay2DStyle::default()
+    };
+    if let Some(s) = opt_str(args, "font_family") {
+        style.font_family = parse_font_family(s)?;
+    }
+    if let Some(fs) = opt_f64(args, "font_size")? {
+        if fs <= 0.0 {
+            return Err("Parameter 'font_size' must be > 0".into());
+        }
+        style.font_size = fs as f32;
+    }
+    if let Some(ip) = opt_nullable_path(args, "image_path")? {
+        style.image_path = ip;
+    }
+    if let Some(fc) = opt_nullable_str(args, "flag_code")? {
+        style.flag_code = fc.map(|s| s.to_ascii_lowercase());
+    }
+    if let Some(v) = args.get("bg_color") {
+        style.bg_color = parse_rgba_value(v, "bg_color")?;
+    }
+    if let Some(v) = args.get("accent_color") {
+        style.accent_color = parse_rgba_value(v, "accent_color")?;
+    }
+    if let Some(v) = args.get("text_color") {
+        style.text_color = parse_rgba_value(v, "text_color")?;
+    }
+
+    let mut project = load_existing(&path)?;
+    let scene = ensure_first_scene_mut(&mut project);
+    let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
+
+    let mut layer = Layer::new(
+        title.clone(),
+        out_s,
+        LayerKind::Overlay2D {
+            title: title.clone(),
+            subtitle,
+            x_pct,
+            y_pct,
+            width_pct,
+            style: style.clone(),
+        },
+    );
+    layer.in_s = in_s;
+    apply_layer_fx(&mut layer, args)?;
+    let layer_id = layer.id.clone();
+    scene.layers.push(layer);
+
+    save_project_atomic(&path, &project).map_err(|e| format!("Failed to save project: {e}"))?;
+
+    Ok(json!({
+        "layer_id": layer_id,
+        "title": title,
+        "preset": overlay_preset_to_str(preset),
+        "font_family": font_family_to_str(style.font_family),
+        "x_pct": x_pct,
+        "y_pct": y_pct,
+        "width_pct": width_pct
+    }))
 }
 
 fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
@@ -2837,6 +3289,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
+        render_graticule(&mut pixmap, &cam, &project.settings.graticule, mode);
         render_vector_layers(
             &mut pixmap,
             &cam,
@@ -2879,6 +3332,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
+        render_graticule(&mut pixmap, &cam, &project.settings.graticule, pb.from);
         render_vector_layers(
             &mut pixmap,
             &cam,
@@ -2923,6 +3377,7 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
+        render_graticule(&mut pixmap_to, &cam, &project.settings.graticule, pb.to);
         render_vector_layers(
             &mut pixmap_to,
             &cam,
@@ -2955,6 +3410,14 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
         &project.settings.post_fx,
         frame_seed,
         false,
+    );
+    render_overlay2d_layers(
+        &mut pixmap,
+        scene,
+        local_t,
+        &mut assets,
+        Some(ctx.tiles.flags()),
+        None,
     );
     tc_render::subtitle_pass::render_subtitles_pass(
         &mut pixmap,

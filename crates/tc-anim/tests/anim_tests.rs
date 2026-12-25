@@ -365,6 +365,7 @@ fn resolve_layer_world_anchor_handles_keyframes_parent_chain_and_cycles() {
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: tc_core::project::default_pulse_period_s(),
                 pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -450,6 +451,7 @@ fn evaluate_scene_camera_blends_across_antimeridian() {
             },
             color: [255, 255, 255, 255],
             radius_px: 8.0,
+            marker_style: tc_core::project::PinMarkerStyle::Dot,
             pulse_enabled: false,
             pulse_period_s: tc_core::project::default_pulse_period_s(),
             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -655,4 +657,66 @@ fn evaluate_layer_motion_presets_and_utf8_typewriter() {
     assert_eq!(slice_typewriter_text("héllo 🌍", 1.0), "héllo 🌍");
     assert_eq!(slice_typewriter_text("日韓中", 0.34), "日");
     assert_eq!(slice_typewriter_text("日韓中", 0.67), "日韓");
+}
+
+#[test]
+fn camera_motion_fx_drift_and_shake_are_deterministic_and_bounded() {
+    use tc_anim::camera::camera_fx_active_in;
+    use tc_core::project::CameraShakeEvent;
+
+    let mut scene = Scene::default_indonesia("MotionFX");
+    scene.camera_keyframes = vec![CameraKeyframe {
+        t: 0.0,
+        lon: 110.0,
+        lat: -2.0,
+        zoom: 6.0,
+        pitch: 15.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+        ease: EasingKind::Linear,
+        projection: None,
+        projection_blend_s: 0.5,
+    }];
+
+    let base = evaluate_camera(&scene.camera_keyframes, 1.5);
+    assert_eq!(evaluate_scene_camera(&scene, 1.5), base);
+    assert!(!camera_fx_active_in(&scene, 1.0, 2.0));
+
+    // Drift varies smoothly and stays proportional to zoom.
+    scene.camera_fx.drift_amount = 0.6;
+    scene.camera_fx.drift_speed = 0.5;
+    let d1 = evaluate_scene_camera(&scene, 0.4);
+    let d2 = evaluate_scene_camera(&scene, 0.9);
+    assert_ne!(d1, base);
+    assert_ne!(d1, d2);
+    assert_eq!(d1, evaluate_scene_camera(&scene, 0.4));
+    assert!(camera_fx_active_in(&scene, 1.0, 2.0));
+
+    // Higher zoom scales angular drift down so screen-space feel stays gentle.
+    let mut zoomed_scene = scene.clone();
+    zoomed_scene.camera_keyframes[0].zoom = 10.0;
+    let dz = evaluate_scene_camera(&zoomed_scene, 0.4);
+    assert!((dz.lon - 110.0).abs() < (d1.lon - 110.0).abs() * 0.25);
+
+    // Impact shake perturbs strictly inside [ev.t, ev.t + ev.duration_s].
+    scene.camera_fx.drift_amount = 0.0;
+    scene.camera_fx.shakes.push(CameraShakeEvent {
+        t: 2.0,
+        duration_s: 0.4,
+        intensity: 1.0,
+    });
+    assert_eq!(evaluate_scene_camera(&scene, 1.95), base);
+    assert_eq!(evaluate_scene_camera(&scene, 2.45), base);
+    assert!(!camera_fx_active_in(&scene, 0.5, 1.9));
+    assert!(camera_fx_active_in(&scene, 1.9, 2.1));
+    assert!(!camera_fx_active_in(&scene, 2.5, 3.0));
+
+    let s_early = evaluate_scene_camera(&scene, 2.05);
+    let s_late = evaluate_scene_camera(&scene, 2.38);
+    assert_ne!(s_early, base);
+    assert!(
+        (s_late.roll - base.roll).abs() + (s_late.lon - base.lon).abs()
+            < (s_early.roll - base.roll).abs() + (s_early.lon - base.lon).abs()
+    );
 }

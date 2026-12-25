@@ -11,7 +11,7 @@ use tc_anim::anchor::{
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    EntranceAnim, LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene,
+    EntranceAnim, GraticuleSettings, LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene,
 };
 use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
 use tc_tiles::flags::FlagCache;
@@ -211,6 +211,144 @@ fn build_rings_path(rings: &[Vec<(f32, f32)>]) -> Option<Path> {
     } else {
         None
     }
+}
+
+/// Renders a cartographic lat/lon graticule grid before user layers in both Flat Mercator
+/// and horizon-clipped 3D Globe projections.
+pub fn render_graticule(
+    pixmap: &mut Pixmap,
+    cam: &CameraState,
+    graticule: &GraticuleSettings,
+    projection: ProjectionMode,
+) {
+    if !graticule.enabled || graticule.color[3] == 0 {
+        return;
+    }
+    let w = pixmap.width() as f32;
+    let h = pixmap.height() as f32;
+    let rs = viewport_scale(h as f64);
+    let rsf = rs as f32;
+    let step = graticule.step_deg.clamp(5.0, 45.0) as f64;
+    let width = (graticule.width_px.clamp(0.5, 4.0) * rsf).max(0.5);
+
+    let mut pb = PathBuilder::new();
+    let mut any = false;
+    let push_polyline = |pb: &mut PathBuilder, any: &mut bool, pts: &[(f32, f32)]| {
+        if pts.len() < 2 {
+            return;
+        }
+        pb.move_to(pts[0].0, pts[0].1);
+        for p in &pts[1..] {
+            pb.line_to(p.0, p.1);
+        }
+        *any = true;
+    };
+
+    if projection == ProjectionMode::Globe {
+        let gc = GlobeCamera::from_camera(cam, w as f64, h as f64);
+        // Meridians
+        let mut lon = -180.0;
+        while lon < 180.0 - 1e-6 {
+            let mut pts = Vec::with_capacity(81);
+            let mut lat = -80.0_f64;
+            while lat <= 80.0 + 1e-6 {
+                pts.push((lon, lat.min(80.0), 0.0));
+                lat += 2.5;
+            }
+            let (arcs, _, _) = project_polyline_clipped_globe(&gc, &pts);
+            for arc in &arcs {
+                push_polyline(&mut pb, &mut any, &arc.screen);
+            }
+            lon += step;
+        }
+        // Parallels
+        let lat_steps = (75.0 / step).floor() as i32;
+        for li in -lat_steps..=lat_steps {
+            let lat = li as f64 * step;
+            let mut pts = Vec::with_capacity(145);
+            let mut lon = -180.0_f64;
+            while lon <= 180.0 + 1e-6 {
+                pts.push((lon.min(180.0), lat, 0.0));
+                lon += 2.5;
+            }
+            let (arcs, _, _) = project_polyline_clipped_globe(&gc, &pts);
+            for arc in &arcs {
+                push_polyline(&mut pb, &mut any, &arc.screen);
+            }
+        }
+    } else {
+        let vp = camera_view_proj(cam, w, h);
+        // Meridians
+        let mut lon = -180.0;
+        while lon < 180.0 - 1e-6 {
+            let mut cur: Vec<(f32, f32)> = Vec::new();
+            let mut lat = -75.0_f64;
+            while lat <= 75.0 + 1e-6 {
+                let world = lonlat_to_local_world_scaled(cam, lon, lat.min(75.0), 0.0, rs);
+                if let Some((sp, _)) = project_world_point(vp, world, w, h) {
+                    if let Some(&prev) = cur.last() {
+                        if (sp.x - prev.0).abs() > w * 0.55 || (sp.y - prev.1).abs() > h * 0.85 {
+                            push_polyline(&mut pb, &mut any, &cur);
+                            cur.clear();
+                        }
+                    }
+                    cur.push((sp.x, sp.y));
+                } else if !cur.is_empty() {
+                    push_polyline(&mut pb, &mut any, &cur);
+                    cur.clear();
+                }
+                lat += 5.0;
+            }
+            push_polyline(&mut pb, &mut any, &cur);
+            lon += step;
+        }
+        // Parallels (start opposite camera longitude so lines never jump across viewport center)
+        let lat_steps = (75.0 / step).floor() as i32;
+        for li in -lat_steps..=lat_steps {
+            let lat = li as f64 * step;
+            let mut cur: Vec<(f32, f32)> = Vec::new();
+            let mut d = -179.9_f64;
+            while d <= 179.9 + 1e-6 {
+                let lon = cam.lon + d.min(179.9);
+                let world = lonlat_to_local_world_scaled(cam, lon, lat, 0.0, rs);
+                if let Some((sp, _)) = project_world_point(vp, world, w, h) {
+                    if let Some(&prev) = cur.last() {
+                        if (sp.x - prev.0).abs() > w * 0.55 || (sp.y - prev.1).abs() > h * 0.85 {
+                            push_polyline(&mut pb, &mut any, &cur);
+                            cur.clear();
+                        }
+                    }
+                    cur.push((sp.x, sp.y));
+                } else if !cur.is_empty() {
+                    push_polyline(&mut pb, &mut any, &cur);
+                    cur.clear();
+                }
+                d += 4.0;
+            }
+            push_polyline(&mut pb, &mut any, &cur);
+        }
+    }
+
+    if !any {
+        return;
+    }
+    let Some(path) = pb.finish() else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(Color::from_rgba8(
+        graticule.color[0],
+        graticule.color[1],
+        graticule.color[2],
+        graticule.color[3],
+    ));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width,
+        line_cap: LineCap::Butt,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
 }
 
 #[allow(clippy::too_many_arguments)]

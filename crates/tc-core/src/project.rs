@@ -331,6 +331,41 @@ impl Default for TerrainSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GraticuleSettings {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_graticule_step")]
+    pub step_deg: f32,
+    #[serde(default = "default_graticule_color")]
+    pub color: [u8; 4],
+    #[serde(default = "default_graticule_width")]
+    pub width_px: f32,
+}
+
+pub fn default_graticule_step() -> f32 {
+    15.0
+}
+
+pub fn default_graticule_color() -> [u8; 4] {
+    [255, 255, 255, 48]
+}
+
+pub fn default_graticule_width() -> f32 {
+    1.0
+}
+
+impl Default for GraticuleSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            step_deg: default_graticule_step(),
+            color: default_graticule_color(),
+            width_px: default_graticule_width(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectSettings {
     pub basemap_id: String,
     pub cache_limit_mb: u64,
@@ -347,6 +382,8 @@ pub struct ProjectSettings {
     pub globe_atmosphere: GlobeAtmosphere,
     #[serde(default)]
     pub terrain: TerrainSettings,
+    #[serde(default)]
+    pub graticule: GraticuleSettings,
 }
 
 impl Default for ProjectSettings {
@@ -361,6 +398,7 @@ impl Default for ProjectSettings {
             projection: ProjectionMode::default(),
             globe_atmosphere: GlobeAtmosphere::default(),
             terrain: TerrainSettings::default(),
+            graticule: GraticuleSettings::default(),
         }
     }
 }
@@ -394,6 +432,57 @@ impl LayerGroup {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraShakeEvent {
+    pub t: f64,
+    #[serde(default = "default_shake_duration")]
+    pub duration_s: f64,
+    #[serde(default = "default_shake_intensity")]
+    pub intensity: f32,
+}
+
+pub fn default_shake_duration() -> f64 {
+    0.35
+}
+
+pub fn default_shake_intensity() -> f32 {
+    0.5
+}
+
+impl CameraShakeEvent {
+    pub fn new(t: f64) -> Self {
+        Self {
+            t,
+            duration_s: default_shake_duration(),
+            intensity: default_shake_intensity(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraMotionFx {
+    #[serde(default)]
+    pub drift_amount: f32,
+    #[serde(default = "default_drift_speed")]
+    pub drift_speed: f32,
+    #[serde(default)]
+    pub shakes: Vec<CameraShakeEvent>,
+}
+
+pub fn default_drift_speed() -> f32 {
+    0.35
+}
+
+impl Default for CameraMotionFx {
+    fn default() -> Self {
+        Self {
+            drift_amount: 0.0,
+            drift_speed: default_drift_speed(),
+            shakes: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub id: String,
     pub name: String,
@@ -406,6 +495,8 @@ pub struct Scene {
     pub camera_keyframes: Vec<CameraKeyframe>,
     #[serde(default)]
     pub camera_follow_layer_id: Option<String>,
+    #[serde(default)]
+    pub camera_fx: CameraMotionFx,
     #[serde(default)]
     pub groups: Vec<LayerGroup>,
     #[serde(default)]
@@ -449,6 +540,7 @@ impl Scene {
                 },
             ],
             camera_follow_layer_id: None,
+            camera_fx: CameraMotionFx::default(),
             groups: Vec::new(),
             layers: Vec::new(),
         }
@@ -808,6 +900,79 @@ pub fn sample_bezier_path(
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PinMarkerStyle {
+    #[default]
+    Dot,
+    TargetReticle,
+    Shockwave,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Overlay2DPreset {
+    #[default]
+    ChapterTitle,
+    PhotoFrame,
+    FactBox,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Overlay2DStyle {
+    #[serde(default)]
+    pub preset: Overlay2DPreset,
+    #[serde(default = "default_overlay_bg")]
+    pub bg_color: [u8; 4],
+    #[serde(default = "default_callout_accent")]
+    pub accent_color: [u8; 4],
+    #[serde(default = "default_callout_text")]
+    pub text_color: [u8; 4],
+    #[serde(default = "default_overlay_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub font_family: FontFamily,
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flag_code: Option<String>,
+}
+
+fn default_overlay_bg() -> [u8; 4] {
+    [20, 24, 31, 225]
+}
+
+fn default_overlay_font_size() -> f32 {
+    28.0
+}
+
+pub fn default_overlay_x() -> f32 {
+    0.5
+}
+
+pub fn default_overlay_y() -> f32 {
+    0.22
+}
+
+pub fn default_overlay_w() -> f32 {
+    0.42
+}
+
+impl Default for Overlay2DStyle {
+    fn default() -> Self {
+        Self {
+            preset: Overlay2DPreset::ChapterTitle,
+            bg_color: default_overlay_bg(),
+            accent_color: default_callout_accent(),
+            text_color: default_callout_text(),
+            font_size: default_overlay_font_size(),
+            font_family: FontFamily::Sans,
+            image_path: None,
+            flag_code: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LayerKind {
@@ -833,12 +998,16 @@ pub enum LayerKind {
         text: String,
         anchor: Anchor,
         style: TextStyle,
+        #[serde(default)]
+        path_points: Vec<[f64; 2]>,
     },
     Pin {
         label: String,
         anchor: Anchor,
         color: [u8; 4],
         radius_px: f32,
+        #[serde(default)]
+        marker_style: PinMarkerStyle,
         #[serde(default)]
         pulse_enabled: bool,
         #[serde(default = "default_pulse_period_s")]
@@ -863,6 +1032,19 @@ pub enum LayerKind {
         anchor: Anchor,
         #[serde(default)]
         style: CalloutStyle,
+    },
+    Overlay2D {
+        title: String,
+        #[serde(default)]
+        subtitle: String,
+        #[serde(default = "default_overlay_x")]
+        x_pct: f32,
+        #[serde(default = "default_overlay_y")]
+        y_pct: f32,
+        #[serde(default = "default_overlay_w")]
+        width_pct: f32,
+        #[serde(default)]
+        style: Overlay2DStyle,
     },
 }
 
@@ -1185,6 +1367,8 @@ pub struct TextStyle {
     pub font_size: f32,
     pub stroke_color: [u8; 4],
     pub stroke_width: f32,
+    #[serde(default)]
+    pub letter_spacing: f32,
 }
 
 impl Default for TextStyle {
@@ -1195,6 +1379,7 @@ impl Default for TextStyle {
             font_size: 42.0,
             stroke_color: [0, 0, 0, 220],
             stroke_width: 4.0,
+            letter_spacing: 0.0,
         }
     }
 }
@@ -1347,6 +1532,7 @@ mod tests {
                 },
                 color: [255, 100, 100, 255],
                 radius_px: 8.0,
+                marker_style: PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: default_pulse_period_s(),
                 pulse_max_radius_px: default_pulse_max_radius(),
@@ -1571,6 +1757,7 @@ mod tests {
             },
             color: [255, 80, 80, 255],
             radius_px: 10.0,
+            marker_style: PinMarkerStyle::Dot,
             pulse_enabled: true,
             pulse_period_s: 2.2,
             pulse_max_radius_px: 48.0,
@@ -1766,5 +1953,150 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&cs).unwrap()).unwrap();
             assert_eq!(rt_cs, cs);
         }
+    }
+
+    #[test]
+    fn legacy_project_and_layers_without_vis05_fields_default_and_roundtrip() {
+        let mut project = Project::default_portrait("Legacy VIS-05");
+        let mut val = serde_json::to_value(&project).unwrap();
+        val["settings"].as_object_mut().unwrap().remove("graticule");
+        val["scenes"][0].as_object_mut().unwrap().remove("camera_fx");
+        let parsed: Project = serde_json::from_value(val).unwrap();
+        assert_eq!(parsed.settings.graticule, GraticuleSettings::default());
+        assert!(!parsed.settings.graticule.enabled);
+        assert!((parsed.settings.graticule.step_deg - 15.0).abs() < 1e-6);
+        assert_eq!(parsed.settings.graticule.color, [255, 255, 255, 48]);
+        assert!((parsed.settings.graticule.width_px - 1.0).abs() < 1e-6);
+        assert_eq!(parsed.scenes[0].camera_fx, CameraMotionFx::default());
+        assert_eq!(parsed.scenes[0].camera_fx.drift_amount, 0.0);
+        assert!((parsed.scenes[0].camera_fx.drift_speed - 0.35).abs() < 1e-6);
+        assert!(parsed.scenes[0].camera_fx.shakes.is_empty());
+
+        let legacy_text: LayerKind = serde_json::from_value(serde_json::json!({
+            "type": "text",
+            "text": "Java Sea",
+            "anchor": { "lon": 110.0, "lat": -5.0 },
+            "style": {
+                "color": [255, 255, 255, 255],
+                "font_size": 32.0,
+                "stroke_color": [0, 0, 0, 220],
+                "stroke_width": 3.0
+            }
+        }))
+        .unwrap();
+        match legacy_text {
+            LayerKind::Text {
+                style, path_points, ..
+            } => {
+                assert!(path_points.is_empty());
+                assert_eq!(style.letter_spacing, 0.0);
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        let legacy_pin: LayerKind = serde_json::from_value(serde_json::json!({
+            "type": "pin",
+            "label": "Strait",
+            "anchor": { "lon": 103.8, "lat": 1.3 },
+            "color": [229, 160, 77, 255],
+            "radius_px": 10.0
+        }))
+        .unwrap();
+        match legacy_pin {
+            LayerKind::Pin { marker_style, .. } => {
+                assert_eq!(marker_style, PinMarkerStyle::Dot);
+            }
+            other => panic!("expected Pin, got {other:?}"),
+        }
+
+        project.settings.graticule = GraticuleSettings {
+            enabled: true,
+            step_deg: 10.0,
+            color: [180, 220, 255, 70],
+            width_px: 1.5,
+        };
+        project.scenes[0].camera_fx = CameraMotionFx {
+            drift_amount: 0.45,
+            drift_speed: 0.5,
+            shakes: vec![CameraShakeEvent {
+                t: 2.0,
+                duration_s: 0.4,
+                intensity: 1.1,
+            }],
+        };
+        project.scenes[0].layers.push(Layer::new(
+            "Curved Sea",
+            6.0,
+            LayerKind::Text {
+                text: "JAVA SEA".into(),
+                anchor: Anchor {
+                    lon: 112.0,
+                    lat: -5.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                style: TextStyle {
+                    letter_spacing: 4.0,
+                    ..TextStyle::default()
+                },
+                path_points: vec![[106.0, -5.0], [112.0, -4.5], [118.0, -5.2]],
+            },
+        ));
+        project.scenes[0].layers.push(Layer::new(
+            "Reticle Pin",
+            6.0,
+            LayerKind::Pin {
+                label: "Target".into(),
+                anchor: Anchor {
+                    lon: 110.0,
+                    lat: -7.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                color: [255, 90, 90, 255],
+                radius_px: 12.0,
+                marker_style: PinMarkerStyle::TargetReticle,
+                pulse_enabled: false,
+                pulse_period_s: default_pulse_period_s(),
+                pulse_max_radius_px: default_pulse_max_radius(),
+                pulse_rings: default_pulse_rings(),
+            },
+        ));
+        for preset in [
+            Overlay2DPreset::ChapterTitle,
+            Overlay2DPreset::PhotoFrame,
+            Overlay2DPreset::FactBox,
+        ] {
+            project.scenes[0].layers.push(Layer::new(
+                "Overlay",
+                5.0,
+                LayerKind::Overlay2D {
+                    title: "Chapter I".into(),
+                    subtitle: "The Spice Routes".into(),
+                    x_pct: 0.5,
+                    y_pct: 0.25,
+                    width_pct: 0.45,
+                    style: Overlay2DStyle {
+                        preset,
+                        font_family: FontFamily::Serif,
+                        image_path: Some(PathBuf::from("assets/photo.png")),
+                        flag_code: Some("id".into()),
+                        ..Overlay2DStyle::default()
+                    },
+                },
+            ));
+        }
+
+        let json = serde_json::to_string_pretty(&project).unwrap();
+        let rt: Project = serde_json::from_str(&json).unwrap();
+        assert_eq!(rt, project);
     }
 }

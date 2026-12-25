@@ -8,9 +8,10 @@ use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, EasingKind,
-    EntranceAnim, FontFamily, IdleAnim, Layer, LayerKind, MapStyle, OrientationMode, PolygonStyle,
-    Project, ProjectionMode, RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, CameraShakeEvent,
+    EasingKind, EntranceAnim, FontFamily, GraticuleSettings, IdleAnim, Layer, LayerKind, MapStyle,
+    OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle, PolygonStyle, Project,
+    ProjectionMode, RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -178,6 +179,8 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.post_fx_drag_undo_snapshot = None;
     app.globe_atmo_drag_undo_snapshot = None;
     app.terrain_drag_undo_snapshot = None;
+    app.graticule_drag_undo_snapshot = None;
+    app.camera_fx_drag_undo_snapshot = None;
     app.effect_drag_undo_snapshot = None;
     app.timeline_zoom = 1.0;
     app.timeline_scroll_s = 0.0;
@@ -286,6 +289,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                             },
                             color: [255, 118, 128, 255],
                             radius_px: 10.0,
+                            marker_style: PinMarkerStyle::Dot,
                             pulse_enabled: false,
                             pulse_period_s: tc_core::project::default_pulse_period_s(),
                             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -315,6 +319,7 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                                 show_stem: false,
                             },
                             style: TextStyle::default(),
+                            path_points: Vec::new(),
                         },
                     ));
                     let new_idx = app.active_scene().layers.len() - 1;
@@ -382,6 +387,29 @@ pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     app.select_layer(new_idx);
                     app.record_snapshot(prev);
                     app.status_msg = "Added Callout layer".into();
+                }
+                if ui.small_button("+ Overlay").clicked() {
+                    let prev = app.project.clone();
+                    let mut layer = Layer::new(
+                        "Overlay",
+                        dur,
+                        LayerKind::Overlay2D {
+                            title: "Chapter Title".into(),
+                            subtitle: "Subtitle or caption".into(),
+                            x_pct: 0.5,
+                            y_pct: 0.22,
+                            width_pct: 0.42,
+                            style: Overlay2DStyle::default(),
+                        },
+                    );
+                    layer.fade_in_s = 0.25;
+                    layer.fade_out_s = 0.25;
+                    layer.pop_in_s = 0.30;
+                    app.active_scene_mut().layers.push(layer);
+                    let new_idx = app.active_scene().layers.len() - 1;
+                    app.select_layer(new_idx);
+                    app.record_snapshot(prev);
+                    app.status_msg = "Added 2D Overlay layer".into();
                 }
                 if ui.small_button("Import Geo").clicked() {
                     app.import_geo_dialog();
@@ -720,6 +748,100 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
 
     ui.add_space(3.0);
 
+    // Compact collapsible Graticule Grid card (Flat Mercator + curved 3D Globe)
+    egui::CollapsingHeader::new(
+        egui::RichText::new("Graticule Grid")
+            .strong()
+            .color(theme::TEXT_PRIMARY),
+    )
+    .id_salt("graticule_section_header")
+    .default_open(app.project.settings.graticule.enabled)
+    .show(ui, |ui| {
+        let mut grat = app.project.settings.graticule.clone();
+        let mut discrete_changed = false;
+        let mut drag_started = false;
+        let mut drag_stopped = false;
+        let mut value_changed = false;
+
+        if ui
+            .checkbox(&mut grat.enabled, "Show Lat/Lon Grid")
+            .on_hover_text("Draw cartographic meridians and parallels under map layers")
+            .changed()
+        {
+            discrete_changed = true;
+        }
+        if grat.enabled {
+            egui::Grid::new("graticule_params_grid")
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| {
+                    let slider_w = (ui.available_width() - 96.0).max(88.0);
+                    ui.spacing_mut().slider_width = slider_w;
+
+                    ui.label(egui::RichText::new("Step").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut grat.step_deg, 5.0..=45.0)
+                            .fixed_decimals(0)
+                            .suffix("°"),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Width").small().color(theme::TEXT_MUTED));
+                    let r = ui.add(
+                        egui::Slider::new(&mut grat.width_px, 0.5..=4.0)
+                            .fixed_decimals(1)
+                            .suffix("px"),
+                    );
+                    drag_started |= r.drag_started();
+                    drag_stopped |= r.drag_stopped();
+                    value_changed |= r.changed();
+                    ui.end_row();
+
+                    ui.label(egui::RichText::new("Color").small().color(theme::TEXT_MUTED));
+                    if ui
+                        .color_edit_button_srgba_unmultiplied(&mut grat.color)
+                        .changed()
+                    {
+                        discrete_changed = true;
+                    }
+                    ui.end_row();
+                });
+            if ui.small_button("Reset").clicked() {
+                grat = GraticuleSettings {
+                    enabled: true,
+                    ..GraticuleSettings::default()
+                };
+                discrete_changed = true;
+            }
+        }
+
+        if discrete_changed {
+            let prev = app.project.clone();
+            app.project.settings.graticule = grat;
+            app.graticule_drag_undo_snapshot = None;
+            app.record_snapshot(prev);
+        } else {
+            if drag_started && app.graticule_drag_undo_snapshot.is_none() {
+                app.graticule_drag_undo_snapshot = Some(app.project.clone());
+            }
+            if value_changed {
+                app.project.settings.graticule = grat;
+            }
+            if drag_stopped {
+                if let Some(prev) = app.graticule_drag_undo_snapshot.take() {
+                    if prev.settings.graticule != app.project.settings.graticule {
+                        app.record_snapshot(prev);
+                    }
+                }
+            }
+        }
+    });
+
+    ui.add_space(3.0);
+
     // Cache size + Clear + Smart Corridor Pre-Cache Path (or live progress + Cancel)
     let prefetch_running = app.prefetch_running.load(Ordering::Relaxed);
     ui.horizontal(|ui| {
@@ -896,6 +1018,7 @@ fn draw_map_and_search_section(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                                             show_stem: false,
                                         },
                                         style: TextStyle::default(),
+                                        path_points: Vec::new(),
                                     },
                                 ));
                                 let new_idx = app.active_scene().layers.len() - 1;
@@ -1971,6 +2094,7 @@ fn draw_historical_era_controls(app: &mut TerraCraftApp, ui: &mut egui::Ui) {
                             show_stem: false,
                         },
                         style: TextStyle::default(),
+                        path_points: Vec::new(),
                     },
                 ));
                 let new_idx = app.active_scene().layers.len() - 1;
@@ -2008,6 +2132,9 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut route_undo: Option<(RouteAniState, EffectUndoFlags)> = None;
                 let mut motion_undo: Option<(LayerMotionState, EffectUndoFlags)> = None;
                 let mut pulse_undo: Option<(PinPulseState, EffectUndoFlags)> = None;
+                let mut marker_style_prev: Option<PinMarkerStyle> = None;
+                let mut text_spacing_undo: Option<(f32, EffectUndoFlags)> = None;
+                let mut overlay_undo: Option<(Overlay2DUndoState, EffectUndoFlags)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut callout_preset_prev: Option<CalloutPreset> = None;
                 let mut callout_vis_undo: Option<(CalloutVisState, EffectUndoFlags)> = None;
@@ -2116,7 +2243,14 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             curved_arc,
                                         ));
                                     }
-                                    LayerKind::Text { text, style, .. } => {
+                                    LayerKind::Text {
+                                        text,
+                                        style,
+                                        path_points,
+                                        ..
+                                    } => {
+                                        let old_spacing = style.letter_spacing;
+                                        let mut sp_flags = EffectUndoFlags::default();
                                         prop_row(ui, "Text", |ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(text)
@@ -2147,6 +2281,30 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                 .show_value(true),
                                             );
                                         });
+                                        prop_row(ui, "Letter Spacing", |ui| {
+                                            let r = ui.add(
+                                                egui::Slider::new(
+                                                    &mut style.letter_spacing,
+                                                    -4.0..=32.0,
+                                                )
+                                                .fixed_decimals(1)
+                                                .suffix("px"),
+                                            );
+                                            sp_flags.drag_started |= r.drag_started();
+                                            sp_flags.drag_stopped |= r.drag_stopped();
+                                        });
+                                        if path_points.len() >= 2 {
+                                            prop_row(ui, "Curved Path", |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} pts",
+                                                        path_points.len()
+                                                    ))
+                                                    .small()
+                                                    .color(theme::ACCENT_AMBER),
+                                                );
+                                            });
+                                        }
                                         prop_row(ui, "Stroke Color", |ui| {
                                             ui.color_edit_button_srgba_unmultiplied(
                                                 &mut style.stroke_color,
@@ -2161,11 +2319,15 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                 .show_value(true),
                                             );
                                         });
+                                        if sp_flags.any() {
+                                            text_spacing_undo = Some((old_spacing, sp_flags));
+                                        }
                                     }
                                     LayerKind::Pin {
                                         label,
                                         color,
                                         radius_px,
+                                        marker_style,
                                         pulse_enabled,
                                         pulse_period_s,
                                         pulse_max_radius_px,
@@ -2185,6 +2347,34 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                     .desired_width(f32::INFINITY)
                                                     .hint_text("Pin label"),
                                             );
+                                        });
+                                        prop_row(ui, "Marker Style", |ui| {
+                                            let ms_label = |m: PinMarkerStyle| match m {
+                                                PinMarkerStyle::Dot => "Dot",
+                                                PinMarkerStyle::TargetReticle => "Target Reticle",
+                                                PinMarkerStyle::Shockwave => "Shockwave",
+                                            };
+                                            egui::ComboBox::from_id_salt("pin_marker_style_combo")
+                                                .selected_text(ms_label(*marker_style))
+                                                .show_ui(ui, |ui| {
+                                                    for m in [
+                                                        PinMarkerStyle::Dot,
+                                                        PinMarkerStyle::TargetReticle,
+                                                        PinMarkerStyle::Shockwave,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                *marker_style == m,
+                                                                ms_label(m),
+                                                            )
+                                                            .clicked()
+                                                            && *marker_style != m
+                                                        {
+                                                            marker_style_prev = Some(*marker_style);
+                                                            *marker_style = m;
+                                                        }
+                                                    }
+                                                });
                                         });
                                         prop_row(ui, "Color", |ui| {
                                             ui.color_edit_button_srgba_unmultiplied(color);
@@ -2482,6 +2672,186 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             });
                                         });
                                     }
+                                    LayerKind::Overlay2D {
+                                        title,
+                                        subtitle,
+                                        x_pct,
+                                        y_pct,
+                                        width_pct,
+                                        style,
+                                    } => {
+                                        let old_ov = Overlay2DUndoState {
+                                            x_pct: *x_pct,
+                                            y_pct: *y_pct,
+                                            width_pct: *width_pct,
+                                            style: style.clone(),
+                                        };
+                                        let mut ov_flags = EffectUndoFlags::default();
+                                        let preset_label = |p: Overlay2DPreset| match p {
+                                            Overlay2DPreset::ChapterTitle => "Chapter Title",
+                                            Overlay2DPreset::PhotoFrame => "Photo Frame",
+                                            Overlay2DPreset::FactBox => "Fact Box",
+                                        };
+                                        prop_row(ui, "Preset", |ui| {
+                                            egui::ComboBox::from_id_salt("overlay_preset_combo")
+                                                .selected_text(preset_label(style.preset))
+                                                .show_ui(ui, |ui| {
+                                                    for p in [
+                                                        Overlay2DPreset::ChapterTitle,
+                                                        Overlay2DPreset::PhotoFrame,
+                                                        Overlay2DPreset::FactBox,
+                                                    ] {
+                                                        if ui
+                                                            .selectable_label(
+                                                                style.preset == p,
+                                                                preset_label(p),
+                                                            )
+                                                            .clicked()
+                                                            && style.preset != p
+                                                        {
+                                                            style.preset = p;
+                                                            ov_flags.discrete_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                        prop_row(ui, "Title", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(title)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Overlay title"),
+                                            );
+                                        });
+                                        prop_row(ui, "Subtitle", |ui| {
+                                            ui.add(
+                                                egui::TextEdit::multiline(subtitle)
+                                                    .desired_rows(2)
+                                                    .desired_width(f32::INFINITY)
+                                                    .hint_text("Subtitle or body text"),
+                                            );
+                                        });
+                                        prop_row(ui, "Position", |ui| {
+                                            ui.horizontal(|ui| {
+                                                let rx = ui.add(
+                                                    egui::DragValue::new(x_pct)
+                                                        .speed(0.01)
+                                                        .range(0.0..=1.0)
+                                                        .fixed_decimals(2)
+                                                        .prefix("X "),
+                                                );
+                                                ov_flags.record_slider(&rx);
+                                                let ry = ui.add(
+                                                    egui::DragValue::new(y_pct)
+                                                        .speed(0.01)
+                                                        .range(0.0..=1.0)
+                                                        .fixed_decimals(2)
+                                                        .prefix("Y "),
+                                                );
+                                                ov_flags.record_slider(&ry);
+                                            });
+                                        });
+                                        prop_row(ui, "Width", |ui| {
+                                            let r = ui.add(
+                                                egui::Slider::new(width_pct, 0.08..=0.95)
+                                                    .fixed_decimals(2),
+                                            );
+                                            ov_flags.record_slider(&r);
+                                        });
+                                        prop_row(ui, "Font", |ui| {
+                                            if let Some(old) = edit_font_family_combo(
+                                                ui,
+                                                "overlay_font_family_combo",
+                                                &mut style.font_family,
+                                            ) {
+                                                font_family_prev = Some(old);
+                                            }
+                                        });
+                                        prop_row(ui, "Font Size", |ui| {
+                                            let r = ui.add(
+                                                egui::Slider::new(&mut style.font_size, 10.0..=120.0)
+                                                    .fixed_decimals(0),
+                                            );
+                                            ov_flags.record_slider(&r);
+                                        });
+                                        if style.preset == Overlay2DPreset::PhotoFrame {
+                                            prop_row(ui, "Image", |ui| {
+                                                ui.horizontal(|ui| {
+                                                    if ui.small_button("Pick...").clicked() {
+                                                        if let Some(p) = rfd::FileDialog::new()
+                                                            .add_filter(
+                                                                "Image / SVG",
+                                                                &["png", "jpg", "jpeg", "webp", "svg"],
+                                                            )
+                                                            .pick_file()
+                                                        {
+                                                            style.image_path = Some(p);
+                                                            ov_flags.discrete_changed = true;
+                                                        }
+                                                    }
+                                                    if style.image_path.is_some()
+                                                        && ui.small_button("Clear").clicked()
+                                                    {
+                                                        style.image_path = None;
+                                                        ov_flags.discrete_changed = true;
+                                                    }
+                                                });
+                                            });
+                                            prop_row(ui, "Flag Code", |ui| {
+                                                let mut code =
+                                                    style.flag_code.clone().unwrap_or_default();
+                                                if ui
+                                                    .add(
+                                                        egui::TextEdit::singleline(&mut code)
+                                                            .desired_width(64.0)
+                                                            .hint_text("id"),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    let trimmed = code.trim().to_ascii_lowercase();
+                                                    style.flag_code = if trimmed.is_empty() {
+                                                        None
+                                                    } else {
+                                                        Some(trimmed)
+                                                    };
+                                                    ov_flags.discrete_changed = true;
+                                                }
+                                            });
+                                        }
+                                        prop_row(ui, "Colors", |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label("BG");
+                                                if ui
+                                                    .color_edit_button_srgba_unmultiplied(
+                                                        &mut style.bg_color,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    ov_flags.discrete_changed = true;
+                                                }
+                                                ui.label("Accent");
+                                                if ui
+                                                    .color_edit_button_srgba_unmultiplied(
+                                                        &mut style.accent_color,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    ov_flags.discrete_changed = true;
+                                                }
+                                                ui.label("Text");
+                                                if ui
+                                                    .color_edit_button_srgba_unmultiplied(
+                                                        &mut style.text_color,
+                                                    )
+                                                    .changed()
+                                                {
+                                                    ov_flags.discrete_changed = true;
+                                                }
+                                            });
+                                        });
+                                        if ov_flags.any() {
+                                            overlay_undo = Some((old_ov, ov_flags));
+                                        }
+                                    }
                                 });
                         },
                     );
@@ -2762,6 +3132,75 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         }
                     }
                 }
+                if let Some(old_ms) = marker_style_prev {
+                    let mut prev = app.project.clone();
+                    if let Some(LayerKind::Pin { marker_style, .. }) = prev
+                        .scenes
+                        .get_mut(app.active_scene_idx)
+                        .and_then(|s| s.layers.get_mut(idx))
+                        .map(|l| &mut l.kind)
+                    {
+                        *marker_style = old_ms;
+                    }
+                    app.record_snapshot(prev);
+                }
+                if let Some((old_sp, flags)) = text_spacing_undo {
+                    if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                        let mut prev = app.project.clone();
+                        if let Some(LayerKind::Text { style, .. }) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            style.letter_spacing = old_sp;
+                        }
+                        app.effect_drag_undo_snapshot = Some(prev);
+                    }
+                    if flags.drag_stopped {
+                        if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                            app.record_snapshot(prev);
+                        }
+                    }
+                }
+                if let Some((old_ov, flags)) = overlay_undo {
+                    let restore = |proj: &mut Project| {
+                        if let Some(LayerKind::Overlay2D {
+                            x_pct,
+                            y_pct,
+                            width_pct,
+                            style,
+                            ..
+                        }) = proj
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            *x_pct = old_ov.x_pct;
+                            *y_pct = old_ov.y_pct;
+                            *width_pct = old_ov.width_pct;
+                            *style = old_ov.style.clone();
+                        }
+                    };
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        restore(&mut prev);
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            restore(&mut prev);
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                app.record_snapshot(prev);
+                            }
+                        }
+                    }
+                }
                 if let Some((old_pulse, flags)) = pulse_undo {
                     if flags.discrete_changed {
                         let mut prev = app.project.clone();
@@ -2915,6 +3354,9 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                             style.font_family = old_font;
                         }
                         Some(LayerKind::Callout { style, .. }) => {
+                            style.font_family = old_font;
+                        }
+                        Some(LayerKind::Overlay2D { style, .. }) => {
                             style.font_family = old_font;
                         }
                         _ => {}
@@ -3451,6 +3893,121 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         app.orbit_duration_s,
                         orbit_pitch,
                     );
+                }
+
+                // Collapsible Camera Motion FX (Micro-Drift & Impact Shake)
+                ui.add_space(6.0);
+                let mut fx = app.active_scene().camera_fx.clone();
+                let mut fx_discrete = false;
+                let mut fx_drag_start = false;
+                let mut fx_drag_stop = false;
+                let mut fx_val_changed = false;
+                let playhead_t = app.playhead_s;
+                effect_card(
+                    ui,
+                    "cam_motion_fx_card",
+                    "Camera Motion FX",
+                    fx.drift_amount > 0.001 || !fx.shakes.is_empty(),
+                    |ui| {
+                        egui::Grid::new("cam_motion_fx_grid")
+                            .num_columns(2)
+                            .spacing([8.0, 6.0])
+                            .show(ui, |ui| {
+                                prop_row(ui, "Micro-Drift", |ui| {
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut fx.drift_amount, 0.0..=1.0)
+                                            .fixed_decimals(2),
+                                    );
+                                    fx_drag_start |= r.drag_started();
+                                    fx_drag_stop |= r.drag_stopped();
+                                    fx_val_changed |= r.changed();
+                                });
+                                prop_row(ui, "Drift Speed", |ui| {
+                                    let r = ui.add(
+                                        egui::Slider::new(&mut fx.drift_speed, 0.05..=2.5)
+                                            .fixed_decimals(2)
+                                            .suffix(" Hz"),
+                                    );
+                                    fx_drag_start |= r.drag_started();
+                                    fx_drag_stop |= r.drag_stopped();
+                                    fx_val_changed |= r.changed();
+                                });
+                            });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .small_button("+ Impact Shake")
+                                .on_hover_text("Add a decaying impact shake at the current playhead")
+                                .clicked()
+                            {
+                                fx.shakes.push(CameraShakeEvent::new(playhead_t));
+                                fx.shakes.sort_by(|a, b| {
+                                    a.t.partial_cmp(&b.t).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                fx_discrete = true;
+                            }
+                        });
+                        let mut remove_shake: Option<usize> = None;
+                        for (si, ev) in fx.shakes.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(
+                                    egui::RichText::new(format!("{:.2}s", ev.t))
+                                        .small()
+                                        .monospace(),
+                                );
+                                let r1 = ui.add(
+                                    egui::DragValue::new(&mut ev.duration_s)
+                                        .speed(0.02)
+                                        .range(0.05..=3.0)
+                                        .fixed_decimals(2)
+                                        .suffix("s"),
+                                );
+                                fx_drag_start |= r1.drag_started();
+                                fx_drag_stop |= r1.drag_stopped();
+                                fx_val_changed |= r1.changed();
+                                let r2 = ui.add(
+                                    egui::DragValue::new(&mut ev.intensity)
+                                        .speed(0.05)
+                                        .range(0.0..=2.0)
+                                        .fixed_decimals(2)
+                                        .prefix("I "),
+                                );
+                                fx_drag_start |= r2.drag_started();
+                                fx_drag_stop |= r2.drag_stopped();
+                                fx_val_changed |= r2.changed();
+                                if ui.small_button("X").clicked() {
+                                    remove_shake = Some(si);
+                                }
+                            });
+                        }
+                        if let Some(si) = remove_shake {
+                            fx.shakes.remove(si);
+                            fx_discrete = true;
+                        }
+                    },
+                );
+                if fx_discrete {
+                    let prev = app.project.clone();
+                    app.active_scene_mut().camera_fx = fx;
+                    app.camera_fx_drag_undo_snapshot = None;
+                    app.record_snapshot(prev);
+                } else {
+                    if fx_drag_start && app.camera_fx_drag_undo_snapshot.is_none() {
+                        app.camera_fx_drag_undo_snapshot = Some(app.project.clone());
+                    }
+                    if fx_val_changed {
+                        app.active_scene_mut().camera_fx = fx;
+                    }
+                    if fx_drag_stop {
+                        if let Some(prev) = app.camera_fx_drag_undo_snapshot.take() {
+                            if prev.scenes[app.active_scene_idx].camera_fx
+                                != app.project.scenes[app.active_scene_idx].camera_fx
+                            {
+                                app.record_snapshot(prev);
+                            }
+                        }
+                    }
                 }
 
                 let valid_sel: Vec<usize> = app
@@ -3997,6 +4554,10 @@ impl EffectUndoFlags {
         self.drag_started |= resp.drag_started();
         self.drag_stopped |= resp.drag_stopped();
     }
+
+    fn any(&self) -> bool {
+        self.discrete_changed || self.drag_started || self.drag_stopped
+    }
 }
 
 #[derive(Clone)]
@@ -4383,6 +4944,14 @@ struct PinPulseState {
     pulse_period_s: f32,
     pulse_max_radius_px: f32,
     pulse_rings: u8,
+}
+
+#[derive(Clone)]
+struct Overlay2DUndoState {
+    x_pct: f32,
+    y_pct: f32,
+    width_pct: f32,
+    style: Overlay2DStyle,
 }
 
 fn edit_polygon_style(

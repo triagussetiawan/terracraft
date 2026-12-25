@@ -98,6 +98,7 @@ fn headless_render_produces_expected_rgba_size_and_paints_polygon_color() {
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
+            &tc_core::project::GraticuleSettings::default(),
             cfg,
             None,
         )
@@ -143,6 +144,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
+            &tc_core::project::GraticuleSettings::default(),
             cfg,
             None,
         )
@@ -167,6 +169,7 @@ fn dim_outside_darkens_background_outside_polygon() {
             tc_anim::camera::ProjectionBlend::single(ProjectionMode::Mercator),
             &GlobeAtmosphere::default(),
             &TerrainSettings::default(),
+            &tc_core::project::GraticuleSettings::default(),
             cfg,
             None,
         )
@@ -895,6 +898,7 @@ fn resolve_parent_delta_follows_parent_keyframes_and_follow_path_route() {
                 show_stem: false,
             },
             style: TextStyle::default(),
+            path_points: Vec::new(),
         },
     );
     child.parent_id = Some(parent_kf.id.clone());
@@ -1000,6 +1004,7 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
             },
             color: [255, 80, 80, 255],
             radius_px: 8.0,
+            marker_style: tc_core::project::PinMarkerStyle::Dot,
             pulse_enabled: false,
             pulse_period_s: tc_core::project::default_pulse_period_s(),
             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -1442,6 +1447,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
             },
             color: [255, 30, 30, 255],
             radius_px: 20.0,
+            marker_style: tc_core::project::PinMarkerStyle::Dot,
             pulse_enabled: false,
             pulse_period_s: tc_core::project::default_pulse_period_s(),
             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -1473,6 +1479,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
             },
             color: [255, 30, 30, 255],
             radius_px: 20.0,
+            marker_style: tc_core::project::PinMarkerStyle::Dot,
             pulse_enabled: false,
             pulse_period_s: tc_core::project::default_pulse_period_s(),
             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -1552,6 +1559,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         ProjectionBlend::single(ProjectionMode::Mercator),
         &atmo,
         &TerrainSettings::default(),
+        &tc_core::project::GraticuleSettings::default(),
         cfg,
         None,
     );
@@ -1572,6 +1580,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         ProjectionBlend::single(ProjectionMode::Globe),
         &atmo,
         &TerrainSettings::default(),
+        &tc_core::project::GraticuleSettings::default(),
         cfg,
         None,
     );
@@ -1596,6 +1605,7 @@ fn cpu_frame_renderer_crossfade_blends_projections_and_applies_postfx_once() {
         },
         &atmo,
         &TerrainSettings::default(),
+        &tc_core::project::GraticuleSettings::default(),
         cfg,
         None,
     );
@@ -1864,6 +1874,7 @@ fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
             },
             color: [255, 40, 40, 255],
             radius_px: 5.0,
+            marker_style: tc_core::project::PinMarkerStyle::Dot,
             pulse_enabled: false,
             pulse_period_s: tc_core::project::default_pulse_period_s(),
             pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -2175,7 +2186,9 @@ fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
                     font_size: 48.0,
                     stroke_color: [0, 0, 0, 0],
                     stroke_width: 0.0,
+                    letter_spacing: 0.0,
                 },
+                path_points: Vec::new(),
             },
         ));
         scene
@@ -2302,7 +2315,9 @@ fn bundled_fonts_load_with_distinct_widths_and_render_text_and_subtitles() {
                     font_size: 48.0,
                     stroke_color: [0, 0, 0, 220],
                     stroke_width: 0.0,
+                    letter_spacing: 0.0,
                 },
+                path_points: Vec::new(),
             },
         ));
         let cam = CameraState {
@@ -2486,6 +2501,7 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
                 },
                 color: [255, 80, 80, 255],
                 radius_px: 8.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled,
                 pulse_period_s: 1.6,
                 pulse_max_radius_px: 64.0,
@@ -3091,4 +3107,215 @@ fn vis04_new_callout_presets_render_non_empty_distinct_pixels() {
             );
         }
     }
+}
+
+#[test]
+fn vis05_graticule_renders_lines_in_flat_and_globe() {
+    use tc_core::project::GraticuleSettings;
+    use tc_render::vector_pass::render_graticule;
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 2.5,
+        pitch: 15.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let grat = GraticuleSettings {
+        enabled: true,
+        step_deg: 15.0,
+        color: [220, 235, 255, 160],
+        width_px: 2.0,
+    };
+    let grat_off = GraticuleSettings::default();
+
+    for mode in [ProjectionMode::Mercator, ProjectionMode::Globe] {
+        let mut pm_off = Pixmap::new(360, 240).expect("pixmap");
+        render_graticule(&mut pm_off, &cam, &grat_off, mode);
+        assert_eq!(
+            pm_off.pixels().iter().filter(|p| p.alpha() > 0).count(),
+            0,
+            "disabled graticule must draw nothing"
+        );
+
+        let mut pm_on = Pixmap::new(360, 240).expect("pixmap");
+        render_graticule(&mut pm_on, &cam, &grat, mode);
+        let nz = pm_on.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(nz > 400, "expected visible graticule lines in {mode:?}, got {nz}");
+    }
+}
+
+#[test]
+fn vis05_curved_text_and_pin_marker_styles_render_distinct_pixels() {
+    use tc_core::project::PinMarkerStyle;
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let mut assets = AnchorAssets::new();
+
+    // Curved text along diagonal/curved path
+    let mut scene_curved = Scene::default_indonesia("Curved Text");
+    scene_curved.layers.push(Layer::new(
+        "Sea Name",
+        10.0,
+        LayerKind::Text {
+            text: "JAVA SEA".into(),
+            anchor: Anchor {
+                lon: 114.5,
+                lat: 0.0,
+                height: 0.0,
+                orientation: OrientationMode::Billboard,
+                ref_zoom: Some(5.0),
+                scale_with_zoom: false,
+                show_shadow: false,
+                show_stem: false,
+            },
+            style: TextStyle {
+                font_size: 38.0,
+                letter_spacing: 6.0,
+                ..TextStyle::default()
+            },
+            path_points: vec![[108.0, -2.0], [114.5, 1.8], [121.0, -1.5]],
+        },
+    ));
+    let mut pm_curved = Pixmap::new(640, 360).expect("pixmap");
+    render_anchor_layers(
+        &mut pm_curved,
+        &cam,
+        &scene_curved,
+        1.0,
+        &mut assets,
+        ProjectionMode::Mercator,
+        None,
+        None,
+        None,
+        None,
+    );
+    let nz_curved = pm_curved.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(nz_curved > 120, "expected curved text pixels, got {nz_curved}");
+
+    // TargetReticle & Shockwave render visibly distinct from Dot
+    let anchor = Anchor {
+        lon: 114.5,
+        lat: 0.0,
+        height: 0.0,
+        orientation: OrientationMode::Billboard,
+        ref_zoom: Some(5.0),
+        scale_with_zoom: false,
+        show_shadow: false,
+        show_stem: false,
+    };
+    let styles = [
+        PinMarkerStyle::Dot,
+        PinMarkerStyle::TargetReticle,
+        PinMarkerStyle::Shockwave,
+    ];
+    let mut bufs = Vec::new();
+    for marker_style in styles {
+        let mut s = Scene::default_indonesia("Pin Styles");
+        s.layers.push(Layer::new(
+            "Pin",
+            10.0,
+            LayerKind::Pin {
+                label: String::new(),
+                anchor,
+                color: [255, 110, 90, 255],
+                radius_px: 14.0,
+                marker_style,
+                pulse_enabled: false,
+                pulse_period_s: 1.0,
+                pulse_max_radius_px: 48.0,
+                pulse_rings: 2,
+            },
+        ));
+        let mut pm = Pixmap::new(240, 240).expect("pixmap");
+        render_anchor_layers(
+            &mut pm,
+            &cam,
+            &s,
+            0.2,
+            &mut assets,
+            ProjectionMode::Mercator,
+            None,
+            None,
+            None,
+            None,
+        );
+        let nz = pm.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(nz > 50, "expected pixels for {marker_style:?}, got {nz}");
+        bufs.push(pm.data().to_vec());
+    }
+    assert_ne!(bufs[0], bufs[1], "Dot and TargetReticle must differ");
+    assert_ne!(bufs[0], bufs[2], "Dot and Shockwave must differ");
+    assert_ne!(bufs[1], bufs[2], "TargetReticle and Shockwave must differ");
+}
+
+#[test]
+fn vis05_overlay2d_presets_render_and_respect_timing() {
+    use tc_core::project::{Overlay2DPreset, Overlay2DStyle};
+    use tc_render::overlay_pass::render_overlay2d_layers;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let photo_path = dir.path().join("archival.png");
+    let photo = RgbaImage::from_pixel(40, 25, Rgba([60, 140, 210, 255]));
+    photo.save(&photo_path).expect("save photo");
+
+    let mut assets = AnchorAssets::new();
+    let presets = [
+        Overlay2DPreset::ChapterTitle,
+        Overlay2DPreset::PhotoFrame,
+        Overlay2DPreset::FactBox,
+    ];
+    let mut rendered = Vec::new();
+    for preset in presets {
+        let mut scene = Scene::default_indonesia("Overlay Test");
+        let mut layer = Layer::new(
+            "Overlay",
+            6.0,
+            LayerKind::Overlay2D {
+                title: "Chapter One".into(),
+                subtitle: "Age of Discovery across the archipelago".into(),
+                x_pct: 0.5,
+                y_pct: 0.35,
+                width_pct: 0.55,
+                style: Overlay2DStyle {
+                    preset,
+                    font_family: FontFamily::Serif,
+                    image_path: Some(photo_path.clone()),
+                    ..Overlay2DStyle::default()
+                },
+            },
+        );
+        layer.in_s = 1.0;
+        layer.out_s = 4.0;
+        scene.layers.push(layer);
+
+        // Outside [in_s, out_s] draws nothing
+        let mut pm_before = Pixmap::new(640, 360).expect("pixmap");
+        render_overlay2d_layers(&mut pm_before, &scene, 0.5, &mut assets, None, None);
+        assert_eq!(pm_before.pixels().iter().filter(|p| p.alpha() > 0).count(), 0);
+
+        let mut pm_after = Pixmap::new(640, 360).expect("pixmap");
+        render_overlay2d_layers(&mut pm_after, &scene, 4.5, &mut assets, None, None);
+        assert_eq!(pm_after.pixels().iter().filter(|p| p.alpha() > 0).count(), 0);
+
+        // Inside [in_s, out_s] renders distinct non-empty card
+        let mut pm_on = Pixmap::new(640, 360).expect("pixmap");
+        render_overlay2d_layers(&mut pm_on, &scene, 2.0, &mut assets, None, None);
+        let nz = pm_on.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(nz > 400, "expected pixels for {preset:?}, got {nz}");
+        rendered.push(pm_on.data().to_vec());
+    }
+    assert_ne!(rendered[0], rendered[1]);
+    assert_ne!(rendered[0], rendered[2]);
+    assert_ne!(rendered[1], rendered[2]);
 }

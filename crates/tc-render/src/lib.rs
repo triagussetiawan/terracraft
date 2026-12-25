@@ -1,6 +1,7 @@
 pub mod anchor_pass;
 pub mod fonts;
 pub mod gpu;
+pub mod overlay_pass;
 pub mod postfx_pass;
 pub mod scene;
 pub mod subtitle_pass;

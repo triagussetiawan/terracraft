@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
-use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
+use tc_anim::camera::{camera_fx_active_in, evaluate_projection, evaluate_scene_camera};
 use tc_audio::mix::mix_tracks_to_wav;
 use tc_core::project::{LayerKind, OrientationMode, Project, Scene};
 use tc_render::scene::{CpuFrameRenderer, RenderConfig};
@@ -79,6 +79,7 @@ pub fn collect_project_flag_codes(project: &Project) -> Vec<String> {
             let raw = match &layer.kind {
                 LayerKind::Polygon { style, .. } => style.flag_code.as_deref(),
                 LayerKind::Callout { style, .. } => style.flag_code.as_deref(),
+                LayerKind::Overlay2D { style, .. } => style.flag_code.as_deref(),
                 _ => None,
             };
             if let Some(code) = raw.and_then(sanitize_flag_code) {
@@ -120,6 +121,11 @@ pub fn resolve_project_assets(project: &Project, base_dir: &Path) -> Project {
                     }
                 }
                 LayerKind::Callout { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        *p = resolve_asset_path(p, Some(base_dir));
+                    }
+                }
+                LayerKind::Overlay2D { style, .. } => {
                     if let Some(ref mut p) = style.image_path {
                         *p = resolve_asset_path(p, Some(base_dir));
                     }
@@ -371,6 +377,7 @@ pub async fn export_project_mp4(
             let post_fx = &project.settings.post_fx;
             let atmosphere = &project.settings.globe_atmosphere;
             let terrain = &project.settings.terrain;
+            let graticule = &project.settings.graticule;
             let frame_seed = global_frame as u32;
             let use_mb = post_fx.motion_blur_enabled && post_fx.motion_blur_samples >= 2;
             let frame_bytes = if use_mb {
@@ -409,6 +416,7 @@ pub async fn export_project_mp4(
                             sub_projection,
                             atmosphere,
                             terrain,
+                            graticule,
                             cfg,
                             Some(t),
                         );
@@ -432,6 +440,7 @@ pub async fn export_project_mp4(
                         projection,
                         atmosphere,
                         terrain,
+                        graticule,
                         cfg,
                         None,
                     )
@@ -453,6 +462,7 @@ pub async fn export_project_mp4(
                     projection,
                     atmosphere,
                     terrain,
+                    graticule,
                     cfg,
                     None,
                 )
@@ -514,6 +524,9 @@ pub fn shutter_sample_times(
 pub fn frame_has_motion(scene: &Scene, t0: f64, t1: f64) -> bool {
     if t1 <= t0 + 1e-9 {
         return false;
+    }
+    if camera_fx_active_in(scene, t0, t1) {
+        return true;
     }
     let c0 = evaluate_scene_camera(scene, t0);
     let c1 = evaluate_scene_camera(scene, t1);
@@ -645,6 +658,7 @@ mod tests {
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: tc_core::project::default_pulse_period_s(),
                 pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),
@@ -676,6 +690,19 @@ mod tests {
         // Enabling motion_blur on that animated layer triggers motion blur.
         scene_layer.layers[0].motion_blur = true;
         assert!(frame_has_motion(&scene_layer, ts[0], ts[3]));
+
+        // Active camera shake or drift triggers motion blur even on stationary keyframes.
+        let mut scene_shake = static_scene();
+        scene_shake
+            .camera_fx
+            .shakes
+            .push(tc_core::project::CameraShakeEvent {
+                t: 0.9,
+                duration_s: 0.3,
+                intensity: 0.8,
+            });
+        assert!(frame_has_motion(&scene_shake, ts[0], ts[3]));
+        assert!(!frame_has_motion(&scene_shake, 2.0, 2.05));
     }
 
     #[test]
@@ -791,6 +818,23 @@ mod tests {
                 },
             },
         ));
+        project.scenes[0].layers.push(Layer::new(
+            "Photo Overlay",
+            4.0,
+            LayerKind::Overlay2D {
+                title: "Archive".into(),
+                subtitle: "1945".into(),
+                x_pct: 0.5,
+                y_pct: 0.3,
+                width_pct: 0.4,
+                style: tc_core::project::Overlay2DStyle {
+                    preset: tc_core::project::Overlay2DPreset::PhotoFrame,
+                    image_path: Some(PathBuf::from("assets/overlay_photo.png")),
+                    flag_code: Some("nl".into()),
+                    ..tc_core::project::Overlay2DStyle::default()
+                },
+            },
+        ));
 
         let resolved = resolve_project_assets(&project, base);
         assert_eq!(
@@ -823,6 +867,12 @@ mod tests {
             }
             _ => panic!("expected callout layer"),
         }
-        assert_eq!(collect_project_flag_codes(&project), vec!["id", "jp"]);
+        match &resolved.scenes[0].layers[3].kind {
+            LayerKind::Overlay2D { style, .. } => {
+                assert_eq!(style.image_path, Some(base.join("assets/overlay_photo.png")));
+            }
+            _ => panic!("expected overlay2d layer"),
+        }
+        assert_eq!(collect_project_flag_codes(&project), vec!["id", "jp", "nl"]);
     }
 }

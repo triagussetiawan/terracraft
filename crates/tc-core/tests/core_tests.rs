@@ -387,6 +387,7 @@ fn scene_effective_visibility_and_lock_respect_group_overrides() {
                 show_stem: false,
             },
             style: TextStyle::default(),
+            path_points: Vec::new(),
         },
     );
     layer.group_id = Some(gid.clone());
@@ -436,6 +437,7 @@ fn would_create_parent_cycle_catches_self_and_indirect_cycles() {
                 },
                 color: [255, 255, 255, 255],
                 radius_px: 8.0,
+                marker_style: tc_core::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: tc_core::project::default_pulse_period_s(),
                 pulse_max_radius_px: tc_core::project::default_pulse_max_radius(),

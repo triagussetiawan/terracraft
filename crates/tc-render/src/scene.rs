@@ -1,16 +1,17 @@
 use crate::anchor_pass::{render_anchor_layers, AnchorAssets};
 use crate::gpu::{read_texture_rgba, GpuContext, RenderError};
+use crate::overlay_pass::render_overlay2d_layers;
 use crate::postfx_pass::{render_vignette_and_grain_pass, render_watermark_pass};
 use crate::subtitle_pass::render_subtitles_pass;
 use crate::terrain::{is_3d_relief_active, ElevationField};
 use crate::tiles_pass::{frustum_for_camera, render_tiles_pass, BackgroundCache};
-use crate::vector_pass::render_vector_layers;
+use crate::vector_pass::{render_graticule, render_vector_layers};
 use rayon::prelude::*;
 use std::sync::Arc;
 use tc_anim::camera::{CameraState, ProjectionBlend};
 use tc_core::project::{
-    GlobeAtmosphere, MapBackground, MapStyle, PostFxSettings, Scene, SubtitleCue, SubtitleStyle,
-    TerrainSettings,
+    GlobeAtmosphere, GraticuleSettings, MapBackground, MapStyle, PostFxSettings, Scene,
+    SubtitleCue, SubtitleStyle, TerrainSettings,
 };
 use tc_tiles::basemap::BasemapSpec;
 use tc_tiles::fetcher::TileManager;
@@ -117,6 +118,7 @@ impl CpuFrameRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         counter_time_s: Option<f64>,
     ) -> Pixmap {
@@ -137,6 +139,7 @@ impl CpuFrameRenderer {
             projection,
             atmosphere,
             terrain,
+            graticule,
             cfg,
             cfg.draft,
             counter_time_s,
@@ -165,6 +168,7 @@ impl CpuFrameRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         tile_draft: bool,
         counter_time_s: Option<f64>,
@@ -230,6 +234,7 @@ impl CpuFrameRenderer {
                 relief_active,
                 &mut self.bg_cache,
             );
+            render_graticule(&mut pixmap, cam, graticule, mode);
             render_vector_layers(
                 &mut pixmap,
                 cam,
@@ -272,6 +277,7 @@ impl CpuFrameRenderer {
                 relief_active,
                 &mut self.bg_cache,
             );
+            render_graticule(&mut pixmap, cam, graticule, projection.from);
             render_vector_layers(
                 &mut pixmap,
                 cam,
@@ -319,6 +325,7 @@ impl CpuFrameRenderer {
                 relief_active,
                 &mut self.bg_cache,
             );
+            render_graticule(&mut pixmap_to, cam, graticule, projection.to);
             render_vector_layers(
                 &mut pixmap_to,
                 cam,
@@ -347,6 +354,7 @@ impl CpuFrameRenderer {
             self.scratch_pixmap = Some(pixmap_to);
         }
         render_vignette_and_grain_pass(&mut pixmap, post_fx, frame_seed, cfg.draft);
+        render_overlay2d_layers(&mut pixmap, scene, time_s, &mut self.assets, Some(tiles.flags()), rt);
         render_subtitles_pass(&mut pixmap, subtitles, subtitle_style, subtitle_time_s);
         render_watermark_pass(&mut pixmap, post_fx, &mut self.assets);
         pixmap
@@ -370,6 +378,7 @@ impl CpuFrameRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         counter_time_s: Option<f64>,
     ) -> Vec<u8> {
@@ -390,6 +399,7 @@ impl CpuFrameRenderer {
             projection,
             atmosphere,
             terrain,
+            graticule,
             cfg,
             counter_time_s,
         );
@@ -504,6 +514,7 @@ impl SceneRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         counter_time_s: Option<f64>,
     ) -> Pixmap {
@@ -524,6 +535,7 @@ impl SceneRenderer {
             projection,
             atmosphere,
             terrain,
+            graticule,
             cfg,
             counter_time_s,
         )
@@ -548,6 +560,7 @@ impl SceneRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         tile_draft: bool,
         counter_time_s: Option<f64>,
@@ -569,6 +582,7 @@ impl SceneRenderer {
             projection,
             atmosphere,
             terrain,
+            graticule,
             cfg,
             tile_draft,
             counter_time_s,
@@ -683,6 +697,7 @@ impl SceneRenderer {
         projection: ProjectionBlend,
         atmosphere: &GlobeAtmosphere,
         terrain: &TerrainSettings,
+        graticule: &GraticuleSettings,
         cfg: RenderConfig,
         counter_time_s: Option<f64>,
     ) -> Result<Vec<u8>, RenderError> {
@@ -703,6 +718,7 @@ impl SceneRenderer {
             projection,
             atmosphere,
             terrain,
+            graticule,
             cfg,
             counter_time_s,
         );

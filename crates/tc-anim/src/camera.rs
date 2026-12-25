@@ -215,38 +215,88 @@ pub fn evaluate_projection(
     }
 }
 
+/// Returns `true` if `scene.camera_fx` has active micro-drift or any shake window overlapping `[t0, t1]`.
+pub fn camera_fx_active_in(scene: &Scene, t0: f64, t1: f64) -> bool {
+    if scene.camera_fx.drift_amount > 1e-4 {
+        return true;
+    }
+    scene.camera_fx.shakes.iter().any(|ev| {
+        ev.intensity > 1e-4 && ev.duration_s > 1e-4 && t1 >= ev.t && t0 <= ev.t + ev.duration_s
+    })
+}
+
+/// Apply deterministic zoom-scaled micro-drift (breathing) and decaying impact shake events.
+pub fn apply_camera_motion_fx(mut cam: CameraState, scene: &Scene, t: f64) -> CameraState {
+    let fx = &scene.camera_fx;
+    let drift = fx.drift_amount.clamp(0.0, 1.0) as f64;
+    let has_drift = drift > 1e-4;
+    let has_shakes = !fx.shakes.is_empty();
+    if !has_drift && !has_shakes {
+        return cam;
+    }
+
+    let lon_scale = 0.6 / 2.0_f64.powf((cam.zoom - 2.0).max(0.0));
+    if has_drift {
+        let w = std::f64::consts::TAU * (fx.drift_speed.clamp(0.05, 5.0) as f64);
+        cam.lon = wrap_lon(cam.lon + (t * w).sin() * 0.6 * drift * lon_scale);
+        cam.lat = (cam.lat + (t * w * 0.73).cos() * 0.35 * drift * lon_scale)
+            .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+        cam.roll += (t * w * 0.51).sin() * 0.35 * drift;
+    }
+
+    for ev in &fx.shakes {
+        let intensity = ev.intensity.clamp(0.0, 2.0) as f64;
+        if intensity <= 1e-4 || ev.duration_s <= 1e-4 {
+            continue;
+        }
+        if t >= ev.t && t <= ev.t + ev.duration_s {
+            let u = ((t - ev.t) / ev.duration_s.max(1e-4)).clamp(0.0, 1.0);
+            let env = (1.0 - u).powi(2) * intensity;
+            let nx = (t * 97.0).sin() + 0.5 * (t * 163.0).cos();
+            let ny = (t * 113.0).cos() + 0.5 * (t * 179.0).sin();
+            let nr = (t * 131.0).sin() + 0.4 * (t * 197.0).cos();
+            cam.lon = wrap_lon(cam.lon + nx * 1.4 * env * lon_scale);
+            cam.lat = (cam.lat + ny * 0.9 * env * lon_scale)
+                .clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+            cam.roll += nr * 1.8 * env;
+        }
+    }
+
+    cam
+}
+
 /// Evaluate the effective camera for `scene` at time `t`, including dynamic `Auto-Follow Target`
-/// tracking with smoothstep blend-in and blend-out over the target layer's `[in_s, out_s]` span.
+/// tracking with smoothstep blend-in and blend-out over the target layer's `[in_s, out_s]` span,
+/// plus deterministic `camera_fx` micro-drift and impact shakes.
 pub fn evaluate_scene_camera(scene: &Scene, t: f64) -> CameraState {
     let base = evaluate_camera(&scene.camera_keyframes, t);
-    let Some(ref target_id) = scene.camera_follow_layer_id else {
-        return base;
-    };
-    let Some(layer) = scene.layers.iter().find(|l| &l.id == target_id) else {
-        return base;
-    };
-    if t < layer.in_s || t > layer.out_s {
-        return base;
-    }
-    let Some(target) = resolve_layer_world_anchor(layer, &scene.layers, t) else {
-        return base;
-    };
+    let followed = (|| {
+        let target_id = scene.camera_follow_layer_id.as_ref()?;
+        let layer = scene.layers.iter().find(|l| &l.id == target_id)?;
+        if t < layer.in_s || t > layer.out_s {
+            return None;
+        }
+        let target = resolve_layer_world_anchor(layer, &scene.layers, t)?;
 
-    let span = layer.out_s - layer.in_s;
-    let blend = span.min(0.4).min(span * 0.25);
-    let w = if blend <= 1e-6 {
-        1.0
-    } else {
-        let w_in = smoothstep01((t - layer.in_s) / blend);
-        let w_out = smoothstep01((layer.out_s - t) / blend);
-        w_in.min(w_out)
-    };
+        let span = layer.out_s - layer.in_s;
+        let blend = span.min(0.4).min(span * 0.25);
+        let w = if blend <= 1e-6 {
+            1.0
+        } else {
+            let w_in = smoothstep01((t - layer.in_s) / blend);
+            let w_out = smoothstep01((layer.out_s - t) / blend);
+            w_in.min(w_out)
+        };
 
-    let lon = wrap_lon(base.lon + shortest_lon_delta(base.lon, target.lon) * w);
-    let lat = (base.lat + (target.lat - base.lat) * w).clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
-    CameraState {
-        lon,
-        lat,
-        ..base
-    }
+        let lon = wrap_lon(base.lon + shortest_lon_delta(base.lon, target.lon) * w);
+        let lat = (base.lat + (target.lat - base.lat) * w).clamp(-MAX_MERCATOR_LAT, MAX_MERCATOR_LAT);
+        Some(CameraState {
+            lon,
+            lat,
+            ..base
+        })
+    })()
+    .unwrap_or(base);
+
+    apply_camera_motion_fx(followed, scene, t)
 }

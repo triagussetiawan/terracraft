@@ -346,6 +346,7 @@ mod tests {
                 },
                 color: [255, 118, 128, 255],
                 radius_px: 10.0,
+                marker_style: crate::project::PinMarkerStyle::Dot,
                 pulse_enabled: false,
                 pulse_period_s: crate::project::default_pulse_period_s(),
                 pulse_max_radius_px: crate::project::default_pulse_max_radius(),

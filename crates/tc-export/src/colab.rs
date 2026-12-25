@@ -176,6 +176,13 @@ pub fn export_colab_bundle(
                         }
                     }
                 }
+                LayerKind::Overlay2D { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        if let Some(rel) = packer.rewrite_path(p) {
+                            *p = rel;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -487,10 +494,12 @@ mod tests {
 
         let poly_img = root.join("poly texture.png");
         let callout_img = root.join("card thumb.png");
+        let overlay_img = root.join("overlay archive.png");
         let flag_id = root.join("cache").join("flags").join("id.png");
         fs::create_dir_all(flag_id.parent().unwrap()).unwrap();
         fs::write(&poly_img, b"POLY_IMG").unwrap();
         fs::write(&callout_img, b"CALLOUT_IMG").unwrap();
+        fs::write(&overlay_img, b"OVERLAY_IMG").unwrap();
         fs::write(&flag_id, b"\x89PNG\r\n\x1a\nFLAG_ID").unwrap();
 
         let mut project = Project::default_portrait("VIS-04 Bundle");
@@ -532,6 +541,23 @@ mod tests {
                 },
             },
         ));
+        project.scenes[0].layers.push(Layer::new(
+            "Photo Overlay",
+            4.0,
+            LayerKind::Overlay2D {
+                title: "Archival".into(),
+                subtitle: "1945".into(),
+                x_pct: 0.5,
+                y_pct: 0.3,
+                width_pct: 0.4,
+                style: tc_core::project::Overlay2DStyle {
+                    preset: tc_core::project::Overlay2DPreset::PhotoFrame,
+                    image_path: Some(overlay_img),
+                    flag_code: Some("id".into()),
+                    ..tc_core::project::Overlay2DStyle::default()
+                },
+            },
+        ));
 
         let out_zip = root.join("out").join("vis04.zip");
         let report = export_colab_bundle(
@@ -543,7 +569,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(report.assets_bundled, 2);
+        assert_eq!(report.assets_bundled, 3);
         assert!(report.missing_assets.is_empty());
 
         let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
@@ -574,6 +600,14 @@ mod tests {
                 assert!(names.contains(p.as_ref()));
             }
             _ => panic!("expected callout"),
+        }
+        match &bundled.scenes[0].layers[2].kind {
+            LayerKind::Overlay2D { style, .. } => {
+                let p = style.image_path.as_deref().unwrap().to_string_lossy();
+                assert!(p.starts_with("assets/"), "expected assets/ prefix, got {p}");
+                assert!(names.contains(p.as_ref()));
+            }
+            _ => panic!("expected overlay2d"),
         }
     }
 }
