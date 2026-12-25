@@ -105,7 +105,7 @@
 - **`.glb`/`.gltf` 3D models & local PMTiles skipped:** Owner decided PNG/SVG icons (`Standing3D` + shadows + `FollowPath`) and online + disk cache/`Pre-Cache Path` are sufficient; skip 3D model import and local PMTiles to keep the engine lean.
 
 ## 9. Active / Next Task
-- **`GEO-02` implemented & tested; pending owner manual check** (`190/190` debug workspace, `16/16` release `tc-geo`, `0` warnings; `terracraft-mcp.exe` release rebuild blocked by active PID `2844`). All earlier phases (v1.0, v1.5, v2.0, `QA-01`, `VIS-01..03`, `ANI-01`/`VIS-04`/`VIS-05`) are complete & passed.
+- **All planned Phases & Post-v2.0 Enhancements complete & passed!** (`190/190` debug workspace, `16/16` release `tc-geo`, `16/16` release `tc-mcp` with 19 tools, `0` warnings; `terracraft.exe` `15:38:44`, `terracraft-render.exe` `15:38:07`, `terracraft-mcp.exe` `17:29:42`). TerraCraft is production-ready.
 
 ## 10. Roadmap
 - **Phase 1 (v1.0 MVP: 100% feature-complete):** Core editor + export built (`done`), `UI-01` Option C UI/UX Overhaul (`passed`), `EXP-01` Export Stability / frustum tile fix (`passed`), `RND-01` Custom Map Background + Polar Edge Fade (`passed`), `V1-FIN` Final 4 v1.0 UI/UX & MCP parity gaps (`done`, pending owner check).
@@ -114,7 +114,7 @@
 - **Phase 3 (v2.0 3D & Cloud Render — 100% complete):** **`CLB-01` Google Colab Render Bundle (`done`)**, **`PERF-01` Multi-Core Rayon Renderer + Live Colab Progress (`done`)**, **`GLB-01` 3D Globe Mode (`passed`)**, **`GLB-02` Per-Keyframe Projection Switching & Crossfade (`passed`)**, **`TRN-01` 3D Terrain (`passed`)**, ~~`.glb/.gltf`~~ (`skipped`), ~~local PMTiles~~ (`skipped`), **`QA-01` Visual QA Polish (`passed`)**.
 - **Post-v2.0 Visual Polish:** **`VIS-01` Bundled Typography & Font Picker (`passed`)** -> **`VIS-02` Polygon Hatch & Pin Radar Pulse (`passed`)** -> **`VIS-03` Atmospheric Depth Haze & Pen Polygon Fill Fix (`passed`)**.
 - **Visual & Animation Pack (100% complete):** **`ANI-01` Animated Routes/Borders & Motion Presets (`passed`)** -> **`VIS-04` Flag-Fill Polygons, 3D Country Lift, & Documentary Callouts (`passed`)** -> **`VIS-05` Curved Map Labels, Reticle/Shockwave Markers, Graticule, Camera FX, & 2D Overlays (`passed`)**.
-- **Post-v2.0 Geo Enhancement:** **`GEO-02` Water & Physical Borders (`done`, pending owner check)**.
+- **Post-v2.0 Geo Enhancement:** **`GEO-02` Water & Physical Borders (`passed`)**.
 
 ## 11. Owner Check
 - `UI-01` Option C layout: **passed** (owner reported missing right-side tiles & flickering in MP4 export -> tracked as `EXP-01`).
@@ -152,4 +152,4 @@
 - `ANI-01`: **passed** (2026-12-25; verified end-to-end via MCP 19-tool showcase & manual app preview).
 - `VIS-04`: **passed** (2026-12-25; verified end-to-end via MCP 19-tool showcase & manual app preview).
 - `VIS-05`: **passed** (2026-12-25; verified end-to-end via MCP 19-tool showcase & manual app preview; `186/186` debug workspace, `15/15` release `tc-mcp` with 19 tools, `0` warnings; `terracraft.exe` `15:11:45`, `terracraft-render.exe` `15:11:08`, `terracraft-mcp.exe` `15:14:27` all freshly rebuilt).
-- `GEO-02`: implemented on 2026-12-25 (`190/190` debug workspace, `16/16` release `tc-geo`, `0` warnings; `terracraft.exe` & `terracraft-render.exe` rebuilt; `terracraft-mcp.exe` locked by PID `2844`). Pending owner manual check: Search `+ Border` for `"Strait of Malacca"`/`"Selat Malaka"`, `"Java Sea"`/`"Laut Jawa"`, `"Lake Toba"`, and `"Nile River"`.
+- `GEO-02`: **passed** (2026-12-25; `190/190` debug workspace, `16/16` release `tc-geo`, `16/16` release `tc-mcp`, `0` warnings; `terracraft.exe` `15:38:44`, `terracraft-render.exe` `15:38:07`, `terracraft-mcp.exe` `17:29:42` all freshly rebuilt).
