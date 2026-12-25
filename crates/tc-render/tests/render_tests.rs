@@ -754,7 +754,8 @@ fn render_vector_layers_skips_filtered_island_rings_for_fill_and_dim_mask() {
         );
         let mut scene = Scene::default_indonesia("Archipelago Test");
         scene.layers.push(layer);
-        render_vector_layers(&mut pixmap, &cam, &scene, 0.0, ProjectionMode::Mercator, None);
+        let mut assets = AnchorAssets::new();
+        render_vector_layers(&mut pixmap, &cam, &scene, 0.0, ProjectionMode::Mercator, None, &mut assets, None, None);
         pixmap
     };
 
@@ -827,12 +828,13 @@ fn render_vector_layers_hides_polygon_when_group_hidden() {
     };
 
     let mut hidden_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
+    let mut assets = AnchorAssets::new();
+    render_vector_layers(&mut hidden_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     assert!(hidden_pm.data().iter().all(|&b| b == 0));
 
     scene.groups[0].visible = true;
     let mut visible_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut visible_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     assert!(visible_pm.data().iter().any(|&b| b > 200));
 }
 
@@ -964,13 +966,14 @@ fn vector_fade_in_skips_at_start_and_scales_alpha_midway() {
     scene.layers[0].fade_in_s = 2.0;
 
     let mut start_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut start_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None);
+    let mut assets = AnchorAssets::new();
+    render_vector_layers(&mut start_pm, &cam, &scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     assert!(start_pm.data().iter().all(|&b| b == 0));
 
     let mut mid_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut mid_pm, &cam, &scene, 2.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     let mut full_pm = Pixmap::new(160, 120).expect("pixmap");
-    render_vector_layers(&mut full_pm, &cam, &scene, 5.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut full_pm, &cam, &scene, 5.0, ProjectionMode::Mercator, None, &mut assets, None, None);
 
     let mid_sum: u64 = mid_pm.data().iter().map(|&b| b as u64).sum();
     let full_sum: u64 = full_pm.data().iter().map(|&b| b as u64).sum();
@@ -1016,11 +1019,11 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
     let mut assets = AnchorAssets::new();
 
     let mut zero_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None);
+    render_anchor_layers(&mut zero_pm, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None, None, None);
     assert!(zero_pm.data().iter().all(|&b| b == 0));
 
     let mut full_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
+    render_anchor_layers(&mut full_pm, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None, None, None);
     assert!(full_pm.data().iter().any(|&b| b > 200));
 
     // Compare against no-shadow/no-stem to confirm shadow & stem draw extra pixels.
@@ -1030,7 +1033,7 @@ fn standing_3d_pin_renders_shadow_and_elevation_stem_and_respects_fade() {
         a.show_stem = false;
     }
     let mut plain_pm = Pixmap::new(200, 200).expect("pixmap");
-    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
+    render_anchor_layers(&mut plain_pm, &cam, &plain_scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None, None, None);
     let full_nz = full_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     let plain_nz = plain_pm.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(full_nz > plain_nz, "expected shadow+stem pixels: full={full_nz}, plain={plain_nz}");
@@ -1104,14 +1107,14 @@ fn callout_presets_render_pixels_and_respect_fade() {
         scene.layers.push(layer);
 
         let mut faded = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None);
+        render_anchor_layers(&mut faded, &cam, &scene, 0.0, &mut assets, ProjectionMode::Mercator, None, None, None, None);
         assert!(
             faded.data().iter().all(|&b| b == 0),
             "expected no pixels at fade-in start for {preset:?}"
         );
 
         let mut visible = Pixmap::new(640, 360).expect("pixmap");
-        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None);
+        render_anchor_layers(&mut visible, &cam, &scene, 5.0, &mut assets, ProjectionMode::Mercator, None, None, None, None);
         let nz = visible.pixels().iter().filter(|p| p.alpha() > 0).count();
         assert!(
             nz > 100,
@@ -1446,7 +1449,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_anti = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe, None, None);
+    render_anchor_layers(&mut pm_anti, &cam, &scene_anti, 0.0, &mut assets, ProjectionMode::Globe, None, None, None, None);
     assert!(
         pm_anti.data().iter().all(|&b| b == 0),
         "antipode pin must be completely culled"
@@ -1477,7 +1480,7 @@ fn globe_mode_renders_tile_atmosphere_and_culls_antipode_pin() {
         },
     ));
     let mut pm_front = Pixmap::new(w, h).expect("pixmap");
-    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe, None, None);
+    render_anchor_layers(&mut pm_front, &cam, &scene_front, 0.0, &mut assets, ProjectionMode::Globe, None, None, None, None);
     let fc = px_rgb(&pm_front, w / 2, h / 2);
     assert!(fc[0] > 200 && fc[1] < 80, "front pin must render red at center, got {fc:?}");
 }
@@ -1891,8 +1894,8 @@ fn terrain_draping_raises_anchor_screen_y_on_tilted_peak() {
     for proj in [ProjectionMode::Mercator, ProjectionMode::Globe] {
         let mut pm_flat = Pixmap::new(256, 256).unwrap();
         let mut pm_draped = Pixmap::new(256, 256).unwrap();
-        render_anchor_layers(&mut pm_flat, &cam, &scene, 0.0, &mut assets, proj, None, None);
-        render_anchor_layers(&mut pm_draped, &cam, &scene, 0.0, &mut assets, proj, Some(&elev), None);
+        render_anchor_layers(&mut pm_flat, &cam, &scene, 0.0, &mut assets, proj, None, None, None, None);
+        render_anchor_layers(&mut pm_draped, &cam, &scene, 0.0, &mut assets, proj, Some(&elev), None, None, None);
         let y_flat = centroid_y(&pm_flat);
         let y_draped = centroid_y(&pm_draped);
         assert!(
@@ -1953,6 +1956,8 @@ fn counter_callout_locks_progress_to_counter_time_s() {
         ProjectionMode::Mercator,
         None,
         None,
+        None,
+        None,
     );
 
     let mut pm_locked = Pixmap::new(480, 320).expect("pixmap");
@@ -1965,6 +1970,8 @@ fn counter_callout_locks_progress_to_counter_time_s() {
         ProjectionMode::Mercator,
         None,
         Some(main_t),
+        None,
+        None,
     );
 
     let mut pm_unlocked = Pixmap::new(480, 320).expect("pixmap");
@@ -1975,6 +1982,8 @@ fn counter_callout_locks_progress_to_counter_time_s() {
         sub_t,
         &mut assets,
         ProjectionMode::Mercator,
+        None,
+        None,
         None,
         None,
     );
@@ -2096,6 +2105,8 @@ fn counter_leader_and_elbow_knee_never_overshoot_anchor_segment() {
         ProjectionMode::Mercator,
         None,
         None,
+        None,
+        None,
     );
     // Between the anchor (320, 320) and the card top (~y = 405), the direct leader stays
     // strictly near x = 320..330 with zero stray pixels folded left of the anchor.
@@ -2192,6 +2203,8 @@ fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
         ProjectionMode::Mercator,
         None,
         None,
+        None,
+        None,
     );
     render_anchor_layers(
         &mut without_shadow,
@@ -2200,6 +2213,8 @@ fn standing_3d_text_shadow_radius_is_compact_for_long_labels() {
         5.0,
         &mut assets,
         ProjectionMode::Mercator,
+        None,
+        None,
         None,
         None,
     );
@@ -2310,6 +2325,8 @@ fn bundled_fonts_load_with_distinct_widths_and_render_text_and_subtitles() {
             ProjectionMode::Mercator,
             None,
             None,
+            None,
+            None,
         );
         pm
     };
@@ -2407,10 +2424,11 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
         s
     };
 
+    let mut assets = AnchorAssets::new();
     let mut pm_plain = Pixmap::new(w, h).expect("pixmap");
     let mut pm_hatch = Pixmap::new(w, h).expect("pixmap");
-    render_vector_layers(&mut pm_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Mercator, None);
-    render_vector_layers(&mut pm_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Mercator, None, &mut assets, None, None);
+    render_vector_layers(&mut pm_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Mercator, None, &mut assets, None, None);
 
     let mut changed_inside = 0usize;
     let mut changed_outside = 0usize;
@@ -2439,8 +2457,8 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
     // Also confirm Globe mode executes hatch path and modifies interior pixels cleanly.
     let mut pm_globe_plain = Pixmap::new(w, h).expect("pixmap");
     let mut pm_globe_hatch = Pixmap::new(w, h).expect("pixmap");
-    render_vector_layers(&mut pm_globe_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Globe, None);
-    render_vector_layers(&mut pm_globe_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Globe, None);
+    render_vector_layers(&mut pm_globe_plain, &cam, &make_poly_scene(false), 0.0, ProjectionMode::Globe, None, &mut assets, None, None);
+    render_vector_layers(&mut pm_globe_hatch, &cam, &make_poly_scene(true), 0.0, ProjectionMode::Globe, None, &mut assets, None, None);
     assert_ne!(
         pm_globe_plain.data(),
         pm_globe_hatch.data(),
@@ -2489,6 +2507,8 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
         ProjectionMode::Mercator,
         None,
         None,
+        None,
+        None,
     );
     render_anchor_layers(
         &mut pm_pulse,
@@ -2497,6 +2517,8 @@ fn polygon_hatch_is_clipped_to_mask_and_pin_pulse_expands_beyond_radius() {
         t,
         &mut assets,
         ProjectionMode::Mercator,
+        None,
+        None,
         None,
         None,
     );
@@ -2706,8 +2728,9 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
     ));
     let mut pm_t0 = Pixmap::new(w, h).unwrap();
     let mut pm_t25 = Pixmap::new(w, h).unwrap();
-    render_vector_layers(&mut pm_t0, &cam, &dash_scene, 0.0, ProjectionMode::Mercator, None);
-    render_vector_layers(&mut pm_t25, &cam, &dash_scene, 0.25, ProjectionMode::Mercator, None);
+    let mut assets = AnchorAssets::new();
+    render_vector_layers(&mut pm_t0, &cam, &dash_scene, 0.0, ProjectionMode::Mercator, None, &mut assets, None, None);
+    render_vector_layers(&mut pm_t25, &cam, &dash_scene, 0.25, ProjectionMode::Mercator, None, &mut assets, None, None);
     assert_ne!(
         pm_t0.data(),
         pm_t25.data(),
@@ -2753,8 +2776,8 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
     ));
     let mut pm_plain = Pixmap::new(w, h).unwrap();
     let mut pm_comet = Pixmap::new(w, h).unwrap();
-    render_vector_layers(&mut pm_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Mercator, None);
-    render_vector_layers(&mut pm_comet, &cam, &comet_scene, 1.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
+    render_vector_layers(&mut pm_comet, &cam, &comet_scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     let bright_comet_px = (0..(w * h) as usize)
         .filter(|&i| {
             let idx = i * 4;
@@ -2770,8 +2793,8 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
     // Confirm Globe mode also executes comet/chevron/casing/dash path cleanly
     let mut pm_globe_comet = Pixmap::new(w, h).unwrap();
     let mut pm_globe_plain = Pixmap::new(w, h).unwrap();
-    render_vector_layers(&mut pm_globe_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Globe, None);
-    render_vector_layers(&mut pm_globe_comet, &cam, &comet_scene, 1.0, ProjectionMode::Globe, None);
+    render_vector_layers(&mut pm_globe_plain, &cam, &no_comet_scene, 1.0, ProjectionMode::Globe, None, &mut assets, None, None);
+    render_vector_layers(&mut pm_globe_comet, &cam, &comet_scene, 1.0, ProjectionMode::Globe, None, &mut assets, None, None);
     assert_ne!(
         pm_globe_plain.data(),
         pm_globe_comet.data(),
@@ -2809,7 +2832,7 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
     wipe_scene.layers.push(wipe_layer);
 
     let mut pm_full = Pixmap::new(w, h).unwrap();
-    render_vector_layers(&mut pm_full, &cam, &wipe_scene, 1.0, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_full, &cam, &wipe_scene, 1.0, ProjectionMode::Mercator, None, &mut assets, None, None);
     let mid_y = h / 2;
     let filled_xs: Vec<u32> = (0..w)
         .filter(|&x| pm_full.pixel(x, mid_y).unwrap().alpha() > 100)
@@ -2822,7 +2845,7 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
 
     let mut pm_wipe = Pixmap::new(w, h).unwrap();
     // At u = 0.4, ease_out_cubic = 1 - 0.6^3 = 0.784 -> 90% across bbox must be uncolored
-    render_vector_layers(&mut pm_wipe, &cam, &wipe_scene, 0.4, ProjectionMode::Mercator, None);
+    render_vector_layers(&mut pm_wipe, &cam, &wipe_scene, 0.4, ProjectionMode::Mercator, None, &mut assets, None, None);
     let left_alpha = pm_wipe.pixel(left_x, mid_y).unwrap().alpha();
     let right_wipe_alpha = pm_wipe.pixel(right_x, mid_y).unwrap().alpha();
     assert!(left_alpha > 100, "left side of wiped polygon should be filled, got alpha={left_alpha}");
@@ -2830,4 +2853,242 @@ fn ani01_route_marching_dash_comet_and_polygon_wipe_render() {
         right_wipe_alpha, 0,
         "right side (x={right_x}, bbox {min_x}..{max_x}) of wiped polygon should stay uncolored at u=0.4, got alpha={right_wipe_alpha}"
     );
+}
+
+#[test]
+fn polygon_flag_fill_clips_to_mask_and_lift_extrudes_upward_with_shadow() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Write a bright green synthetic image used as fill_image_path.
+    let img_path = dir.path().join("green_flag.png");
+    let mut flag_img = RgbaImage::new(64, 40);
+    for y in 0..40 {
+        for x in 0..64 {
+            let color = if y < 20 {
+                Rgba([220, 30, 30, 255])
+            } else {
+                Rgba([250, 250, 250, 255])
+            };
+            flag_img.put_pixel(x, y, color);
+        }
+    }
+    flag_img.save(&img_path).expect("save flag");
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let rect = vec![
+        [111.0, -2.5],
+        [118.0, -2.5],
+        [118.0, 2.5],
+        [111.0, 2.5],
+        [111.0, -2.5],
+    ];
+    let w = 320u32;
+    let h = 320u32;
+    let mut assets = AnchorAssets::new();
+
+    // 1. Flag-fill paints red top / white bottom strictly inside polygon mask.
+    let mut flag_scene = Scene::default_indonesia("Flag Fill");
+    flag_scene.layers.push(Layer::new(
+        "Flag Poly",
+        10.0,
+        LayerKind::Polygon {
+            rings: vec![rect.clone()],
+            style: PolygonStyle {
+                fill: [0, 0, 0, 0],
+                stroke: [255, 255, 255, 0],
+                stroke_width: 0.0,
+                glow: 0.0,
+                fill_image_path: Some(img_path),
+                fill_image_opacity: 1.0,
+                ..PolygonStyle::default()
+            },
+            draw_on_s: None,
+            bezier_nodes: Vec::new(),
+        },
+    ));
+    let mut pm_flag = Pixmap::new(w, h).expect("pixmap");
+    render_vector_layers(
+        &mut pm_flag,
+        &cam,
+        &flag_scene,
+        1.0,
+        ProjectionMode::Mercator,
+        None,
+        &mut assets,
+        None,
+        None,
+    );
+    let top_in = pm_flag.pixel(w / 2, h / 2 - 20).unwrap();
+    let bot_in = pm_flag.pixel(w / 2, h / 2 + 20).unwrap();
+    assert!(
+        top_in.red() > 180 && top_in.green() < 60,
+        "expected red top half of flag inside polygon, got {top_in:?}"
+    );
+    assert!(
+        bot_in.red() > 200 && bot_in.green() > 200 && bot_in.blue() > 200,
+        "expected white bottom half of flag inside polygon, got {bot_in:?}"
+    );
+    let corner_out = pm_flag.pixel(8, 8).unwrap();
+    assert_eq!(corner_out.alpha(), 0, "flag-fill must not leak outside polygon mask");
+
+    // 2. 3D lift_px = 16.0 shifts top silhouette upward and draws drop shadow / side wall below base.
+    let make_lift_scene = |lift_px: f32| {
+        let mut s = Scene::default_indonesia("Lift");
+        s.layers.push(Layer::new(
+            "Lift Poly",
+            10.0,
+            LayerKind::Polygon {
+                rings: vec![rect.clone()],
+                style: PolygonStyle {
+                    fill: [230, 170, 60, 255],
+                    stroke: [255, 255, 255, 255],
+                    stroke_width: 2.0,
+                    glow: 0.0,
+                    lift_px,
+                    lift_side_color: [25, 35, 55, 240],
+                    lift_shadow: 0.75,
+                    ..PolygonStyle::default()
+                },
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        s
+    };
+    let mut pm_flat = Pixmap::new(w, h).expect("pixmap");
+    let mut pm_lifted = Pixmap::new(w, h).expect("pixmap");
+    render_vector_layers(
+        &mut pm_flat,
+        &cam,
+        &make_lift_scene(0.0),
+        1.0,
+        ProjectionMode::Mercator,
+        None,
+        &mut assets,
+        None,
+        None,
+    );
+    render_vector_layers(
+        &mut pm_lifted,
+        &cam,
+        &make_lift_scene(16.0),
+        1.0,
+        ProjectionMode::Mercator,
+        None,
+        &mut assets,
+        None,
+        None,
+    );
+    let top_y = |pm: &Pixmap| -> u32 {
+        (0..h)
+            .find(|&y| pm.pixel(w / 2, y).unwrap().alpha() > 20)
+            .unwrap()
+    };
+    let bot_y = |pm: &Pixmap| -> u32 {
+        (0..h)
+            .rev()
+            .find(|&y| pm.pixel(w / 2, y).unwrap().alpha() > 20)
+            .unwrap()
+    };
+    let flat_top = top_y(&pm_flat);
+    let lifted_top = top_y(&pm_lifted);
+    let flat_bot = bot_y(&pm_flat);
+    let lifted_bot = bot_y(&pm_lifted);
+    assert!(
+        lifted_top + 4 < flat_top,
+        "lifted top edge must move upward: flat_top={flat_top}, lifted_top={lifted_top}"
+    );
+    assert!(
+        lifted_bot >= flat_bot + 1,
+        "drop shadow must extend below base polygon: flat_bot={flat_bot}, lifted_bot={lifted_bot}"
+    );
+}
+
+#[test]
+fn vis04_new_callout_presets_render_non_empty_distinct_pixels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let thumb_path = dir.path().join("thumb.png");
+    let thumb = RgbaImage::from_pixel(30, 20, Rgba([40, 120, 240, 255]));
+    thumb.save(&thumb_path).expect("save thumb");
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.0,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let anchor = Anchor {
+        lon: 114.5,
+        lat: 0.0,
+        height: 0.0,
+        orientation: OrientationMode::Billboard,
+        ref_zoom: Some(5.0),
+        scale_with_zoom: false,
+        show_shadow: false,
+        show_stem: false,
+    };
+    let mut assets = AnchorAssets::new();
+    let presets = [
+        CalloutPreset::FlagCard,
+        CalloutPreset::StatBar,
+        CalloutPreset::BracketStamp,
+        CalloutPreset::PillTag,
+    ];
+    let mut rendered: Vec<Vec<u8>> = Vec::new();
+    for preset in presets {
+        let mut scene = Scene::default_indonesia("VIS-04 Callout");
+        scene.layers.push(Layer::new(
+            "Callout",
+            10.0,
+            LayerKind::Callout {
+                title: "INDONESIA".into(),
+                subtitle: "1945".into(),
+                anchor,
+                style: CalloutStyle {
+                    preset,
+                    image_path: Some(thumb_path.clone()),
+                    stat_a_label: "Fleet A".into(),
+                    stat_a_value: 80.0,
+                    stat_b_label: "Fleet B".into(),
+                    stat_b_value: 35.0,
+                    ..CalloutStyle::default()
+                },
+            },
+        ));
+        let mut pm = Pixmap::new(640, 360).expect("pixmap");
+        render_anchor_layers(
+            &mut pm,
+            &cam,
+            &scene,
+            8.0,
+            &mut assets,
+            ProjectionMode::Mercator,
+            None,
+            None,
+            None,
+            None,
+        );
+        let nz = pm.pixels().iter().filter(|p| p.alpha() > 0).count();
+        assert!(nz > 150, "expected pixels for {preset:?}, got {nz}");
+        rendered.push(pm.data().to_vec());
+    }
+    for i in 0..rendered.len() {
+        for j in (i + 1)..rendered.len() {
+            assert_ne!(
+                rendered[i], rendered[j],
+                "presets {:?} and {:?} must render distinct visuals",
+                presets[i], presets[j]
+            );
+        }
+    }
 }

@@ -230,7 +230,17 @@ impl CpuFrameRenderer {
                 relief_active,
                 &mut self.bg_cache,
             );
-            render_vector_layers(&mut pixmap, cam, scene, time_s, mode, drape_elev);
+            render_vector_layers(
+                &mut pixmap,
+                cam,
+                scene,
+                time_s,
+                mode,
+                drape_elev,
+                &mut self.assets,
+                Some(tiles.flags()),
+                rt,
+            );
             render_anchor_layers(
                 &mut pixmap,
                 cam,
@@ -240,6 +250,8 @@ impl CpuFrameRenderer {
                 mode,
                 drape_elev,
                 counter_time_s,
+                Some(tiles.flags()),
+                rt,
             );
         } else {
             render_tiles_pass(
@@ -260,7 +272,17 @@ impl CpuFrameRenderer {
                 relief_active,
                 &mut self.bg_cache,
             );
-            render_vector_layers(&mut pixmap, cam, scene, time_s, projection.from, drape_elev);
+            render_vector_layers(
+                &mut pixmap,
+                cam,
+                scene,
+                time_s,
+                projection.from,
+                drape_elev,
+                &mut self.assets,
+                Some(tiles.flags()),
+                rt,
+            );
             render_anchor_layers(
                 &mut pixmap,
                 cam,
@@ -270,6 +292,8 @@ impl CpuFrameRenderer {
                 projection.from,
                 drape_elev,
                 counter_time_s,
+                Some(tiles.flags()),
+                rt,
             );
 
             let mut pixmap_to = self
@@ -302,6 +326,9 @@ impl CpuFrameRenderer {
                 time_s,
                 projection.to,
                 drape_elev,
+                &mut self.assets,
+                Some(tiles.flags()),
+                rt,
             );
             render_anchor_layers(
                 &mut pixmap_to,
@@ -312,6 +339,8 @@ impl CpuFrameRenderer {
                 projection.to,
                 drape_elev,
                 counter_time_s,
+                Some(tiles.flags()),
+                rt,
             );
 
             blend_pixmaps_rgba(&mut pixmap, &pixmap_to, a);

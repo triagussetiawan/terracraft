@@ -14,7 +14,7 @@ use tc_core::project::{
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
-use tc_export::mp4::{export_project_mp4, ExportSettings};
+use tc_export::mp4::{collect_project_flag_codes, export_project_mp4, ExportSettings};
 use tc_geo::formats::GeoGeometry;
 use tc_geo::historical::{HistoricalClient, HistoricalEra, HISTORICAL_ERAS};
 use tc_geo::search::SearchClient;
@@ -251,6 +251,12 @@ pub fn tool_definitions() -> Value {
                     "stroke_width": { "type": "number", "minimum": 0 },
                     "stroke_dashed": { "type": "boolean", "description": "Enable dashed polygon border." },
                     "stroke_dash_speed_px_s": { "type": "number", "description": "Animated border dash speed in px/s (0 = static, negative reverses)." },
+                    "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
+                    "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
+                    "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
+                    "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
+                    "lift_side_color": rgba_schema,
+                    "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
                     "glow": { "type": "number", "minimum": 0 },
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
                     "mainland_only": { "type": "boolean", "description": "Keep only the single largest polygon ring when rendering (non-destructive)." },
@@ -260,6 +266,12 @@ pub fn tool_definitions() -> Value {
                     "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Spacing between diagonal hatch lines in px (default: 12.0)." },
                     "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Width of diagonal hatch lines in px (default: 2.0)." },
                     "hatch_color": rgba_schema,
+                    "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
+                    "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
+                    "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
+                    "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
+                    "lift_side_color": rgba_schema,
+                    "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
                     "draw_on_s": {
                         "type": ["array", "null"],
                         "items": { "type": "number" },
@@ -491,6 +503,19 @@ pub fn tool_definitions() -> Value {
                     "hatch_spacing_px": { "type": "number", "minimum": 4, "maximum": 64, "description": "Polygon only: spacing between diagonal hatch lines in px." },
                     "hatch_width_px": { "type": "number", "minimum": 0.5, "maximum": 12, "description": "Polygon only: width of diagonal hatch lines in px." },
                     "hatch_color": rgba_schema,
+                    "flag_code": { "type": ["string", "null"], "description": "Polygon/Callout only: ISO 3166-1 alpha-2 country code." },
+                    "fill_image_path": { "type": ["string", "null"], "description": "Polygon only: local image/texture path masked inside the polygon." },
+                    "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: opacity of masked flag/image fill." },
+                    "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "Polygon only: 3D lift extrusion height in px." },
+                    "lift_side_color": rgba_schema,
+                    "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: drop shadow strength under lifted polygon." },
+                    "preset": { "type": "string", "enum": ["card", "leader_label", "era_badge", "counter", "flag_card", "stat_bar", "bracket_stamp", "pill_tag"], "description": "Callout only: callout preset." },
+                    "image_path": { "type": ["string", "null"], "description": "Callout FlagCard only: local thumbnail image path." },
+                    "stat_a_label": { "type": "string", "description": "Callout StatBar only: label for bar A." },
+                    "stat_a_value": { "type": "number", "description": "Callout StatBar only: numeric value for bar A." },
+                    "stat_b_label": { "type": "string", "description": "Callout StatBar only: label for bar B." },
+                    "stat_b_value": { "type": "number", "description": "Callout StatBar only: numeric value for bar B." },
+                    "stat_b_color": rgba_schema,
                     "dashed": { "type": "boolean", "description": "Route only: enable dashed stroke." },
                     "dash_speed_px_s": { "type": "number", "description": "Route only: animated marching-ants speed in px/s." },
                     "casing_width": { "type": "number", "minimum": 0, "description": "Route only: outer casing width per side." },
@@ -513,7 +538,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "add_callout_layer",
-            "description": "Append an anchored callout template layer (card, leader_label, era_badge, or counter) to the project.",
+            "description": "Append an anchored callout template layer (card, leader_label, era_badge, counter, flag_card, stat_bar, bracket_stamp, or pill_tag) to the project.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -523,7 +548,14 @@ pub fn tool_definitions() -> Value {
                     "lon": { "type": "number" },
                     "lat": { "type": "number" },
                     "height": { "type": "number" },
-                    "preset": { "type": "string", "enum": ["card", "leader_label", "era_badge", "counter"] },
+                    "preset": { "type": "string", "enum": ["card", "leader_label", "era_badge", "counter", "flag_card", "stat_bar", "bracket_stamp", "pill_tag"] },
+                    "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for FlagCard thumbnail." },
+                    "image_path": { "type": ["string", "null"], "description": "Local thumbnail image path for FlagCard." },
+                    "stat_a_label": { "type": "string", "description": "Label for StatBar bar A." },
+                    "stat_a_value": { "type": "number", "description": "Value for StatBar bar A." },
+                    "stat_b_label": { "type": "string", "description": "Label for StatBar bar B." },
+                    "stat_b_value": { "type": "number", "description": "Value for StatBar bar B." },
+                    "stat_b_color": rgba_schema,
                     "offset_px": {
                         "type": "array",
                         "items": { "type": "number" },
@@ -572,6 +604,12 @@ pub fn tool_definitions() -> Value {
                     "stroke_width": { "type": "number", "minimum": 0 },
                     "stroke_dashed": { "type": "boolean", "description": "Enable dashed polygon border." },
                     "stroke_dash_speed_px_s": { "type": "number", "description": "Animated border dash speed in px/s (0 = static, negative reverses)." },
+                    "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
+                    "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
+                    "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
+                    "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
+                    "lift_side_color": rgba_schema,
+                    "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
                     "glow": { "type": "number", "minimum": 0 },
                     "dim_outside": { "type": "number", "minimum": 0, "maximum": 1 },
                     "draw_on_s": {
@@ -893,6 +931,12 @@ fn layer_summary(layer: &Layer) -> Value {
             obj["hatch_spacing_px"] = json!(style.hatch_spacing_px);
             obj["hatch_width_px"] = json!(style.hatch_width_px);
             obj["hatch_color"] = json!(style.hatch_color);
+            obj["flag_code"] = json!(style.flag_code);
+            obj["fill_image_path"] = json!(style.fill_image_path);
+            obj["fill_image_opacity"] = json!(style.fill_image_opacity);
+            obj["lift_px"] = json!(style.lift_px);
+            obj["lift_side_color"] = json!(style.lift_side_color);
+            obj["lift_shadow"] = json!(style.lift_shadow);
         }
         LayerKind::Route { style, .. } => {
             obj["dashed"] = json!(style.dashed);
@@ -932,6 +976,13 @@ fn layer_summary(layer: &Layer) -> Value {
             obj["font_family"] = json!(font_family_to_str(style.font_family));
             obj["title"] = json!(title);
             obj["subtitle"] = json!(subtitle);
+            obj["flag_code"] = json!(style.flag_code);
+            obj["image_path"] = json!(style.image_path);
+            obj["stat_a_label"] = json!(style.stat_a_label);
+            obj["stat_a_value"] = json!(style.stat_a_value);
+            obj["stat_b_label"] = json!(style.stat_b_label);
+            obj["stat_b_value"] = json!(style.stat_b_value);
+            obj["stat_b_color"] = json!(style.stat_b_color);
         }
         _ => {}
     }
@@ -1367,6 +1418,7 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
     if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
         style.stroke_dash_speed_px_s = sp as f32;
     }
+    apply_polygon_vis04_args(&mut style, args)?;
     let mainland_only = style.mainland_only;
     let min_island_ratio = style.min_island_ratio;
     let stroke_dashed = style.stroke_dashed;
@@ -1376,6 +1428,14 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
     let hatch_spacing_px = style.hatch_spacing_px;
     let hatch_width_px = style.hatch_width_px;
     let hatch_color = style.hatch_color;
+    let poly_vis04_out = (
+        style.flag_code.clone(),
+        style.fill_image_path.clone(),
+        style.fill_image_opacity,
+        style.lift_px,
+        style.lift_side_color,
+        style.lift_shadow,
+    );
     let draw_on_s = opt_draw_on(args)?;
 
     let layer_name = opt_str(args, "name")
@@ -1416,7 +1476,13 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
         "hatch_angle_deg": hatch_angle_deg,
         "hatch_spacing_px": hatch_spacing_px,
         "hatch_width_px": hatch_width_px,
-        "hatch_color": hatch_color
+        "hatch_color": hatch_color,
+        "flag_code": poly_vis04_out.0,
+        "fill_image_path": poly_vis04_out.1,
+        "fill_image_opacity": poly_vis04_out.2,
+        "lift_px": poly_vis04_out.3,
+        "lift_side_color": poly_vis04_out.4,
+        "lift_shadow": poly_vis04_out.5
     }))
 }
 
@@ -1863,6 +1929,28 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
     };
     let stroke_dashed_arg = opt_bool(args, "stroke_dashed")?;
     let stroke_dash_speed_arg = opt_f64(args, "stroke_dash_speed_px_s")?.map(|v| v as f32);
+    let poly_vis04_flag_code = opt_nullable_str(args, "flag_code")?;
+    let poly_vis04_fill_img = opt_nullable_path(args, "fill_image_path")?;
+    let poly_vis04_fill_op = opt_f64(args, "fill_image_opacity")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let poly_vis04_lift_px = opt_f64(args, "lift_px")?.map(|v| (v as f32).clamp(0.0, 36.0));
+    let poly_vis04_lift_side = match args.get("lift_side_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "lift_side_color")?),
+    };
+    let poly_vis04_lift_shadow = opt_f64(args, "lift_shadow")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let callout_preset_arg = match opt_str(args, "preset") {
+        None => None,
+        Some(s) => Some(parse_callout_preset(s)?),
+    };
+    let callout_img_arg = opt_nullable_path(args, "image_path")?;
+    let callout_stat_a_lbl = opt_str(args, "stat_a_label").map(String::from);
+    let callout_stat_a_val = opt_f64(args, "stat_a_value")?;
+    let callout_stat_b_lbl = opt_str(args, "stat_b_label").map(String::from);
+    let callout_stat_b_val = opt_f64(args, "stat_b_value")?;
+    let callout_stat_b_col = match args.get("stat_b_color") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_rgba_value(v, "stat_b_color")?),
+    };
     let route_dashed_arg = opt_bool(args, "dashed")?;
     let route_dash_speed_arg = opt_f64(args, "dash_speed_px_s")?.map(|v| v as f32);
     let route_casing_width_arg = opt_f64(args, "casing_width")?.map(|v| v.max(0.0) as f32);
@@ -1919,6 +2007,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         route_ani,
         pin_pulse,
         updated_font_family,
+        updated_callout_vis,
     ) = {
         let layer = &mut project.scenes[si].layers[li];
         if let Some(new_name) = opt_str(args, "name") {
@@ -1951,6 +2040,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         let mut updated_font_family = None;
         let mut pin_pulse = None;
         let mut route_ani = None;
+        let mut updated_callout_vis = None;
         let poly_filter = match &mut layer.kind {
             LayerKind::Polygon { style, .. } => {
                 if let Some(m) = mainland_arg {
@@ -1980,6 +2070,24 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(hc) = hatch_color_arg {
                     style.hatch_color = hc;
                 }
+                if let Some(ref fc) = poly_vis04_flag_code {
+                    style.flag_code = fc.as_deref().map(|s| s.to_ascii_lowercase());
+                }
+                if let Some(ref ip) = poly_vis04_fill_img {
+                    style.fill_image_path = ip.clone();
+                }
+                if let Some(op) = poly_vis04_fill_op {
+                    style.fill_image_opacity = op;
+                }
+                if let Some(lp) = poly_vis04_lift_px {
+                    style.lift_px = lp;
+                }
+                if let Some(lc) = poly_vis04_lift_side {
+                    style.lift_side_color = lc;
+                }
+                if let Some(ls) = poly_vis04_lift_shadow {
+                    style.lift_shadow = ls;
+                }
                 Some((
                     style.mainland_only,
                     style.min_island_ratio,
@@ -1990,6 +2098,12 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                     style.hatch_spacing_px,
                     style.hatch_width_px,
                     style.hatch_color,
+                    style.flag_code.clone(),
+                    style.fill_image_path.clone(),
+                    style.fill_image_opacity,
+                    style.lift_px,
+                    style.lift_side_color,
+                    style.lift_shadow,
                 ))
             }
             LayerKind::Route { style, .. } => {
@@ -2067,7 +2181,32 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(ff) = font_family_arg {
                     style.font_family = ff;
                 }
+                if let Some(p) = callout_preset_arg {
+                    style.preset = p;
+                }
+                if let Some(ref fc) = poly_vis04_flag_code {
+                    style.flag_code = fc.as_deref().map(|s| s.to_ascii_lowercase());
+                }
+                if let Some(ref ip) = callout_img_arg {
+                    style.image_path = ip.clone();
+                }
+                if let Some(ref l) = callout_stat_a_lbl {
+                    style.stat_a_label = l.clone();
+                }
+                if let Some(v) = callout_stat_a_val {
+                    style.stat_a_value = v;
+                }
+                if let Some(ref l) = callout_stat_b_lbl {
+                    style.stat_b_label = l.clone();
+                }
+                if let Some(v) = callout_stat_b_val {
+                    style.stat_b_value = v;
+                }
+                if let Some(c) = callout_stat_b_col {
+                    style.stat_b_color = c;
+                }
                 updated_font_family = Some(font_family_to_str(style.font_family));
+                updated_callout_vis = Some(style.clone());
                 None
             }
             _ => None,
@@ -2090,6 +2229,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             route_ani,
             pin_pulse,
             updated_font_family,
+            updated_callout_vis,
         )
     };
 
@@ -2122,6 +2262,12 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         hatch_spacing_px,
         hatch_width_px,
         hatch_color,
+        flag_code,
+        fill_image_path,
+        fill_image_opacity,
+        lift_px,
+        lift_side_color,
+        lift_shadow,
     )) = poly_filter
     {
         out["mainland_only"] = json!(mainland_only);
@@ -2133,6 +2279,12 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         out["hatch_spacing_px"] = json!(hatch_spacing_px);
         out["hatch_width_px"] = json!(hatch_width_px);
         out["hatch_color"] = json!(hatch_color);
+        out["flag_code"] = json!(flag_code);
+        out["fill_image_path"] = json!(fill_image_path);
+        out["fill_image_opacity"] = json!(fill_image_opacity);
+        out["lift_px"] = json!(lift_px);
+        out["lift_side_color"] = json!(lift_side_color);
+        out["lift_shadow"] = json!(lift_shadow);
     }
     if let Some(rs) = route_ani {
         out["dashed"] = json!(rs.dashed);
@@ -2155,6 +2307,16 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
     }
     if let Some(ff) = updated_font_family {
         out["font_family"] = json!(ff);
+    }
+    if let Some(cs) = updated_callout_vis {
+        out["preset"] = json!(callout_preset_to_str(cs.preset));
+        out["flag_code"] = json!(cs.flag_code);
+        out["image_path"] = json!(cs.image_path);
+        out["stat_a_label"] = json!(cs.stat_a_label);
+        out["stat_a_value"] = json!(cs.stat_a_value);
+        out["stat_b_label"] = json!(cs.stat_b_label);
+        out["stat_b_value"] = json!(cs.stat_b_value);
+        out["stat_b_color"] = json!(cs.stat_b_color);
     }
     Ok(out)
 }
@@ -2212,6 +2374,27 @@ fn tool_add_callout_layer(args: &Value) -> Result<Value, String> {
     }
     if let Some(s) = opt_str(args, "counter_suffix") {
         style.counter_suffix = s.to_string();
+    }
+    if let Some(fc) = opt_nullable_str(args, "flag_code")? {
+        style.flag_code = fc.map(|s| s.to_ascii_lowercase());
+    }
+    if let Some(ip) = opt_nullable_path(args, "image_path")? {
+        style.image_path = ip;
+    }
+    if let Some(s) = opt_str(args, "stat_a_label") {
+        style.stat_a_label = s.to_string();
+    }
+    if let Some(v) = opt_f64(args, "stat_a_value")? {
+        style.stat_a_value = v;
+    }
+    if let Some(s) = opt_str(args, "stat_b_label") {
+        style.stat_b_label = s.to_string();
+    }
+    if let Some(v) = opt_f64(args, "stat_b_value")? {
+        style.stat_b_value = v;
+    }
+    if let Some(v) = args.get("stat_b_color") {
+        style.stat_b_color = parse_rgba_value(v, "stat_b_color")?;
     }
 
     let mut project = load_existing(&path)?;
@@ -2327,6 +2510,13 @@ fn tool_add_historical_border(args: &Value, ctx: &McpContext) -> Result<Value, S
     if let Some(r) = opt_f64(args, "min_island_ratio")? {
         style.min_island_ratio = (r as f32).clamp(0.0, 1.0);
     }
+    if let Some(sd) = opt_bool(args, "stroke_dashed")? {
+        style.stroke_dashed = sd;
+    }
+    if let Some(sp) = opt_f64(args, "stroke_dash_speed_px_s")? {
+        style.stroke_dash_speed_px_s = sp as f32;
+    }
+    apply_polygon_vis04_args(&mut style, args)?;
     let draw_on_s = opt_draw_on(args)?;
 
     let layer_name = opt_str(args, "name")
@@ -2592,6 +2782,11 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
                 |_, _| {},
             ));
         }
+        let flag_codes = collect_project_flag_codes(&project);
+        if !flag_codes.is_empty() {
+            ctx.rt
+                .block_on(ctx.tiles.flags().ensure_flags(&flag_codes, Duration::from_secs(6)));
+        }
     }
 
     // Mirrors CpuFrameRenderer::compose_pixmap directly using tc-render's public CPU passes
@@ -2642,7 +2837,17 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap, &cam, scene, local_t, mode, drape_elev);
+        render_vector_layers(
+            &mut pixmap,
+            &cam,
+            scene,
+            local_t,
+            mode,
+            drape_elev,
+            &mut assets,
+            Some(ctx.tiles.flags()),
+            None,
+        );
         render_anchor_layers(
             &mut pixmap,
             &cam,
@@ -2651,6 +2856,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             mode,
             drape_elev,
+            None,
+            Some(ctx.tiles.flags()),
             None,
         );
     } else {
@@ -2672,7 +2879,17 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap, &cam, scene, local_t, pb.from, drape_elev);
+        render_vector_layers(
+            &mut pixmap,
+            &cam,
+            scene,
+            local_t,
+            pb.from,
+            drape_elev,
+            &mut assets,
+            Some(ctx.tiles.flags()),
+            None,
+        );
         render_anchor_layers(
             &mut pixmap,
             &cam,
@@ -2681,6 +2898,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             pb.from,
             drape_elev,
+            None,
+            Some(ctx.tiles.flags()),
             None,
         );
 
@@ -2704,7 +2923,17 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             relief_active,
             &mut bg_cache,
         );
-        render_vector_layers(&mut pixmap_to, &cam, scene, local_t, pb.to, drape_elev);
+        render_vector_layers(
+            &mut pixmap_to,
+            &cam,
+            scene,
+            local_t,
+            pb.to,
+            drape_elev,
+            &mut assets,
+            Some(ctx.tiles.flags()),
+            None,
+        );
         render_anchor_layers(
             &mut pixmap_to,
             &cam,
@@ -2713,6 +2942,8 @@ fn tool_render_frame_png(args: &Value, ctx: &McpContext) -> Result<Value, String
             &mut assets,
             pb.to,
             drape_elev,
+            None,
+            Some(ctx.tiles.flags()),
             None,
         );
 
@@ -2997,14 +3228,60 @@ fn font_family_to_str(family: FontFamily) -> &'static str {
     }
 }
 
+fn opt_nullable_str(args: &Value, key: &str) -> Result<Option<Option<String>>, String> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(Some(None))
+            } else {
+                Ok(Some(Some(t.to_string())))
+            }
+        }
+        Some(_) => Err(format!("Parameter '{key}' must be a string or null")),
+    }
+}
+
+fn opt_nullable_path(args: &Value, key: &str) -> Result<Option<Option<PathBuf>>, String> {
+    Ok(opt_nullable_str(args, key)?.map(|inner| inner.map(PathBuf::from)))
+}
+
+fn apply_polygon_vis04_args(style: &mut PolygonStyle, args: &Value) -> Result<(), String> {
+    if let Some(fc) = opt_nullable_str(args, "flag_code")? {
+        style.flag_code = fc.map(|s| s.to_ascii_lowercase());
+    }
+    if let Some(ip) = opt_nullable_path(args, "fill_image_path")? {
+        style.fill_image_path = ip;
+    }
+    if let Some(op) = opt_f64(args, "fill_image_opacity")? {
+        style.fill_image_opacity = (op as f32).clamp(0.0, 1.0);
+    }
+    if let Some(lp) = opt_f64(args, "lift_px")? {
+        style.lift_px = (lp as f32).clamp(0.0, 36.0);
+    }
+    if let Some(v) = args.get("lift_side_color") {
+        style.lift_side_color = parse_rgba_value(v, "lift_side_color")?;
+    }
+    if let Some(ls) = opt_f64(args, "lift_shadow")? {
+        style.lift_shadow = (ls as f32).clamp(0.0, 1.0);
+    }
+    Ok(())
+}
+
 fn parse_callout_preset(s: &str) -> Result<CalloutPreset, String> {
     match s {
         "card" => Ok(CalloutPreset::Card),
         "leader_label" => Ok(CalloutPreset::LeaderLabel),
         "era_badge" => Ok(CalloutPreset::EraBadge),
         "counter" => Ok(CalloutPreset::Counter),
+        "flag_card" => Ok(CalloutPreset::FlagCard),
+        "stat_bar" => Ok(CalloutPreset::StatBar),
+        "bracket_stamp" => Ok(CalloutPreset::BracketStamp),
+        "pill_tag" => Ok(CalloutPreset::PillTag),
         other => Err(format!(
-            "Invalid callout preset '{other}': expected 'card', 'leader_label', 'era_badge', or 'counter'"
+            "Invalid callout preset '{other}': expected 'card', 'leader_label', 'era_badge', 'counter', 'flag_card', 'stat_bar', 'bracket_stamp', or 'pill_tag'"
         )),
     }
 }
@@ -3015,6 +3292,10 @@ fn callout_preset_to_str(preset: CalloutPreset) -> &'static str {
         CalloutPreset::LeaderLabel => "leader_label",
         CalloutPreset::EraBadge => "era_badge",
         CalloutPreset::Counter => "counter",
+        CalloutPreset::FlagCard => "flag_card",
+        CalloutPreset::StatBar => "stat_bar",
+        CalloutPreset::BracketStamp => "bracket_stamp",
+        CalloutPreset::PillTag => "pill_tag",
     }
 }
 

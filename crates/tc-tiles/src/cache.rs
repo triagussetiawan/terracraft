@@ -47,6 +47,10 @@ impl DiskTileCache {
         Self { root, max_bytes }
     }
 
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn tile_path(&self, basemap: &str, coord: TileCoord) -> PathBuf {
         self.root
             .join(basemap)

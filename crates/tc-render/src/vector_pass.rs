@@ -1,6 +1,10 @@
+use crate::anchor_pass::AnchorAssets;
 use crate::terrain::ElevationField;
 use glam::DVec3;
+use image::RgbaImage;
 use std::f64::consts::PI;
+use std::path::Path as FsPath;
+use std::sync::Arc;
 use tc_anim::anchor::{
     camera_view_proj, evaluate_layer_entrance, evaluate_layer_motion,
     lonlat_to_local_world_scaled, project_world_point, viewport_scale, GlobeCamera, LayerMotionMod,
@@ -10,11 +14,206 @@ use tc_core::project::{
     EntranceAnim, LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene,
 };
 use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
+use tc_tiles::flags::FlagCache;
 use tiny_skia::{
     Color, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, Rect, Stroke,
     StrokeDash, Transform,
 };
 
+/// Resolve an overlay image with explicit local `image_path` taking priority over `flag_code`.
+pub(crate) fn resolve_overlay_image(
+    image_path: Option<&FsPath>,
+    flag_code: Option<&str>,
+    assets: &mut AnchorAssets,
+    flags: Option<&FlagCache>,
+    rt: Option<&tokio::runtime::Handle>,
+) -> Option<Arc<RgbaImage>> {
+    if let Some(p) = image_path {
+        if !p.as_os_str().is_empty() {
+            if let Some(img) = assets.load_image(p) {
+                return Some(img);
+            }
+        }
+    }
+    if let (Some(code), Some(fc)) = (flag_code, flags) {
+        if !code.trim().is_empty() {
+            return fc.get_or_request(code, rt);
+        }
+    }
+    None
+}
+
+/// Bilinearly sample straight RGBA image coordinates clamped to edge pixels.
+#[inline]
+fn sample_bilinear_rgba(img: &RgbaImage, x: f32, y: f32) -> [f32; 4] {
+    let w = img.width();
+    let h = img.height();
+    let cx = x.clamp(0.0, (w - 1) as f32);
+    let cy = y.clamp(0.0, (h - 1) as f32);
+    let x0 = cx.floor() as u32;
+    let y0 = cy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let fx = cx - x0 as f32;
+    let fy = cy - y0 as f32;
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+    let w00 = (1.0 - fx) * (1.0 - fy);
+    let w10 = fx * (1.0 - fy);
+    let w01 = (1.0 - fx) * fy;
+    let w11 = fx * fy;
+    [
+        (p00[0] as f32 * w00 + p10[0] as f32 * w10 + p01[0] as f32 * w01 + p11[0] as f32 * w11)
+            / 255.0,
+        (p00[1] as f32 * w00 + p10[1] as f32 * w10 + p01[1] as f32 * w01 + p11[1] as f32 * w11)
+            / 255.0,
+        (p00[2] as f32 * w00 + p10[2] as f32 * w10 + p01[2] as f32 * w01 + p11[2] as f32 * w11)
+            / 255.0,
+        (p00[3] as f32 * w00 + p10[3] as f32 * w10 + p01[3] as f32 * w01 + p11[3] as f32 * w11)
+            / 255.0,
+    ]
+}
+
+/// Blit `img` cover-fit across `bounds` into `pixmap`, clipped strictly by `mask`.
+/// Uses premultiplied Porter-Duff `source-over` blending so it works on opaque and transparent pixmaps.
+pub(crate) fn blit_cover_fit_masked(
+    pixmap: &mut Pixmap,
+    img: &RgbaImage,
+    bounds: Rect,
+    mask: &Mask,
+    opacity: f32,
+) {
+    let op = opacity.clamp(0.0, 1.0);
+    if op <= 0.001 || img.width() == 0 || img.height() == 0 {
+        return;
+    }
+    let bw = bounds.width();
+    let bh = bounds.height();
+    if bw <= 0.5 || bh <= 0.5 {
+        return;
+    }
+    let sw = img.width() as f32;
+    let sh = img.height() as f32;
+    let cover_scale = (bw / sw).max(bh / sh);
+    let vis_w = bw / cover_scale;
+    let vis_h = bh / cover_scale;
+    let u0 = (sw - vis_w) * 0.5;
+    let v0 = (sh - vis_h) * 0.5;
+
+    let pw = pixmap.width() as usize;
+    let ph = pixmap.height() as usize;
+    let bx = bounds.left();
+    let by = bounds.top();
+    let x0 = bx.floor().clamp(0.0, pw as f32) as usize;
+    let x1 = bounds.right().ceil().clamp(0.0, pw as f32) as usize;
+    let y0 = by.floor().clamp(0.0, ph as f32) as usize;
+    let y1 = bounds.bottom().ceil().clamp(0.0, ph as f32) as usize;
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+
+    let mask_data = mask.data();
+    let data = pixmap.data_mut();
+    for py in y0..y1 {
+        let sy = v0 + ((py as f32 + 0.5 - by) / bh) * vis_h - 0.5;
+        let row_mask_off = py * pw;
+        for px in x0..x1 {
+            let m = mask_data[row_mask_off + px];
+            if m == 0 {
+                continue;
+            }
+            let sx = u0 + ((px as f32 + 0.5 - bx) / bw) * vis_w - 0.5;
+            let sp = sample_bilinear_rgba(img, sx, sy);
+            let src_a = sp[3] * (m as f32 / 255.0) * op;
+            if src_a <= 0.001 {
+                continue;
+            }
+            let inv = 1.0 - src_a;
+            let idx = (row_mask_off + px) * 4;
+            data[idx] = (sp[0] * src_a * 255.0 + data[idx] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            data[idx + 1] = (sp[1] * src_a * 255.0 + data[idx + 1] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            data[idx + 2] = (sp[2] * src_a * 255.0 + data[idx + 2] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            data[idx + 3] = (src_a * 255.0 + data[idx + 3] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+fn draw_polygon_lift_shadow_and_wall(
+    pixmap: &mut Pixmap,
+    base_path: &Path,
+    style: &PolygonStyle,
+    opacity_mul: f32,
+    lift: f32,
+) {
+    if style.lift_px <= 0.1 || lift <= 0.05 || opacity_mul <= 0.001 {
+        return;
+    }
+    let shadow_strength = style.lift_shadow.clamp(0.0, 1.0) * opacity_mul;
+    if shadow_strength > 0.005 {
+        for (dx_mul, dy_mul, a_mul) in [(0.34_f32, 0.56_f32, 0.36_f32), (0.18, 0.32, 0.50)] {
+            let alpha = (shadow_strength * a_mul * 255.0).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(0, 0, 0, alpha));
+            paint.anti_alias = true;
+            let tx = Transform::from_translate(lift * dx_mul, lift * dy_mul);
+            pixmap.fill_path(base_path, &paint, FillRule::EvenOdd, tx, None);
+        }
+    }
+
+    let steps = (lift.ceil() as usize).clamp(2, 24);
+    let side_c = style.lift_side_color;
+    let base_a = side_c[3] as f32 * opacity_mul;
+    if base_a >= 1.0 {
+        for i in 0..steps {
+            let u = i as f32 / (steps - 1) as f32;
+            let shade = 0.62 + 0.38 * u;
+            let r = (side_c[0] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+            let g = (side_c[1] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+            let b = (side_c[2] as f32 * shade).round().clamp(0.0, 255.0) as u8;
+            let a = base_a.round().clamp(0.0, 255.0) as u8;
+            let mut paint = Paint::default();
+            paint.set_color(Color::from_rgba8(r, g, b, a));
+            paint.anti_alias = true;
+            let tx = Transform::from_translate(0.0, -lift * u);
+            pixmap.fill_path(base_path, &paint, FillRule::EvenOdd, tx, None);
+        }
+    }
+}
+
+fn build_rings_path(rings: &[Vec<(f32, f32)>]) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    let mut any = false;
+    for ring in rings {
+        if ring.len() >= 3 {
+            pb.move_to(ring[0].0, ring[0].1);
+            for p in &ring[1..] {
+                pb.line_to(p.0, p.1);
+            }
+            pb.close();
+            any = true;
+        }
+    }
+    if any {
+        pb.finish()
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn render_vector_layers(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -22,6 +221,9 @@ pub fn render_vector_layers(
     time_s: f64,
     projection: ProjectionMode,
     elevation: Option<&ElevationField>,
+    assets: &mut AnchorAssets,
+    flags: Option<&FlagCache>,
+    rt: Option<&tokio::runtime::Handle>,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
@@ -60,12 +262,20 @@ pub fn render_vector_layers(
                 ..
             } => {
                 let progress = draw_on_progress(time_s, *draw_on_s);
+                let fill_img = resolve_overlay_image(
+                    style.fill_image_path.as_deref(),
+                    style.flag_code.as_deref(),
+                    assets,
+                    flags,
+                    rt,
+                );
                 if let Some(ref gc) = globe_cam {
                     draw_polygon_layer_globe(
                         pixmap,
                         gc,
                         rings,
                         style,
+                        fill_img.as_deref(),
                         progress,
                         eff_opacity,
                         time_s,
@@ -80,6 +290,7 @@ pub fn render_vector_layers(
                         vp,
                         rings,
                         style,
+                        fill_img.as_deref(),
                         progress,
                         eff_opacity,
                         time_s,
@@ -439,6 +650,7 @@ fn draw_polygon_layer(
     vp: glam::Mat4,
     rings: &[Vec<[f64; 2]>],
     style: &PolygonStyle,
+    fill_img: Option<&RgbaImage>,
     progress: f32,
     opacity_mul: f32,
     time_s: f64,
@@ -459,8 +671,13 @@ fn draw_polygon_layer(
     let stroke_w = style.stroke_width * rs;
     let eff_glow = style.glow + motion.glow_boost;
     let glow_w = eff_glow * rs;
-    let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
-    let projected: Vec<Vec<(f32, f32)>> = filtered
+    let lift = if style.lift_px > 0.1 {
+        style.lift_px.clamp(0.0, 36.0) * rs
+    } else {
+        0.0
+    };
+    let pad = (stroke_w + glow_w * 2.0 + lift + 16.0 * rs).max(24.0);
+    let mut projected: Vec<Vec<(f32, f32)>> = filtered
         .into_iter()
         .map(|r| project_ring(cam, vp, r, w, h, elevation))
         .filter(|r| r.len() >= 3 && ring_intersects_viewport(r, w, h, pad))
@@ -469,7 +686,7 @@ fn draw_polygon_layer(
         return;
     }
 
-    // Optional inverse mask dimming outside highlighted polygon.
+    // Optional inverse mask dimming outside highlighted polygon (at ground base).
     if style.dim_outside > 0.001 {
         let mut pb = PathBuilder::new();
         // Outer full-screen rectangle (clockwise)
@@ -494,18 +711,24 @@ fn draw_polygon_layer(
         }
     }
 
-    // Polygon fill + optional clipped diagonal hatch (with optional wipe sweep)
-    let wipe_active = is_wipe_entrance(entrance) && motion.wipe_frac < 0.999;
-    if (style.fill[3] > 0 || style.hatch_enabled) && (!wipe_active || motion.wipe_frac > 0.001) {
-        let mut pb = PathBuilder::new();
-        for ring in &projected {
-            pb.move_to(ring[0].0, ring[0].1);
-            for p in &ring[1..] {
-                pb.line_to(p.0, p.1);
-            }
-            pb.close();
+    // 3D Country Lift drop shadow & extruded side wall before translating top surface upward.
+    if lift > 0.05 {
+        if let Some(base_path) = build_rings_path(&projected) {
+            draw_polygon_lift_shadow_and_wall(pixmap, &base_path, style, opacity_mul, lift);
         }
-        if let Some(path) = pb.finish() {
+        for ring in &mut projected {
+            for p in ring.iter_mut() {
+                p.1 -= lift;
+            }
+        }
+    }
+
+    // Polygon fill + optional masked flag/image fill + clipped diagonal hatch (with optional wipe sweep)
+    let wipe_active = is_wipe_entrance(entrance) && motion.wipe_frac < 0.999;
+    if (style.fill[3] > 0 || fill_img.is_some() || style.hatch_enabled)
+        && (!wipe_active || motion.wipe_frac > 0.001)
+    {
+        if let Some(path) = build_rings_path(&projected) {
             let wipe_rect = if wipe_active {
                 build_wipe_rect_path(&path, entrance, motion.wipe_frac)
             } else {
@@ -532,6 +755,18 @@ fn draw_polygon_layer(
                     Transform::identity(),
                     fill_mask.as_ref(),
                 );
+            }
+            if let Some(img) = fill_img {
+                let img_op = style.fill_image_opacity.clamp(0.0, 1.0) * opacity_mul * progress;
+                if img_op > 0.001 {
+                    if let Some(mut img_mask) = Mask::new(pixmap.width(), pixmap.height()) {
+                        img_mask.fill_path(&path, FillRule::EvenOdd, true, Transform::identity());
+                        if let Some(ref wr) = wipe_rect {
+                            img_mask.intersect_path(wr, FillRule::Winding, true, Transform::identity());
+                        }
+                        blit_cover_fit_masked(pixmap, img, path.bounds(), &img_mask, img_op);
+                    }
+                }
             }
             if style.hatch_enabled {
                 draw_polygon_hatch_clipped(
@@ -1303,6 +1538,7 @@ fn draw_polygon_layer_globe(
     gc: &GlobeCamera,
     rings: &[Vec<[f64; 2]>],
     style: &PolygonStyle,
+    fill_img: Option<&RgbaImage>,
     progress: f32,
     opacity_mul: f32,
     time_s: f64,
@@ -1323,7 +1559,12 @@ fn draw_polygon_layer_globe(
     let stroke_w = style.stroke_width * rs;
     let eff_glow = style.glow + motion.glow_boost;
     let glow_w = eff_glow * rs;
-    let pad = (stroke_w + glow_w * 2.0 + 16.0 * rs).max(24.0);
+    let lift = if style.lift_px > 0.1 {
+        style.lift_px.clamp(0.0, 36.0) * rs
+    } else {
+        0.0
+    };
+    let pad = (stroke_w + glow_w * 2.0 + lift + 16.0 * rs).max(24.0);
 
     struct RingGlobeData {
         arcs: Vec<ClippedGlobeArc>,
@@ -1416,8 +1657,41 @@ fn draw_polygon_layer_globe(
         }
     }
 
+    // 3D Country Lift drop shadow & extruded side wall before lifting top surface.
+    if lift > 0.05 {
+        let mut pb = PathBuilder::new();
+        let mut any = false;
+        for rd in &ring_data {
+            if rd.fill_ring.len() >= 3 {
+                pb.move_to(rd.fill_ring[0].0, rd.fill_ring[0].1);
+                for p in &rd.fill_ring[1..] {
+                    pb.line_to(p.0, p.1);
+                }
+                pb.close();
+                any = true;
+            }
+        }
+        if any {
+            if let Some(base_path) = pb.finish() {
+                draw_polygon_lift_shadow_and_wall(pixmap, &base_path, style, opacity_mul, lift);
+            }
+        }
+        for rd in &mut ring_data {
+            for p in &mut rd.fill_ring {
+                p.1 -= lift;
+            }
+            for arc in &mut rd.arcs {
+                for p in &mut arc.screen {
+                    p.1 -= lift;
+                }
+            }
+        }
+    }
+
     let wipe_active = is_wipe_entrance(entrance) && motion.wipe_frac < 0.999;
-    if (style.fill[3] > 0 || style.hatch_enabled) && (!wipe_active || motion.wipe_frac > 0.001) {
+    if (style.fill[3] > 0 || fill_img.is_some() || style.hatch_enabled)
+        && (!wipe_active || motion.wipe_frac > 0.001)
+    {
         let mut pb = PathBuilder::new();
         for rd in &ring_data {
             if rd.fill_ring.len() >= 3 {
@@ -1455,6 +1729,18 @@ fn draw_polygon_layer_globe(
                     Transform::identity(),
                     fill_mask.as_ref(),
                 );
+            }
+            if let Some(img) = fill_img {
+                let img_op = style.fill_image_opacity.clamp(0.0, 1.0) * opacity_mul * progress;
+                if img_op > 0.001 {
+                    if let Some(mut img_mask) = Mask::new(pixmap.width(), pixmap.height()) {
+                        img_mask.fill_path(&path, FillRule::EvenOdd, true, Transform::identity());
+                        if let Some(ref wr) = wipe_rect {
+                            img_mask.intersect_path(wr, FillRule::Winding, true, Transform::identity());
+                        }
+                        blit_cover_fit_masked(pixmap, img, path.bounds(), &img_mask, img_op);
+                    }
+                }
             }
             if style.hatch_enabled {
                 draw_polygon_hatch_clipped(

@@ -1777,3 +1777,152 @@ fn ani01_route_label_motion_presets_roundtrip_and_render() {
     let png_bytes = std::fs::read(&png_path).expect("ani01 PNG must exist");
     assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
 }
+
+#[test]
+fn vis04_border_flag_lift_and_new_callout_presets_roundtrip_and_render() {
+    let tmp = tempdir().unwrap();
+    let ctx = make_ctx(tmp.path());
+    let proj_path = tmp.path().join("vis04.terracraft.json");
+    let proj_str = proj_path.to_string_lossy().to_string();
+
+    // Seed a cached flag PNG so offline render_frame_png loads it cleanly.
+    let flag_path = tc_tiles::flags::flag_cache_path(ctx.tiles.cache_dir(), "id").unwrap();
+    std::fs::create_dir_all(flag_path.parent().unwrap()).unwrap();
+    let mut flag_pm = tiny_skia::Pixmap::new(16, 10).unwrap();
+    for y in 0..10u32 {
+        for x in 0..16u32 {
+            let idx = ((y * 16 + x) * 4) as usize;
+            let px = if y < 5 {
+                [220u8, 30, 30, 255]
+            } else {
+                [250u8, 250, 250, 255]
+            };
+            flag_pm.data_mut()[idx..idx + 4].copy_from_slice(&px);
+        }
+    }
+    flag_pm.save_png(&flag_path).unwrap();
+
+    let (is_err, created) = call_tool(
+        &ctx,
+        1,
+        "create_project",
+        json!({
+            "path": proj_str,
+            "title": "VIS-04 MCP Test",
+            "aspect": "16:9",
+            "fps": 30,
+            "duration_s": 6.0
+        }),
+    );
+    assert!(!is_err, "create_project failed: {created}");
+
+    // Add border layer using offline Natural Earth 10m with flag_code + lift_px
+    let (is_err, border) = call_tool(
+        &ctx,
+        2,
+        "add_border_layer",
+        json!({
+            "path": proj_str,
+            "query": "Indonesia",
+            "flag_code": "ID",
+            "fill_image_opacity": 0.9,
+            "lift_px": 14.0,
+            "lift_side_color": [20, 30, 48, 240],
+            "lift_shadow": 0.75
+        }),
+    );
+    assert!(!is_err, "add_border_layer failed: {border}");
+    assert_eq!(border["flag_code"], "id");
+    assert_eq!(border["lift_px"], 14.0);
+    let border_id = border["layer_id"].as_str().unwrap().to_string();
+
+    // Update border lift & opacity
+    let (is_err, upd_border) = call_tool(
+        &ctx,
+        3,
+        "update_or_remove_layer",
+        json!({
+            "path": proj_str,
+            "layer_id": border_id,
+            "lift_px": 18.0,
+            "fill_image_opacity": 0.8
+        }),
+    );
+    assert!(!is_err, "update border failed: {upd_border}");
+    assert_eq!(upd_border["lift_px"], 18.0);
+    assert!((upd_border["fill_image_opacity"].as_f64().unwrap() - 0.8).abs() < 1e-5);
+
+    // Add all 4 new callout presets
+    let mut callout_ids = Vec::new();
+    for (id_offset, (preset, title)) in [
+        ("flag_card", "Indonesia"),
+        ("stat_bar", "Comparison"),
+        ("bracket_stamp", "1945"),
+        ("pill_tag", "Capital"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (is_err, res) = call_tool(
+            &ctx,
+            10 + id_offset as u64,
+            "add_callout_layer",
+            json!({
+                "path": proj_str,
+                "title": title,
+                "subtitle": "Detail",
+                "lon": 110.0 + id_offset as f64 * 4.0,
+                "lat": -2.0,
+                "preset": preset,
+                "flag_code": "id",
+                "stat_a_label": "Alpha",
+                "stat_a_value": 80.0,
+                "stat_b_label": "Beta",
+                "stat_b_value": 35.0,
+                "stat_b_color": [90, 170, 255, 255]
+            }),
+        );
+        assert!(!is_err, "add_callout_layer {preset} failed: {res}");
+        assert_eq!(res["preset"], *preset);
+        callout_ids.push((res["layer_id"].as_str().unwrap().to_string(), *preset));
+    }
+
+    // Verify summary surfaces new fields cleanly
+    let (is_err, summary) = call_tool(&ctx, 20, "get_project_summary", json!({ "path": proj_str }));
+    assert!(!is_err, "summary failed: {summary}");
+    let layers = summary["scenes"][0]["layers"].as_array().unwrap();
+    let b_sum = layers.iter().find(|l| l["id"] == border_id).unwrap();
+    assert_eq!(b_sum["flag_code"], "id");
+    assert_eq!(b_sum["lift_px"], 18.0);
+    for (cid, preset) in &callout_ids {
+        let c_sum = layers.iter().find(|l| l["id"] == *cid).unwrap();
+        assert_eq!(c_sum["preset"], *preset);
+    }
+    let stat_sum = layers
+        .iter()
+        .find(|l| l["preset"] == "stat_bar")
+        .unwrap();
+    assert_eq!(stat_sum["stat_a_label"], "Alpha");
+    assert_eq!(stat_sum["stat_a_value"], 80.0);
+    assert_eq!(stat_sum["stat_b_label"], "Beta");
+    assert_eq!(stat_sum["stat_b_value"], 35.0);
+
+    // Offline render_frame_png succeeds and outputs a valid PNG
+    let png_path = tmp.path().join("vis04_frame.png");
+    let (is_err, render) = call_tool(
+        &ctx,
+        21,
+        "render_frame_png",
+        json!({
+            "path": proj_str,
+            "t": 2.5,
+            "output_png": png_path.to_string_lossy(),
+            "width": 320,
+            "height": 180,
+            "fetch_online_tiles": false
+        }),
+    );
+    assert!(!is_err, "render_frame_png failed: {render}");
+    let png_bytes = std::fs::read(&png_path).expect("vis04 PNG must exist");
+    assert!(png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+}

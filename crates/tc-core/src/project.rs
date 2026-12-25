@@ -874,6 +874,10 @@ pub enum CalloutPreset {
     LeaderLabel,
     EraBadge,
     Counter,
+    FlagCard,
+    StatBar,
+    BracketStamp,
+    PillTag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -912,6 +916,20 @@ pub struct CalloutStyle {
     pub counter_prefix: String,
     #[serde(default)]
     pub counter_suffix: String,
+    #[serde(default)]
+    pub image_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flag_code: Option<String>,
+    #[serde(default)]
+    pub stat_a_label: String,
+    #[serde(default = "default_stat_a_val")]
+    pub stat_a_value: f64,
+    #[serde(default)]
+    pub stat_b_label: String,
+    #[serde(default = "default_stat_b_val")]
+    pub stat_b_value: f64,
+    #[serde(default = "default_stat_b_color")]
+    pub stat_b_color: [u8; 4],
 }
 
 fn default_callout_bg() -> [u8; 4] {
@@ -942,6 +960,18 @@ fn default_callout_counter_end() -> f64 {
     1815.0
 }
 
+pub fn default_stat_a_val() -> f64 {
+    70.0
+}
+
+pub fn default_stat_b_val() -> f64 {
+    30.0
+}
+
+pub fn default_stat_b_color() -> [u8; 4] {
+    [95, 165, 255, 255]
+}
+
 impl Default for CalloutStyle {
     fn default() -> Self {
         Self {
@@ -957,6 +987,13 @@ impl Default for CalloutStyle {
             counter_decimals: 0,
             counter_prefix: String::new(),
             counter_suffix: String::new(),
+            image_path: None,
+            flag_code: None,
+            stat_a_label: String::new(),
+            stat_a_value: default_stat_a_val(),
+            stat_b_label: String::new(),
+            stat_b_value: default_stat_b_val(),
+            stat_b_color: default_stat_b_color(),
         }
     }
 }
@@ -1009,6 +1046,18 @@ pub fn default_comet_color() -> [u8; 4] {
     [255, 255, 255, 240]
 }
 
+pub fn default_fill_image_opacity() -> f32 {
+    0.85
+}
+
+pub fn default_lift_side_color() -> [u8; 4] {
+    [18, 24, 36, 225]
+}
+
+pub fn default_lift_shadow() -> f32 {
+    0.65
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolygonStyle {
     pub fill: [u8; 4],
@@ -1036,6 +1085,18 @@ pub struct PolygonStyle {
     pub hatch_width_px: f32,
     #[serde(default = "default_hatch_color")]
     pub hatch_color: [u8; 4],
+    #[serde(default)]
+    pub fill_image_path: Option<PathBuf>,
+    #[serde(default)]
+    pub flag_code: Option<String>,
+    #[serde(default = "default_fill_image_opacity")]
+    pub fill_image_opacity: f32,
+    #[serde(default)]
+    pub lift_px: f32,
+    #[serde(default = "default_lift_side_color")]
+    pub lift_side_color: [u8; 4],
+    #[serde(default = "default_lift_shadow")]
+    pub lift_shadow: f32,
 }
 
 impl Default for PolygonStyle {
@@ -1055,6 +1116,12 @@ impl Default for PolygonStyle {
             hatch_spacing_px: default_hatch_spacing(),
             hatch_width_px: default_hatch_width(),
             hatch_color: default_hatch_color(),
+            fill_image_path: None,
+            flag_code: None,
+            fill_image_opacity: default_fill_image_opacity(),
+            lift_px: 0.0,
+            lift_side_color: default_lift_side_color(),
+            lift_shadow: default_lift_shadow(),
         }
     }
 }
@@ -1634,6 +1701,70 @@ mod tests {
             (IdleAnim::Float, "\"float\""),
         ] {
             assert_eq!(serde_json::to_string(&idle).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_polygon_and_callout_without_vis04_fields_default_and_roundtrip() {
+        let legacy_poly: PolygonStyle = serde_json::from_value(serde_json::json!({
+            "fill": [255, 118, 128, 72],
+            "stroke": [255, 118, 128, 255],
+            "stroke_width": 4.0
+        }))
+        .unwrap();
+        assert!(legacy_poly.fill_image_path.is_none());
+        assert!(legacy_poly.flag_code.is_none());
+        assert!((legacy_poly.fill_image_opacity - 0.85).abs() < 1e-6);
+        assert_eq!(legacy_poly.lift_px, 0.0);
+        assert_eq!(legacy_poly.lift_side_color, [18, 24, 36, 225]);
+        assert!((legacy_poly.lift_shadow - 0.65).abs() < 1e-6);
+
+        let poly = PolygonStyle {
+            fill_image_path: Some(PathBuf::from("assets/texture.png")),
+            flag_code: Some("id".into()),
+            fill_image_opacity: 0.72,
+            lift_px: 16.0,
+            lift_side_color: [30, 40, 60, 240],
+            lift_shadow: 0.8,
+            ..PolygonStyle::default()
+        };
+        let rt_poly: PolygonStyle =
+            serde_json::from_str(&serde_json::to_string(&poly).unwrap()).unwrap();
+        assert_eq!(rt_poly, poly);
+
+        let legacy_callout: CalloutStyle = serde_json::from_value(serde_json::json!({
+            "preset": "card"
+        }))
+        .unwrap();
+        assert!(legacy_callout.image_path.is_none());
+        assert!(legacy_callout.flag_code.is_none());
+        assert_eq!(legacy_callout.stat_a_label, "");
+        assert!((legacy_callout.stat_a_value - 70.0).abs() < 1e-9);
+        assert_eq!(legacy_callout.stat_b_label, "");
+        assert!((legacy_callout.stat_b_value - 30.0).abs() < 1e-9);
+        assert_eq!(legacy_callout.stat_b_color, [95, 165, 255, 255]);
+
+        for (preset, expected_json) in [
+            (CalloutPreset::FlagCard, "\"flag_card\""),
+            (CalloutPreset::StatBar, "\"stat_bar\""),
+            (CalloutPreset::BracketStamp, "\"bracket_stamp\""),
+            (CalloutPreset::PillTag, "\"pill_tag\""),
+        ] {
+            assert_eq!(serde_json::to_string(&preset).unwrap(), expected_json);
+            let cs = CalloutStyle {
+                preset,
+                image_path: Some(PathBuf::from("assets/thumb.png")),
+                flag_code: Some("jp".into()),
+                stat_a_label: "Allies".into(),
+                stat_a_value: 64.5,
+                stat_b_label: "Axis".into(),
+                stat_b_value: 35.5,
+                stat_b_color: [220, 80, 70, 255],
+                ..CalloutStyle::default()
+            };
+            let rt_cs: CalloutStyle =
+                serde_json::from_str(&serde_json::to_string(&cs).unwrap()).unwrap();
+            assert_eq!(rt_cs, cs);
         }
     }
 }

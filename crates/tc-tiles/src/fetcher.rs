@@ -1,5 +1,6 @@
 use crate::basemap::BasemapSpec;
 use crate::cache::{is_valid_image_bytes, DiskTileCache, TileError};
+use crate::flags::FlagCache;
 use crate::frustum::{parent_tile, TileCoord};
 use image::RgbaImage;
 use lru::LruCache;
@@ -38,6 +39,7 @@ impl std::fmt::Debug for TileLookup {
 #[derive(Clone)]
 pub struct TileManager {
     cache: DiskTileCache,
+    flags: FlagCache,
     mem: Arc<Mutex<LruCache<(String, TileCoord), Arc<RgbaImage>>>>,
     in_flight: Arc<Mutex<HashSet<(String, TileCoord)>>>,
     semaphore: Arc<Semaphore>,
@@ -52,13 +54,31 @@ impl TileManager {
             .timeout(Duration::from_secs(12))
             .build()
             .unwrap_or_default();
+        let cache_dir = if cache.root().file_name().and_then(|n| n.to_str()) == Some("tiles") {
+            cache
+                .root()
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| cache.root().to_path_buf())
+        } else {
+            cache.root().to_path_buf()
+        };
         Self {
             cache,
+            flags: FlagCache::new(cache_dir),
             mem: Arc::new(Mutex::new(LruCache::new(cap))),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             semaphore: Arc::new(Semaphore::new(max_concurrency.max(1))),
             http,
         }
+    }
+
+    pub fn flags(&self) -> &FlagCache {
+        &self.flags
+    }
+
+    pub fn cache_dir(&self) -> &std::path::Path {
+        self.flags.cache_dir()
     }
 
     pub fn lookup_cached_exact(&self, basemap: &BasemapSpec, coord: TileCoord) -> Option<Arc<RgbaImage>> {

@@ -13,6 +13,7 @@ use tc_render::terrain::dem_tiles_for_visual_coords;
 use tc_render::tiles_pass::frustum_for_camera;
 use tc_tiles::basemap::{basemap_by_id, TERRARIUM_ELEVATION};
 use tc_tiles::fetcher::{TileManager, DEFAULT_FETCH_PARALLELISM};
+use tc_tiles::flags::sanitize_flag_code;
 use tc_tiles::frustum::{parent_tiles, visible_tiles_for_frustum, TileCoord};
 use thiserror::Error;
 
@@ -69,6 +70,27 @@ pub fn resolve_asset_path(path: &Path, base_dir: Option<&Path>) -> PathBuf {
     }
 }
 
+/// Collect unique sanitized ISO alpha-2 flag codes referenced by Polygon and Callout layers.
+pub fn collect_project_flag_codes(project: &Project) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for scene in &project.scenes {
+        for layer in &scene.layers {
+            let raw = match &layer.kind {
+                LayerKind::Polygon { style, .. } => style.flag_code.as_deref(),
+                LayerKind::Callout { style, .. } => style.flag_code.as_deref(),
+                _ => None,
+            };
+            if let Some(code) = raw.and_then(sanitize_flag_code) {
+                if seen.insert(code.clone()) {
+                    out.push(code);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Clone `project` with all relative external asset paths resolved against `base_dir`.
 pub fn resolve_project_assets(project: &Project, base_dir: &Path) -> Project {
     let mut resolved = project.clone();
@@ -88,8 +110,21 @@ pub fn resolve_project_assets(project: &Project, base_dir: &Path) -> Project {
             }
         }
         for layer in &mut scene.layers {
-            if let LayerKind::Image { path, .. } = &mut layer.kind {
-                *path = resolve_asset_path(path, Some(base_dir));
+            match &mut layer.kind {
+                LayerKind::Image { path, .. } => {
+                    *path = resolve_asset_path(path, Some(base_dir));
+                }
+                LayerKind::Polygon { style, .. } => {
+                    if let Some(ref mut p) = style.fill_image_path {
+                        *p = resolve_asset_path(p, Some(base_dir));
+                    }
+                }
+                LayerKind::Callout { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        *p = resolve_asset_path(p, Some(base_dir));
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -230,6 +265,13 @@ pub async fn export_project_mp4(
                 }
                 return Err(ExportError::Cancelled);
             }
+        }
+        let flag_codes = collect_project_flag_codes(project);
+        if !flag_codes.is_empty() {
+            tiles
+                .flags()
+                .ensure_flags(&flag_codes, settings.wait_for_tiles_timeout)
+                .await;
         }
     }
 
@@ -711,6 +753,44 @@ mod tests {
                 path_layer_id: None,
             },
         ));
+        project.scenes[0].layers.push(Layer::new(
+            "Poly Texture",
+            4.0,
+            LayerKind::Polygon {
+                rings: vec![vec![[100.0, 0.0], [105.0, 0.0], [105.0, 5.0], [100.0, 0.0]]],
+                style: tc_core::project::PolygonStyle {
+                    fill_image_path: Some(PathBuf::from("assets/poly_tex.png")),
+                    flag_code: Some("ID".into()),
+                    ..tc_core::project::PolygonStyle::default()
+                },
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        project.scenes[0].layers.push(Layer::new(
+            "Flag Callout",
+            4.0,
+            LayerKind::Callout {
+                title: "Indonesia".into(),
+                subtitle: String::new(),
+                anchor: Anchor {
+                    lon: 110.0,
+                    lat: -2.0,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                style: tc_core::project::CalloutStyle {
+                    preset: tc_core::project::CalloutPreset::FlagCard,
+                    image_path: Some(PathBuf::from("assets/callout_thumb.png")),
+                    flag_code: Some("jp".into()),
+                    ..tc_core::project::CalloutStyle::default()
+                },
+            },
+        ));
 
         let resolved = resolve_project_assets(&project, base);
         assert_eq!(
@@ -731,5 +811,18 @@ mod tests {
             LayerKind::Image { path, .. } => assert_eq!(*path, base.join("assets/ship.png")),
             _ => panic!("expected image layer"),
         }
+        match &resolved.scenes[0].layers[1].kind {
+            LayerKind::Polygon { style, .. } => {
+                assert_eq!(style.fill_image_path, Some(base.join("assets/poly_tex.png")));
+            }
+            _ => panic!("expected polygon layer"),
+        }
+        match &resolved.scenes[0].layers[2].kind {
+            LayerKind::Callout { style, .. } => {
+                assert_eq!(style.image_path, Some(base.join("assets/callout_thumb.png")));
+            }
+            _ => panic!("expected callout layer"),
+        }
+        assert_eq!(collect_project_flag_codes(&project), vec!["id", "jp"]);
     }
 }

@@ -1,5 +1,6 @@
 use crate::fonts::bundled_font;
 use crate::terrain::ElevationField;
+use crate::vector_pass::{blit_cover_fit_masked, resolve_overlay_image};
 use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
 use image::RgbaImage;
 use std::collections::HashMap;
@@ -17,8 +18,9 @@ use tc_core::project::{
     OrientationMode, ProjectionMode, Scene, TextStyle,
 };
 use tc_geo::projection::{shortest_lon_delta, wrap_lon};
+use tc_tiles::flags::FlagCache;
 use tiny_skia::{
-    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Mask, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
 pub struct AnchorAssets {
@@ -106,6 +108,7 @@ fn standing_squash_dispatch(globe_cam: Option<&GlobeCamera>, anchor: &Anchor, pi
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_anchor_layers(
     pixmap: &mut Pixmap,
     cam: &CameraState,
@@ -115,6 +118,8 @@ pub fn render_anchor_layers(
     projection: ProjectionMode,
     elevation: Option<&ElevationField>,
     counter_time_s: Option<f64>,
+    flags: Option<&FlagCache>,
+    rt: Option<&tokio::runtime::Handle>,
 ) {
     let w = pixmap.width() as f32;
     let h = pixmap.height() as f32;
@@ -523,6 +528,9 @@ pub fn render_anchor_layers(
                             s,
                             eff_opacity,
                             progress,
+                            assets,
+                            flags,
+                            rt,
                         );
                     }
                 }
@@ -828,6 +836,17 @@ pub fn format_callout_counter(
     format!("{prefix}{val:.dec$}{suffix}")
 }
 
+fn format_stat_value(val: f64) -> String {
+    if !val.is_finite() {
+        return "0".into();
+    }
+    if val.abs() >= 100.0 || (val - val.round()).abs() < 0.05 {
+        format!("{:.0}", val.round())
+    } else {
+        format!("{val:.1}")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_callout_layer(
     pixmap: &mut Pixmap,
@@ -840,6 +859,9 @@ fn draw_callout_layer(
     s: f32,
     opacity: f32,
     progress: f64,
+    assets: &mut AnchorAssets,
+    flags: Option<&FlagCache>,
+    rt: Option<&tokio::runtime::Handle>,
 ) {
     let mod_a = |c: [u8; 4], mul: f32| -> [u8; 4] {
         [
@@ -1124,6 +1146,407 @@ fn draw_callout_layer(
                 cur_y += sub_gap + sub_fs * 0.85;
                 draw_text_aligned(pixmap, font, subtitle, ex, cur_y, sub_fs, sub_col, true);
             }
+        }
+        CalloutPreset::FlagCard => {
+            let fs = (style.font_size * s).max(6.0);
+            let sub_fs = (fs * 0.66).max(5.0);
+            let pad_x = fs * 0.56;
+            let pad_y = fs * 0.44;
+            let thumb_h = (fs * 1.95).max(18.0 * s);
+            let thumb_w = thumb_h * 1.5;
+            let thumb_gap = fs * 0.52;
+            let title_w = measure_text_width(font, title, fs);
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let text_w = title_w.max(sub_w).max(fs * 2.4);
+            let card_w = pad_x * 2.0 + thumb_w + thumb_gap + text_w;
+            let gap = if subtitle.is_empty() { 0.0 } else { fs * 0.24 };
+            let sub_h = if subtitle.is_empty() { 0.0 } else { sub_fs * 1.1 };
+            let text_block_h = fs * 1.05 + gap + sub_h;
+            let card_h = pad_y * 2.0 + thumb_h.max(text_block_h);
+            let radius = (fs * 0.28).clamp(2.5, card_h * 0.28);
+
+            draw_elbow_leader(pixmap, ax, ay, ex, ey, side_dir, line_w, accent);
+            draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
+
+            let card_x = if side_dir >= 0.0 { ex } else { ex - card_w };
+            let card_y = ey - card_h * 0.5;
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (1.2 * s).max(0.8),
+                mod_a(style.accent_color, 0.48),
+            );
+
+            let thumb_x = card_x + pad_x;
+            let thumb_y = card_y + (card_h - thumb_h) * 0.5;
+            let thumb_r = (fs * 0.16).clamp(1.5, thumb_h * 0.2);
+            let thumb_img = resolve_overlay_image(
+                style.image_path.as_deref(),
+                style.flag_code.as_deref(),
+                assets,
+                flags,
+                rt,
+            );
+            if let Some(img) = thumb_img {
+                if let (Some(thumb_path), Some(bounds), Some(mut mask)) = (
+                    rounded_rect_path(thumb_x, thumb_y, thumb_w, thumb_h, thumb_r),
+                    Rect::from_xywh(thumb_x, thumb_y, thumb_w, thumb_h),
+                    Mask::new(pixmap.width(), pixmap.height()),
+                ) {
+                    mask.fill_path(&thumb_path, FillRule::Winding, true, Transform::identity());
+                    blit_cover_fit_masked(pixmap, &img, bounds, &mask, opacity);
+                }
+                stroke_rounded_rect(
+                    pixmap,
+                    thumb_x,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h,
+                    thumb_r,
+                    (1.0 * s).max(0.75),
+                    mod_a(style.text_color, 0.25),
+                );
+            } else {
+                fill_rounded_rect(
+                    pixmap,
+                    thumb_x,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h,
+                    thumb_r,
+                    mod_a(style.accent_color, 0.22),
+                );
+                stroke_rounded_rect(
+                    pixmap,
+                    thumb_x,
+                    thumb_y,
+                    thumb_w,
+                    thumb_h,
+                    thumb_r,
+                    (1.2 * s).max(0.8),
+                    accent,
+                );
+                let monogram: String = style
+                    .flag_code
+                    .as_deref()
+                    .filter(|c| !c.trim().is_empty())
+                    .unwrap_or(title)
+                    .trim()
+                    .chars()
+                    .take(2)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let mono = if monogram.is_empty() { "FL" } else { monogram.as_str() };
+                let m_fs = (thumb_h * 0.44).max(7.0);
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    mono,
+                    thumb_x + thumb_w * 0.5,
+                    thumb_y + thumb_h * 0.5 + m_fs * 0.34,
+                    m_fs,
+                    accent,
+                    true,
+                );
+            }
+
+            let tx_left = thumb_x + thumb_w + thumb_gap;
+            let text_top = card_y + (card_h - text_block_h) * 0.5;
+            let title_base_y = text_top + fs * 0.80;
+            draw_text_aligned(pixmap, font, title, tx_left, title_base_y, fs, text_col, false);
+            if !subtitle.is_empty() {
+                let sub_base_y = title_base_y + gap + sub_fs * 0.82;
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    subtitle,
+                    tx_left,
+                    sub_base_y,
+                    sub_fs,
+                    sub_col,
+                    false,
+                );
+            }
+        }
+        CalloutPreset::StatBar => {
+            let fs = (style.font_size * 0.86 * s).max(6.5);
+            let lbl_fs = (fs * 0.72).max(5.5);
+            let pad_x = fs * 0.70;
+            let pad_y = fs * 0.52;
+            let bar_h = (fs * 0.52).max(4.0);
+            let row_gap = fs * 0.46;
+            let header_gap = if title.is_empty() { 0.0 } else { fs * 0.50 };
+            let eased = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
+
+            let lbl_a = if style.stat_a_label.trim().is_empty() {
+                "A"
+            } else {
+                style.stat_a_label.trim()
+            };
+            let lbl_b = if style.stat_b_label.trim().is_empty() {
+                "B"
+            } else {
+                style.stat_b_label.trim()
+            };
+            let val_a_cur = style.stat_a_value.max(0.0) * eased;
+            let val_b_cur = style.stat_b_value.max(0.0) * eased;
+            let val_a_str = format_stat_value(val_a_cur);
+            let val_b_str = format_stat_value(val_b_cur);
+            let val_a_full = format_stat_value(style.stat_a_value.max(0.0));
+            let val_b_full = format_stat_value(style.stat_b_value.max(0.0));
+            let max_val = style.stat_a_value.abs().max(style.stat_b_value.abs()).max(1e-6);
+            let frac_a = (style.stat_a_value.max(0.0) / max_val).clamp(0.0, 1.0) as f32 * eased as f32;
+            let frac_b = (style.stat_b_value.max(0.0) / max_val).clamp(0.0, 1.0) as f32 * eased as f32;
+
+            let title_w = if title.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, title, fs)
+            };
+            let lbl_w_max = measure_text_width(font, lbl_a, lbl_fs)
+                .max(measure_text_width(font, lbl_b, lbl_fs));
+            let val_w_max = measure_text_width(font, &val_a_full, lbl_fs)
+                .max(measure_text_width(font, &val_b_full, lbl_fs));
+            let track_min_w = (fs * 7.2).max(90.0 * s);
+            let inner_w = title_w.max(lbl_w_max + val_w_max + fs * 1.4).max(track_min_w);
+            let card_w = inner_w + pad_x * 2.0;
+            let header_h = if title.is_empty() { 0.0 } else { fs * 1.05 };
+            let row_h = lbl_fs * 1.02 + fs * 0.22 + bar_h;
+            let card_h = pad_y * 2.0 + header_h + header_gap + row_h * 2.0 + row_gap;
+            let radius = (fs * 0.28).clamp(2.5, card_h * 0.22);
+
+            draw_elbow_leader(pixmap, ax, ay, ex, ey, side_dir, line_w, accent);
+            draw_callout_anchor_dot(pixmap, ax, ay, dot_r, accent, bg);
+
+            let card_x = if side_dir >= 0.0 { ex } else { ex - card_w };
+            let card_y = ey - card_h * 0.5;
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (1.2 * s).max(0.8),
+                mod_a(style.accent_color, 0.42),
+            );
+
+            let left = card_x + pad_x;
+            let mut cur_y = card_y + pad_y;
+            if !title.is_empty() {
+                draw_text_aligned(pixmap, font, title, left, cur_y + fs * 0.80, fs, text_col, false);
+                cur_y += header_h + header_gap;
+            }
+
+            let track_col = mod_a([255, 255, 255, 36], 1.0);
+            let bar_b_col = mod_a(style.stat_b_color, 1.0);
+            for (lbl, val_str, frac, bar_col) in [
+                (lbl_a, val_a_str.as_str(), frac_a, accent),
+                (lbl_b, val_b_str.as_str(), frac_b, bar_b_col),
+            ] {
+                let lbl_base_y = cur_y + lbl_fs * 0.80;
+                draw_text_aligned(pixmap, font, lbl, left, lbl_base_y, lbl_fs, sub_col, false);
+                let vw = measure_text_width(font, val_str, lbl_fs);
+                draw_text_aligned(
+                    pixmap,
+                    font,
+                    val_str,
+                    left + inner_w - vw,
+                    lbl_base_y,
+                    lbl_fs,
+                    text_col,
+                    false,
+                );
+                let bar_y = cur_y + lbl_fs * 1.02 + fs * 0.22;
+                let bar_r = bar_h * 0.5;
+                fill_rounded_rect(pixmap, left, bar_y, inner_w, bar_h, bar_r, track_col);
+                let fill_w = (inner_w * frac).max(0.0);
+                if fill_w > 0.5 {
+                    fill_rounded_rect(
+                        pixmap,
+                        left,
+                        bar_y,
+                        fill_w.max(bar_h.min(inner_w)),
+                        bar_h,
+                        bar_r,
+                        bar_col,
+                    );
+                }
+                cur_y += row_h + row_gap;
+            }
+        }
+        CalloutPreset::BracketStamp => {
+            let fs = (style.font_size * 1.15 * s).max(7.5);
+            let sub_fs = (style.font_size * 0.64 * s).max(5.5);
+            let pad_x = fs * 0.72;
+            let pad_y = fs * 0.44;
+            let title_w = measure_text_width(font, title, fs);
+            let sub_w = if subtitle.is_empty() {
+                0.0
+            } else {
+                measure_text_width(font, subtitle, sub_fs)
+            };
+            let card_w = title_w.max(sub_w).max(fs * 2.8) + pad_x * 2.0;
+            let gap = if subtitle.is_empty() { 0.0 } else { sub_fs * 0.34 };
+            let sub_h = if subtitle.is_empty() { 0.0 } else { sub_fs * 1.05 };
+            let card_h = pad_y * 2.0 + fs * 0.98 + gap + sub_h;
+            let card_x = ex - card_w * 0.5;
+            let card_y = ey - card_h * 0.5;
+
+            if offset_len > 20.0 {
+                let (join_x, join_y, use_elbow, actual_dir) =
+                    counter_leader_target(ax, ex, ey, card_x, card_y, card_w, card_h, ox, oy);
+                if use_elbow {
+                    draw_elbow_leader(
+                        pixmap,
+                        ax,
+                        ay,
+                        join_x,
+                        join_y,
+                        actual_dir,
+                        (1.6 * s).max(1.0),
+                        mod_a(style.accent_color, 0.8),
+                    );
+                } else {
+                    draw_line_segment(
+                        pixmap,
+                        ax,
+                        ay,
+                        join_x,
+                        join_y,
+                        (1.6 * s).max(1.0),
+                        mod_a(style.accent_color, 0.8),
+                    );
+                }
+                draw_callout_anchor_dot(pixmap, ax, ay, dot_r * 0.85, accent, bg);
+            }
+
+            fill_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                (2.0 * s).max(1.0),
+                mod_a(style.bg_color, 0.72),
+            );
+            // Crisp L-shaped archival corner brackets
+            let bw = (2.4 * s).max(1.5);
+            let arm = (card_h * 0.28).clamp(8.0 * s, 22.0 * s).min(card_w * 0.32);
+            let x0 = card_x;
+            let y0 = card_y;
+            let x1 = card_x + card_w;
+            let y1 = card_y + card_h;
+            let mut pb = PathBuilder::new();
+            // Top-left
+            pb.move_to(x0, y0 + arm);
+            pb.line_to(x0, y0);
+            pb.line_to(x0 + arm, y0);
+            // Top-right
+            pb.move_to(x1 - arm, y0);
+            pb.line_to(x1, y0);
+            pb.line_to(x1, y0 + arm);
+            // Bottom-left
+            pb.move_to(x0, y1 - arm);
+            pb.line_to(x0, y1);
+            pb.line_to(x0 + arm, y1);
+            // Bottom-right
+            pb.move_to(x1 - arm, y1);
+            pb.line_to(x1, y1);
+            pb.line_to(x1, y1 - arm);
+            if let Some(bracket_path) = pb.finish() {
+                let mut bp = Paint::default();
+                bp.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], accent[3]));
+                bp.anti_alias = true;
+                let stroke = Stroke {
+                    width: bw,
+                    line_cap: LineCap::Square,
+                    line_join: LineJoin::Miter,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&bracket_path, &bp, &stroke, Transform::identity(), None);
+            }
+
+            let title_base_y = card_y + pad_y + fs * 0.78;
+            draw_text_aligned(pixmap, font, title, ex, title_base_y, fs, text_col, true);
+            if !subtitle.is_empty() {
+                let sub_base_y = title_base_y + gap + sub_fs * 0.85;
+                draw_text_aligned(pixmap, font, subtitle, ex, sub_base_y, sub_fs, accent, true);
+            }
+        }
+        CalloutPreset::PillTag => {
+            let fs = (style.font_size * 0.92 * s).max(6.5);
+            let pad_x = fs * 0.68;
+            let pad_y = fs * 0.36;
+            let lead_dot_r = (fs * 0.22).max(2.5);
+            let dot_gap = fs * 0.38;
+            let title_w = measure_text_width(font, title, fs);
+            let card_w = pad_x * 2.0 + lead_dot_r * 2.0 + dot_gap + title_w.max(fs * 1.4);
+            let card_h = pad_y * 2.0 + fs * 1.05;
+            let radius = card_h * 0.5;
+            let card_x = ex - card_w * 0.5;
+            let card_y = ey - card_h * 0.5;
+
+            if offset_len > 20.0 {
+                let (join_x, join_y, use_elbow, actual_dir) =
+                    counter_leader_target(ax, ex, ey, card_x, card_y, card_w, card_h, ox, oy);
+                if use_elbow {
+                    draw_elbow_leader(
+                        pixmap,
+                        ax,
+                        ay,
+                        join_x,
+                        join_y,
+                        actual_dir,
+                        (1.6 * s).max(1.0),
+                        mod_a(style.accent_color, 0.8),
+                    );
+                } else {
+                    draw_line_segment(
+                        pixmap,
+                        ax,
+                        ay,
+                        join_x,
+                        join_y,
+                        (1.6 * s).max(1.0),
+                        mod_a(style.accent_color, 0.8),
+                    );
+                }
+                draw_callout_anchor_dot(pixmap, ax, ay, dot_r * 0.8, accent, bg);
+            }
+
+            fill_rounded_rect(pixmap, card_x, card_y, card_w, card_h, radius, bg);
+            stroke_rounded_rect(
+                pixmap,
+                card_x,
+                card_y,
+                card_w,
+                card_h,
+                radius,
+                (1.4 * s).max(0.9),
+                mod_a(style.accent_color, 0.6),
+            );
+            let dcx = card_x + pad_x + lead_dot_r;
+            let dcy = card_y + card_h * 0.5;
+            if let Some(dot) = PathBuilder::from_circle(dcx, dcy, lead_dot_r) {
+                let mut dp = Paint::default();
+                dp.set_color(Color::from_rgba8(accent[0], accent[1], accent[2], accent[3]));
+                dp.anti_alias = true;
+                pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+            }
+            let tx_left = dcx + lead_dot_r + dot_gap;
+            let title_base_y = card_y + card_h * 0.5 + fs * 0.34;
+            draw_text_aligned(pixmap, font, title, tx_left, title_base_y, fs, text_col, false);
         }
     }
 }

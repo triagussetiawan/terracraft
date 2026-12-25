@@ -1,9 +1,10 @@
-use crate::mp4::ExportError;
+use crate::mp4::{collect_project_flag_codes, ExportError};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use tc_core::project::{LayerKind, Project};
+use tc_tiles::flags::flag_cache_path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
@@ -155,10 +156,27 @@ pub fn export_colab_bundle(
             }
         }
         for layer in &mut scene.layers {
-            if let LayerKind::Image { path, .. } = &mut layer.kind {
-                if let Some(rel) = packer.rewrite_path(path) {
-                    *path = rel;
+            match &mut layer.kind {
+                LayerKind::Image { path, .. } => {
+                    if let Some(rel) = packer.rewrite_path(path) {
+                        *path = rel;
+                    }
                 }
+                LayerKind::Polygon { style, .. } => {
+                    if let Some(ref mut p) = style.fill_image_path {
+                        if let Some(rel) = packer.rewrite_path(p) {
+                            *p = rel;
+                        }
+                    }
+                }
+                LayerKind::Callout { style, .. } => {
+                    if let Some(ref mut p) = style.image_path {
+                        if let Some(rel) = packer.rewrite_path(p) {
+                            *p = rel;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -187,6 +205,18 @@ pub fn export_colab_bundle(
         zip.start_file(zip_path, zip_opts)?;
         let mut src = File::open(src_path)?;
         std::io::copy(&mut src, &mut zip)?;
+    }
+
+    // 3b. Referenced cached ISO flag PNGs packed into cache/flags/<code>.png.
+    for code in collect_project_flag_codes(&cloned) {
+        if let Some(src_path) = flag_cache_path(&opts.cache_dir, &code) {
+            if src_path.is_file() {
+                let zip_entry = format!("cache/flags/{code}.png");
+                zip.start_file(zip_entry, zip_opts)?;
+                let mut src = File::open(&src_path)?;
+                std::io::copy(&mut src, &mut zip)?;
+            }
+        }
     }
 
     // 4. Optional cached map tiles from cache_dir/tiles/.
@@ -447,5 +477,103 @@ mod tests {
         let nb: serde_json::Value = serde_json::from_str(&nb_str).unwrap();
         assert_eq!(nb["nbformat"], 4);
         assert_eq!(nb["cells"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn export_colab_bundle_rewrites_and_packs_polygon_callout_images_and_cached_flags() {
+        use tc_core::project::{CalloutPreset, CalloutStyle, PolygonStyle};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+
+        let poly_img = root.join("poly texture.png");
+        let callout_img = root.join("card thumb.png");
+        let flag_id = root.join("cache").join("flags").join("id.png");
+        fs::create_dir_all(flag_id.parent().unwrap()).unwrap();
+        fs::write(&poly_img, b"POLY_IMG").unwrap();
+        fs::write(&callout_img, b"CALLOUT_IMG").unwrap();
+        fs::write(&flag_id, b"\x89PNG\r\n\x1a\nFLAG_ID").unwrap();
+
+        let mut project = Project::default_portrait("VIS-04 Bundle");
+        project.scenes[0].layers.push(Layer::new(
+            "Poly",
+            4.0,
+            LayerKind::Polygon {
+                rings: vec![vec![[100.0, 0.0], [105.0, 0.0], [105.0, 5.0], [100.0, 0.0]]],
+                style: PolygonStyle {
+                    fill_image_path: Some(poly_img),
+                    flag_code: Some("ID".into()),
+                    ..PolygonStyle::default()
+                },
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        project.scenes[0].layers.push(Layer::new(
+            "Flag Card",
+            4.0,
+            LayerKind::Callout {
+                title: "Indonesia".into(),
+                subtitle: "1945".into(),
+                anchor: Anchor {
+                    lon: 106.8,
+                    lat: -6.2,
+                    height: 0.0,
+                    orientation: OrientationMode::Billboard,
+                    ref_zoom: None,
+                    scale_with_zoom: false,
+                    show_shadow: false,
+                    show_stem: false,
+                },
+                style: CalloutStyle {
+                    preset: CalloutPreset::FlagCard,
+                    image_path: Some(callout_img),
+                    flag_code: Some("id".into()),
+                    ..CalloutStyle::default()
+                },
+            },
+        ));
+
+        let out_zip = root.join("out").join("vis04.zip");
+        let report = export_colab_bundle(
+            &project,
+            &ColabBundleOptions {
+                output_zip: out_zip.clone(),
+                include_cached_tiles: false,
+                cache_dir: root.join("cache"),
+            },
+        )
+        .unwrap();
+        assert_eq!(report.assets_bundled, 2);
+        assert!(report.missing_assets.is_empty());
+
+        let mut archive = ZipArchive::new(File::open(&out_zip).unwrap()).unwrap();
+        let names: HashSet<String> = (0..archive.len())
+            .map(|i| archive.by_index(i).unwrap().name().to_string())
+            .collect();
+        assert!(names.contains("cache/flags/id.png"));
+
+        let mut json_str = String::new();
+        archive
+            .by_name("project.json")
+            .unwrap()
+            .read_to_string(&mut json_str)
+            .unwrap();
+        let bundled: Project = serde_json::from_str(&json_str).unwrap();
+        match &bundled.scenes[0].layers[0].kind {
+            LayerKind::Polygon { style, .. } => {
+                let p = style.fill_image_path.as_deref().unwrap().to_string_lossy();
+                assert!(p.starts_with("assets/"), "expected assets/ prefix, got {p}");
+                assert!(names.contains(p.as_ref()));
+            }
+            _ => panic!("expected polygon"),
+        }
+        match &bundled.scenes[0].layers[1].kind {
+            LayerKind::Callout { style, .. } => {
+                let p = style.image_path.as_deref().unwrap().to_string_lossy();
+                assert!(p.starts_with("assets/"), "expected assets/ prefix, got {p}");
+                assert!(names.contains(p.as_ref()));
+            }
+            _ => panic!("expected callout"),
+        }
     }
 }

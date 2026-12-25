@@ -2010,6 +2010,7 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                 let mut pulse_undo: Option<(PinPulseState, EffectUndoFlags)> = None;
                 let mut image_route_prev: Option<(Option<String>, OrientationMode)> = None;
                 let mut callout_preset_prev: Option<CalloutPreset> = None;
+                let mut callout_vis_undo: Option<(CalloutVisState, EffectUndoFlags)> = None;
                 let mut font_family_prev: Option<FontFamily> = None;
                 let mut group_change: Option<Option<String>> = None;
 
@@ -2328,6 +2329,10 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                             CalloutPreset::LeaderLabel => "Leader Label",
                                             CalloutPreset::EraBadge => "Era Badge",
                                             CalloutPreset::Counter => "Counter",
+                                            CalloutPreset::FlagCard => "Flag Card",
+                                            CalloutPreset::StatBar => "Stat Bar",
+                                            CalloutPreset::BracketStamp => "Bracket Stamp",
+                                            CalloutPreset::PillTag => "Pill Tag",
                                         };
                                         prop_row(ui, "Preset", |ui| {
                                             egui::ComboBox::from_id_salt("callout_preset_combo")
@@ -2338,6 +2343,10 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                         CalloutPreset::LeaderLabel,
                                                         CalloutPreset::EraBadge,
                                                         CalloutPreset::Counter,
+                                                        CalloutPreset::FlagCard,
+                                                        CalloutPreset::StatBar,
+                                                        CalloutPreset::BracketStamp,
+                                                        CalloutPreset::PillTag,
                                                     ] {
                                                         let selected = style.preset == p;
                                                         if ui
@@ -2414,6 +2423,13 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                                                     .hint_text("e.g. M"),
                                                 );
                                             });
+                                        }
+                                        if matches!(
+                                            style.preset,
+                                            CalloutPreset::FlagCard | CalloutPreset::StatBar
+                                        ) {
+                                            callout_vis_undo =
+                                                Some(edit_callout_vis_fields(ui, style));
                                         }
                                         prop_row(ui, "Offset", |ui| {
                                             ui.horizontal(|ui| {
@@ -2839,6 +2855,53 @@ fn draw_contextual_properties_section(app: &mut TerraCraftApp, ui: &mut egui::Ui
                         style.preset = old_preset;
                     }
                     app.record_snapshot(prev);
+                }
+                if let Some((old_vis, flags)) = callout_vis_undo {
+                    if flags.discrete_changed {
+                        let mut prev = app.project.clone();
+                        if let Some(LayerKind::Callout { style, .. }) = prev
+                            .scenes
+                            .get_mut(app.active_scene_idx)
+                            .and_then(|s| s.layers.get_mut(idx))
+                            .map(|l| &mut l.kind)
+                        {
+                            old_vis.restore_into(style);
+                        }
+                        app.effect_drag_undo_snapshot = None;
+                        app.record_snapshot(prev);
+                    } else {
+                        if flags.drag_started && app.effect_drag_undo_snapshot.is_none() {
+                            let mut prev = app.project.clone();
+                            if let Some(LayerKind::Callout { style, .. }) = prev
+                                .scenes
+                                .get_mut(app.active_scene_idx)
+                                .and_then(|s| s.layers.get_mut(idx))
+                                .map(|l| &mut l.kind)
+                            {
+                                old_vis.restore_into(style);
+                            }
+                            app.effect_drag_undo_snapshot = Some(prev);
+                        }
+                        if flags.drag_stopped {
+                            if let Some(prev) = app.effect_drag_undo_snapshot.take() {
+                                let changed = prev
+                                    .scenes
+                                    .get(app.active_scene_idx)
+                                    .and_then(|s| s.layers.get(idx))
+                                    .zip(
+                                        app.project
+                                            .scenes
+                                            .get(app.active_scene_idx)
+                                            .and_then(|s| s.layers.get(idx)),
+                                    )
+                                    .map(|(a, b)| a.kind != b.kind)
+                                    .unwrap_or(false);
+                                if changed {
+                                    app.record_snapshot(prev);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(old_font) = font_family_prev {
                     let mut prev = app.project.clone();
@@ -3936,7 +3999,7 @@ impl EffectUndoFlags {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct PolygonHatchState {
     stroke_dashed: bool,
     stroke_dash_speed_px_s: f32,
@@ -3945,6 +4008,12 @@ struct PolygonHatchState {
     hatch_spacing_px: f32,
     hatch_width_px: f32,
     hatch_color: [u8; 4],
+    fill_image_path: Option<std::path::PathBuf>,
+    flag_code: Option<String>,
+    fill_image_opacity: f32,
+    lift_px: f32,
+    lift_side_color: [u8; 4],
+    lift_shadow: f32,
 }
 
 impl PolygonHatchState {
@@ -3957,6 +4026,12 @@ impl PolygonHatchState {
             hatch_spacing_px: style.hatch_spacing_px,
             hatch_width_px: style.hatch_width_px,
             hatch_color: style.hatch_color,
+            fill_image_path: style.fill_image_path.clone(),
+            flag_code: style.flag_code.clone(),
+            fill_image_opacity: style.fill_image_opacity,
+            lift_px: style.lift_px,
+            lift_side_color: style.lift_side_color,
+            lift_shadow: style.lift_shadow,
         }
     }
 
@@ -3968,7 +4043,170 @@ impl PolygonHatchState {
         style.hatch_spacing_px = self.hatch_spacing_px;
         style.hatch_width_px = self.hatch_width_px;
         style.hatch_color = self.hatch_color;
+        style.fill_image_path = self.fill_image_path.clone();
+        style.flag_code = self.flag_code.clone();
+        style.fill_image_opacity = self.fill_image_opacity;
+        style.lift_px = self.lift_px;
+        style.lift_side_color = self.lift_side_color;
+        style.lift_shadow = self.lift_shadow;
     }
+}
+
+#[derive(Clone)]
+struct CalloutVisState {
+    image_path: Option<std::path::PathBuf>,
+    flag_code: Option<String>,
+    stat_a_label: String,
+    stat_a_value: f64,
+    stat_b_label: String,
+    stat_b_value: f64,
+    stat_b_color: [u8; 4],
+}
+
+impl CalloutVisState {
+    fn from_style(style: &CalloutStyle) -> Self {
+        Self {
+            image_path: style.image_path.clone(),
+            flag_code: style.flag_code.clone(),
+            stat_a_label: style.stat_a_label.clone(),
+            stat_a_value: style.stat_a_value,
+            stat_b_label: style.stat_b_label.clone(),
+            stat_b_value: style.stat_b_value,
+            stat_b_color: style.stat_b_color,
+        }
+    }
+
+    fn restore_into(&self, style: &mut CalloutStyle) {
+        style.image_path = self.image_path.clone();
+        style.flag_code = self.flag_code.clone();
+        style.stat_a_label = self.stat_a_label.clone();
+        style.stat_a_value = self.stat_a_value;
+        style.stat_b_label = self.stat_b_label.clone();
+        style.stat_b_value = self.stat_b_value;
+        style.stat_b_color = self.stat_b_color;
+    }
+}
+
+fn edit_callout_vis_fields(
+    ui: &mut egui::Ui,
+    style: &mut CalloutStyle,
+) -> (CalloutVisState, EffectUndoFlags) {
+    let old = CalloutVisState::from_style(style);
+    let mut flags = EffectUndoFlags::default();
+
+    match style.preset {
+        CalloutPreset::FlagCard => {
+            prop_row(ui, "Flag Code", |ui| {
+                let mut code = style.flag_code.clone().unwrap_or_default();
+                let resp = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut code)
+                            .desired_width(64.0)
+                            .char_limit(2)
+                            .hint_text("id"),
+                    )
+                    .on_hover_text(
+                        "ISO 3166-1 alpha-2 country code (e.g. id, es, jp). Cached at cache/flags/",
+                    );
+                if resp.changed() {
+                    let trimmed = code.trim().to_ascii_lowercase();
+                    style.flag_code = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    };
+                    flags.discrete_changed = true;
+                }
+            });
+            prop_row(ui, "Thumb Image", |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .small_button("Pick...")
+                        .on_hover_text("Select a local PNG, JPG, WebP, or SVG thumbnail")
+                        .clicked()
+                    {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Image / SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                            .pick_file()
+                        {
+                            style.image_path = Some(p);
+                            flags.discrete_changed = true;
+                        }
+                    }
+                    if ui
+                        .add_enabled(style.image_path.is_some(), egui::Button::new("Clear").small())
+                        .on_hover_text("Clear local thumbnail image")
+                        .clicked()
+                    {
+                        style.image_path = None;
+                        flags.discrete_changed = true;
+                    }
+                    if let Some(ref p) = style.image_path {
+                        let fname = p
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| p.to_string_lossy().to_string());
+                        ui.label(
+                            egui::RichText::new(truncate_chars(&fname, 16))
+                                .small()
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .on_hover_text(p.to_string_lossy().to_string());
+                    }
+                });
+            });
+        }
+        CalloutPreset::StatBar => {
+            prop_row(ui, "Stat A", |ui| {
+                ui.horizontal(|ui| {
+                    let lr = ui.add(
+                        egui::TextEdit::singleline(&mut style.stat_a_label)
+                            .desired_width(84.0)
+                            .hint_text("Label A"),
+                    );
+                    if lr.changed() {
+                        flags.discrete_changed = true;
+                    }
+                    let vr = ui.add(
+                        egui::DragValue::new(&mut style.stat_a_value)
+                            .speed(1.0)
+                            .range(0.0..=1_000_000.0),
+                    );
+                    flags.record_slider(&vr);
+                });
+            });
+            prop_row(ui, "Stat B", |ui| {
+                ui.horizontal(|ui| {
+                    let lr = ui.add(
+                        egui::TextEdit::singleline(&mut style.stat_b_label)
+                            .desired_width(84.0)
+                            .hint_text("Label B"),
+                    );
+                    if lr.changed() {
+                        flags.discrete_changed = true;
+                    }
+                    let vr = ui.add(
+                        egui::DragValue::new(&mut style.stat_b_value)
+                            .speed(1.0)
+                            .range(0.0..=1_000_000.0),
+                    );
+                    flags.record_slider(&vr);
+                });
+            });
+            prop_row(ui, "Bar B Color", |ui| {
+                if ui
+                    .color_edit_button_srgba_unmultiplied(&mut style.stat_b_color)
+                    .on_hover_text("Color of the second comparison bar")
+                    .changed()
+                {
+                    flags.discrete_changed = true;
+                }
+            });
+        }
+        _ => {}
+    }
+
+    (old, flags)
 }
 
 #[derive(Clone, Copy)]
@@ -4194,6 +4432,112 @@ fn edit_polygon_style(
     prop_row(ui, "Dim Outside", |ui| {
         ui.add(egui::Slider::new(&mut style.dim_outside, 0.0..=0.85).show_value(true));
     });
+    prop_row(ui, "Flag Code", |ui| {
+        let mut code = style.flag_code.clone().unwrap_or_default();
+        let resp = ui
+            .add(
+                egui::TextEdit::singleline(&mut code)
+                    .desired_width(64.0)
+                    .char_limit(2)
+                    .hint_text("id"),
+            )
+            .on_hover_text(
+                "ISO 3166-1 alpha-2 country code (e.g. id, es, jp). Cached at cache/flags/",
+            );
+        if resp.changed() {
+            let trimmed = code.trim().to_ascii_lowercase();
+            style.flag_code = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+            hatch_flags.discrete_changed = true;
+        }
+    });
+    prop_row(ui, "Fill Image", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .small_button("Pick...")
+                .on_hover_text("Select a local image/texture to mask inside this polygon")
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Image / SVG", &["png", "jpg", "jpeg", "webp", "svg"])
+                    .pick_file()
+                {
+                    style.fill_image_path = Some(p);
+                    hatch_flags.discrete_changed = true;
+                }
+            }
+            if ui
+                .add_enabled(
+                    style.fill_image_path.is_some(),
+                    egui::Button::new("Clear").small(),
+                )
+                .on_hover_text("Remove custom polygon fill image")
+                .clicked()
+            {
+                style.fill_image_path = None;
+                hatch_flags.discrete_changed = true;
+            }
+            if let Some(ref p) = style.fill_image_path {
+                let fname = p
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_else(|| p.to_string_lossy().to_string());
+                ui.label(
+                    egui::RichText::new(truncate_chars(&fname, 16))
+                        .small()
+                        .color(theme::TEXT_MUTED),
+                )
+                .on_hover_text(p.to_string_lossy().to_string());
+            }
+        });
+    });
+    if style.fill_image_path.is_some() || style.flag_code.is_some() {
+        prop_row(ui, "Image Opacity", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.fill_image_opacity, 0.0..=1.0)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                )
+                .on_hover_text("Opacity of the masked flag or image fill");
+            hatch_flags.record_slider(&r);
+        });
+    }
+    prop_row(ui, "3D Lift", |ui| {
+        let r = ui
+            .add(
+                egui::Slider::new(&mut style.lift_px, 0.0..=36.0)
+                    .fixed_decimals(0)
+                    .suffix("px")
+                    .show_value(true),
+            )
+            .on_hover_text("Extrude this polygon upward with side walls and drop shadow");
+        hatch_flags.record_slider(&r);
+    });
+    if style.lift_px > 0.1 {
+        prop_row(ui, "Side Color", |ui| {
+            if ui
+                .color_edit_button_srgba_unmultiplied(&mut style.lift_side_color)
+                .on_hover_text("Extruded side wall RGBA color")
+                .changed()
+            {
+                hatch_flags.discrete_changed = true;
+            }
+        });
+        prop_row(ui, "Lift Shadow", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.lift_shadow, 0.0..=1.0)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                )
+                .on_hover_text("Drop shadow darkness underneath the lifted polygon");
+            hatch_flags.record_slider(&r);
+        });
+    }
     prop_row(ui, "Diagonal Hatch", |ui| {
         if ui
             .checkbox(&mut style.hatch_enabled, "Enable")
