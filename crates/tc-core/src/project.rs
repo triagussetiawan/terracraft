@@ -366,6 +366,7 @@ impl Default for GraticuleSettings {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ProjectSettings {
     pub basemap_id: String,
     pub cache_limit_mb: u64,
@@ -1241,6 +1242,7 @@ pub fn default_lift_shadow() -> f32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PolygonStyle {
     pub fill: [u8; 4],
     pub stroke: [u8; 4],
@@ -1249,7 +1251,6 @@ pub struct PolygonStyle {
     pub stroke_dashed: bool,
     #[serde(default)]
     pub stroke_dash_speed_px_s: f32,
-    #[serde(default)]
     pub glow: f32,
     #[serde(default)]
     pub dim_outside: f32,
@@ -1309,6 +1310,7 @@ impl Default for PolygonStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RouteStyle {
     pub color: [u8; 4],
     pub width: f32,
@@ -1316,7 +1318,6 @@ pub struct RouteStyle {
     pub dashed: bool,
     #[serde(default)]
     pub dash_speed_px_s: f32,
-    #[serde(default)]
     pub arrow_head: bool,
     #[serde(default)]
     pub casing_width: f32,
@@ -1360,6 +1361,7 @@ impl Default for RouteStyle {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TextStyle {
     #[serde(default)]
     pub font_family: FontFamily,
@@ -2098,5 +2100,75 @@ mod tests {
         let json = serde_json::to_string_pretty(&project).unwrap();
         let rt: Project = serde_json::from_str(&json).unwrap();
         assert_eq!(rt, project);
+    }
+
+    #[test]
+    fn partial_text_style_omitting_stroke_and_other_fields_uses_defaults() {
+        let parsed: TextStyle = serde_json::from_value(serde_json::json!({
+            "color": [255, 220, 120, 255],
+            "font_size": 36.0
+        }))
+        .unwrap();
+        let def = TextStyle::default();
+        assert_eq!(parsed.color, [255, 220, 120, 255]);
+        assert!((parsed.font_size - 36.0).abs() < 1e-6);
+        assert_eq!(parsed.stroke_color, def.stroke_color);
+        assert!((parsed.stroke_width - def.stroke_width).abs() < 1e-6);
+        assert_eq!(parsed.font_family, def.font_family);
+        assert!((parsed.letter_spacing - def.letter_spacing).abs() < 1e-6);
+
+        let empty: TextStyle = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, def);
+    }
+
+    #[test]
+    fn partial_polygon_style_omitting_fill_stroke_and_width_uses_defaults() {
+        let parsed: PolygonStyle = serde_json::from_value(serde_json::json!({
+            "glow": 4.0
+        }))
+        .unwrap();
+        let def = PolygonStyle::default();
+        assert_eq!(parsed.fill, def.fill);
+        assert_eq!(parsed.stroke, def.stroke);
+        assert!((parsed.stroke_width - def.stroke_width).abs() < 1e-6);
+        assert!((parsed.glow - 4.0).abs() < 1e-6);
+        assert!((parsed.hatch_angle_deg - def.hatch_angle_deg).abs() < 1e-6);
+        assert!((parsed.fill_image_opacity - def.fill_image_opacity).abs() < 1e-6);
+
+        let empty: PolygonStyle = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, def);
+    }
+
+    #[test]
+    fn partial_route_style_omitting_color_and_width_uses_defaults() {
+        let parsed: RouteStyle = serde_json::from_value(serde_json::json!({
+            "dashed": true
+        }))
+        .unwrap();
+        let def = RouteStyle::default();
+        assert_eq!(parsed.color, def.color);
+        assert!((parsed.width - def.width).abs() < 1e-6);
+        assert!(parsed.dashed);
+        assert_eq!(parsed.arrow_head, def.arrow_head);
+        assert_eq!(parsed.casing_color, def.casing_color);
+
+        let empty: RouteStyle = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, def);
+    }
+
+    #[test]
+    fn partial_project_settings_omitting_fields_uses_defaults() {
+        let parsed: ProjectSettings = serde_json::from_value(serde_json::json!({
+            "basemap_id": "carto_dark"
+        }))
+        .unwrap();
+        let def = ProjectSettings::default();
+        assert_eq!(parsed.basemap_id, "carto_dark");
+        assert_eq!(parsed.cache_limit_mb, def.cache_limit_mb);
+        assert_eq!(parsed.draft_preview, def.draft_preview);
+        assert_eq!(parsed.default_background, def.default_background);
+
+        let empty: ProjectSettings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(empty, def);
     }
 }

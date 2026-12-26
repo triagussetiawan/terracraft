@@ -5452,21 +5452,29 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
     });
 }
 
+const EXPORT_MODAL_WIDTH: f32 = 430.0;
+
 fn draw_readonly_path_row(
     ui: &mut egui::Ui,
     label: &str,
     path: &str,
     choose_enabled: bool,
     choose_tooltip: &str,
+    row_width: f32,
 ) -> bool {
+    const LABEL_W: f32 = 54.0;
+    const CHOOSE_W: f32 = 72.0;
+    const FRAME_PAD_H: f32 = 16.0; // Margin::symmetric(8, 4)
+    const FRAME_STROKE_H: f32 = 2.0; // Stroke::new(1.0, ...)
+
     let mut choose_clicked = false;
     ui.horizontal(|ui| {
-        ui.add_sized([54.0, 22.0], egui::Label::new(label));
-        let choose_w = 72.0_f32;
+        ui.add_sized([LABEL_W, 22.0], egui::Label::new(label));
         let spacing = ui.spacing().item_spacing.x;
-        let box_w = (ui.available_width() - choose_w - spacing).max(120.0);
-        let max_chars = ((box_w - 14.0).max(40.0) / 6.7) as usize;
-        let shown = crate::app::compact_path_label(path, max_chars.max(12));
+        let box_outer_w = (row_width - LABEL_W - CHOOSE_W - spacing * 2.0).max(80.0);
+        let box_inner_w = (box_outer_w - FRAME_PAD_H - FRAME_STROKE_H).max(60.0);
+        let max_chars = ((box_inner_w / 6.7).floor() as usize).max(12);
+        let shown = crate::app::compact_path_label(path, max_chars);
         let text_color = if path.trim().is_empty() {
             theme::TEXT_MUTED
         } else {
@@ -5478,8 +5486,8 @@ fn draw_readonly_path_row(
             .corner_radius(CornerRadius::same(theme::ROUNDING))
             .inner_margin(Margin::symmetric(8, 4))
             .show(ui, |ui| {
-                ui.set_min_width((box_w - 16.0).max(80.0));
-                ui.set_max_width((box_w - 16.0).max(80.0));
+                ui.set_min_width(box_inner_w);
+                ui.set_max_width(box_inner_w);
                 ui.add(
                     egui::Label::new(egui::RichText::new(shown).color(text_color))
                         .truncate()
@@ -5493,7 +5501,7 @@ fn draw_readonly_path_row(
         if ui
             .add_enabled(
                 choose_enabled,
-                egui::Button::new("Choose...").min_size(egui::vec2(choose_w, 22.0)),
+                egui::Button::new("Choose...").min_size(egui::vec2(CHOOSE_W, 22.0)),
             )
             .on_hover_text(choose_tooltip)
             .clicked()
@@ -5516,15 +5524,18 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
     egui::Window::new("Export MP4 (H.264)")
         .collapsible(false)
         .resizable(false)
-        .default_width(430.0)
+        .default_width(EXPORT_MODAL_WIDTH)
+        .min_width(EXPORT_MODAL_WIDTH)
+        .max_width(EXPORT_MODAL_WIDTH)
         .show(ctx, |ui| {
-            ui.set_min_width(410.0);
+            ui.set_width(EXPORT_MODAL_WIDTH);
             if draw_readonly_path_row(
                 ui,
                 "Output:",
                 &app.export.output_path,
                 !app.export.running,
                 "Choose destination file for MP4 export",
+                EXPORT_MODAL_WIDTH,
             ) {
                 let suggested = crate::app::suggested_export_filename(
                     app.loaded_bundle_stem.as_deref(),
@@ -5574,7 +5585,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
             } else {
                 let st = app.export.status.lock().unwrap().clone();
                 if !st.is_empty() {
-                    ui.label(&st);
+                    ui.add(egui::Label::new(&st).wrap());
                 }
                 ui.horizontal(|ui| {
                     let can_export = !app.export.output_path.trim().is_empty();
@@ -5602,12 +5613,15 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
-            ui.label(
-                egui::RichText::new(
-                    "Packages project.json, assets/, audio/, and cache/ into a self-contained .zip archive.",
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Packages project.json, assets/, audio/, and cache/ into a self-contained .zip archive.",
+                    )
+                    .small()
+                    .color(theme::TEXT_MUTED),
                 )
-                .small()
-                .color(theme::TEXT_MUTED),
+                .wrap(),
             );
             ui.add_space(4.0);
             if draw_readonly_path_row(
@@ -5616,6 +5630,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 &app.export.colab_output_path,
                 !colab_running,
                 "Choose destination file for project bundle (.zip)",
+                EXPORT_MODAL_WIDTH,
             ) {
                 let suggested = crate::app::suggested_export_filename(
                     app.loaded_bundle_stem.as_deref(),
@@ -5699,7 +5714,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 } else {
                     theme::TEXT_MUTED
                 };
-                ui.label(egui::RichText::new(display_st).small().color(color));
+                ui.add(egui::Label::new(egui::RichText::new(display_st).small().color(color)).wrap());
             }
         });
 }
