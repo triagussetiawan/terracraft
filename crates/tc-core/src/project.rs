@@ -27,6 +27,18 @@ impl Project {
         Self::new(title, AspectRatio::Landscape16x9, 30)
     }
 
+    pub fn blank_portrait(title: impl Into<String>) -> Self {
+        let mut p = Self::new(title, AspectRatio::Portrait9x16, 30);
+        p.scenes = vec![Scene::blank("Scene 1")];
+        p
+    }
+
+    pub fn blank_landscape(title: impl Into<String>) -> Self {
+        let mut p = Self::new(title, AspectRatio::Landscape16x9, 30);
+        p.scenes = vec![Scene::blank("Scene 1")];
+        p
+    }
+
     pub fn new(title: impl Into<String>, aspect: AspectRatio, fps: u32) -> Self {
         let (width, height) = aspect.dimensions();
         Self {
@@ -505,6 +517,21 @@ pub struct Scene {
 }
 
 impl Scene {
+    pub fn blank(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            name: name.into(),
+            duration_s: 10.0,
+            transition_out: SceneTransition::default(),
+            background: None,
+            camera_keyframes: Vec::new(),
+            camera_follow_layer_id: None,
+            camera_fx: CameraMotionFx::default(),
+            groups: Vec::new(),
+            layers: Vec::new(),
+        }
+    }
+
     pub fn default_indonesia(name: impl Into<String>) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),
@@ -2170,5 +2197,39 @@ mod tests {
 
         let empty: ProjectSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(empty, def);
+    }
+
+    #[test]
+    fn blank_project_constructors_have_one_scene_and_zero_demo_keyframes() {
+        let portrait = Project::blank_portrait("Blank Short");
+        assert_eq!(portrait.schema_version, CURRENT_SCHEMA_VERSION);
+        assert_eq!(portrait.meta.title, "Blank Short");
+        assert_eq!(portrait.meta.aspect, AspectRatio::Portrait9x16);
+        assert_eq!((portrait.meta.width, portrait.meta.height, portrait.meta.fps), (1080, 1920, 30));
+        assert_eq!(portrait.settings, ProjectSettings::default());
+        assert_eq!(portrait.scenes.len(), 1);
+        assert_eq!(portrait.scenes[0].name, "Scene 1");
+        assert!((portrait.scenes[0].duration_s - 10.0).abs() < 1e-6);
+        assert!(portrait.scenes[0].camera_keyframes.is_empty());
+        assert!(portrait.scenes[0].groups.is_empty());
+        assert!(portrait.scenes[0].layers.is_empty());
+
+        let landscape = Project::blank_landscape("Blank Long");
+        assert_eq!(landscape.meta.title, "Blank Long");
+        assert_eq!(landscape.meta.aspect, AspectRatio::Landscape16x9);
+        assert_eq!((landscape.meta.width, landscape.meta.height, landscape.meta.fps), (1920, 1080, 30));
+        assert_eq!(landscape.scenes.len(), 1);
+        assert!(landscape.scenes[0].camera_keyframes.is_empty());
+        assert!(landscape.scenes[0].groups.is_empty());
+        assert!(landscape.scenes[0].layers.is_empty());
+
+        let scene = Scene::blank("Scene 2");
+        assert_eq!(scene.name, "Scene 2");
+        assert!((scene.duration_s - 10.0).abs() < 1e-6);
+        assert!(scene.camera_keyframes.is_empty());
+        assert!(scene.groups.is_empty());
+        assert!(scene.layers.is_empty());
+        assert!(scene.background.is_none());
+        assert!(scene.camera_follow_layer_id.is_none());
     }
 }

@@ -43,7 +43,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     if ui.button("New 9:16 (Short)").clicked() {
                         reset_to_new_project(
                             app,
-                            Project::default_portrait("Untitled Short"),
+                            Project::blank_portrait("Untitled Short"),
                             "New 9:16 Short project",
                         );
                         ui.close_menu();
@@ -51,7 +51,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     if ui.button("New 16:9 (Long)").clicked() {
                         reset_to_new_project(
                             app,
-                            Project::default_landscape("Untitled Long"),
+                            Project::blank_landscape("Untitled Long"),
                             "New 16:9 Long project",
                         );
                         ui.close_menu();
@@ -61,25 +61,45 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         app.open_project();
                         ui.close_menu();
                     }
-                    if ui.button("Save").clicked() {
+                    if ui
+                        .add_enabled(app.has_open_project, egui::Button::new("Save"))
+                        .clicked()
+                    {
                         app.save_project(false);
                         ui.close_menu();
                     }
-                    if ui.button("Save As...").clicked() {
+                    if ui
+                        .add_enabled(app.has_open_project, egui::Button::new("Save As..."))
+                        .clicked()
+                    {
                         app.save_project(true);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(app.has_open_project, egui::Button::new("Close Project"))
+                        .clicked()
+                    {
+                        app.close_project();
                         ui.close_menu();
                     }
                 });
 
                 if ui
-                    .add_enabled(app.can_undo(), egui::Button::new("Undo"))
+                    .add_enabled(
+                        app.has_open_project && app.can_undo(),
+                        egui::Button::new("Undo"),
+                    )
                     .on_hover_text("Undo last action or Pen point (Ctrl+Z)")
                     .clicked()
                 {
                     app.perform_undo();
                 }
                 if ui
-                    .add_enabled(app.can_redo(), egui::Button::new("Redo"))
+                    .add_enabled(
+                        app.has_open_project && app.can_redo(),
+                        egui::Button::new("Redo"),
+                    )
                     .on_hover_text("Redo last undone action or Pen point (Ctrl+Y)")
                     .clicked()
                 {
@@ -94,36 +114,38 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     .get(app.active_scene_idx)
                     .map(|s| s.name.clone())
                     .unwrap_or_else(|| "Scene 1".into());
-                egui::ComboBox::from_id_salt("scene_selector_combo")
-                    .selected_text(truncate_chars(&active_name, 18))
-                    .width(126.0)
-                    .show_ui(ui, |ui| {
-                        for i in 0..app.project.scenes.len() {
-                            let name = app.project.scenes[i].name.clone();
-                            if ui
-                                .selectable_label(app.active_scene_idx == i, name)
-                                .clicked()
-                            {
-                                app.active_scene_idx = i;
-                                app.selected_layer_idx = None;
-                                app.selected_cam_kfs.clear();
-                                app.clear_cam_kf_interaction();
-                                app.selected_audio_idx = None;
-                                app.selected_subtitle_idx = None;
-                                app.playhead_s = 0.0;
-                                app.camera_override = None;
+                ui.add_enabled_ui(app.has_open_project, |ui| {
+                    egui::ComboBox::from_id_salt("scene_selector_combo")
+                        .selected_text(truncate_chars(&active_name, 18))
+                        .width(126.0)
+                        .show_ui(ui, |ui| {
+                            for i in 0..app.project.scenes.len() {
+                                let name = app.project.scenes[i].name.clone();
+                                if ui
+                                    .selectable_label(app.active_scene_idx == i, name)
+                                    .clicked()
+                                {
+                                    app.active_scene_idx = i;
+                                    app.selected_layer_idx = None;
+                                    app.selected_cam_kfs.clear();
+                                    app.clear_cam_kf_interaction();
+                                    app.selected_audio_idx = None;
+                                    app.selected_subtitle_idx = None;
+                                    app.playhead_s = 0.0;
+                                    app.camera_override = None;
+                                }
                             }
-                        }
-                    });
+                        });
+                });
                 if ui
-                    .button("+ Scene")
+                    .add_enabled(app.has_open_project, egui::Button::new("+ Scene"))
                     .on_hover_text("Add a new scene to this project")
                     .clicked()
                 {
                     let n = app.project.scenes.len() + 1;
                     app.project
                         .scenes
-                        .push(Scene::default_indonesia(format!("Scene {n}")));
+                        .push(Scene::blank(format!("Scene {n}")));
                     app.active_scene_idx = app.project.scenes.len() - 1;
                     app.selected_layer_idx = None;
                     app.selected_cam_kfs.clear();
@@ -135,30 +157,40 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     app.status_msg = format!("Added Scene {n}");
                 }
 
-                let meta_text = aspect_fps_label(
-                    app.project.meta.width,
-                    app.project.meta.height,
-                    app.project.meta.fps,
-                );
-                ui.label(egui::RichText::new(meta_text).small().color(theme::TEXT_MUTED));
+                if app.has_open_project {
+                    let meta_text = aspect_fps_label(
+                        app.project.meta.width,
+                        app.project.meta.height,
+                        app.project.meta.fps,
+                    );
+                    ui.label(egui::RichText::new(meta_text).small().color(theme::TEXT_MUTED));
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
-                    if ui.add(primary_cta_button("Export MP4")).clicked() {
+                    if ui
+                        .add_enabled(app.has_open_project, primary_cta_button("Export MP4"))
+                        .clicked()
+                    {
                         app.export.open_dialog = true;
                     }
-                    ui.checkbox(&mut app.project.settings.draft_preview, "Draft FX");
+                    ui.add_enabled(
+                        app.has_open_project,
+                        egui::Checkbox::new(&mut app.project.settings.draft_preview, "Draft FX"),
+                    );
 
-                    let max_chars = ((ui.available_width() - 12.0).max(0.0) / 6.4) as usize;
-                    if max_chars >= 6 {
-                        let shown = truncate_chars(&app.status_msg, max_chars);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(shown).small().color(theme::TEXT_MUTED),
+                    if app.has_open_project {
+                        let max_chars = ((ui.available_width() - 12.0).max(0.0) / 6.4) as usize;
+                        if max_chars >= 6 {
+                            let shown = truncate_chars(&app.status_msg, max_chars);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(shown).small().color(theme::TEXT_MUTED),
+                                )
+                                .truncate(),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(&app.status_msg);
+                            .on_hover_text(&app.status_msg);
+                        }
                     }
                 });
             });
@@ -171,8 +203,10 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.loaded_asset_base_dir = None;
     app.loaded_bundle_stem = None;
     app.project = project;
+    app.has_open_project = true;
     app.project_path = None;
     app.last_disk_mtime = None;
+    app.history = tc_core::history::HistoryStack::new(40);
     app.active_scene_idx = 0;
     app.selected_layer_idx = None;
     app.selected_cam_kfs.clear();
@@ -180,6 +214,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.selected_audio_idx = None;
     app.selected_subtitle_idx = None;
     app.subtitle_drag_undo_snapshot = None;
+    app.map_style_drag_undo_snapshot = None;
     app.post_fx_drag_undo_snapshot = None;
     app.globe_atmo_drag_undo_snapshot = None;
     app.terrain_drag_undo_snapshot = None;
@@ -200,6 +235,135 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.pending_undo_snapshot = None;
     app.status_msg = msg.into();
     app.sync_export_paths_for_loaded_project();
+}
+
+pub fn draw_start_screen(app: &mut TerraCraftApp, ctx: &egui::Context) {
+    let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    let border_color = if dragging_files {
+        theme::ACCENT_AMBER
+    } else {
+        theme::BORDER_SUBTLE
+    };
+    let error_msg = crate::app::start_screen_error_message(&app.status_msg).map(str::to_string);
+
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.fill(theme::SURROUND_FILL))
+        .show(ctx, |ui| {
+            let full = ui.max_rect();
+            let card_w = 400.0_f32.min((full.width() - 32.0).max(240.0));
+            let est_h = if error_msg.is_some() { 268.0 } else { 220.0 };
+            let top_pad = ((full.height() - est_h) * 0.5).max(16.0);
+            let side_pad = ((full.width() - card_w) * 0.5).max(16.0);
+
+            ui.add_space(top_pad);
+            ui.horizontal(|ui| {
+                ui.add_space(side_pad);
+                egui::Frame::NONE
+                    .fill(theme::PANEL_FILL)
+                    .stroke(Stroke::new(1.0_f32, border_color))
+                    .corner_radius(CornerRadius::same(theme::ROUNDING))
+                    .inner_margin(Margin::same(24))
+                    .show(ui, |ui| {
+                        let content_w = (card_w - 48.0).max(180.0);
+                        ui.set_width(content_w);
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        ui.label(
+                            egui::RichText::new("TerraCraft")
+                                .size(22.0)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Open a project (.zip or .terracraft.json) or start a blank map.",
+                                )
+                                .color(theme::TEXT_MUTED),
+                            )
+                            .wrap(),
+                        );
+
+                        if let Some(err) = error_msg.as_deref() {
+                            egui::Frame::NONE
+                                .fill(egui::Color32::from_rgb(43, 23, 27))
+                                .stroke(Stroke::new(1.0_f32, egui::Color32::from_rgb(127, 47, 56)))
+                                .corner_radius(CornerRadius::same(theme::ROUNDING))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width((content_w - 20.0).max(120.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(err)
+                                                .small()
+                                                .color(egui::Color32::from_rgb(255, 180, 180)),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+
+                        ui.add_space(2.0);
+                        if ui
+                            .add(
+                                primary_cta_button("Open Project / .zip...")
+                                    .min_size(egui::vec2(content_w, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            app.open_project();
+                        }
+
+                        let gap = 8.0_f32;
+                        let half_w = ((content_w - gap) * 0.5).max(80.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if ui
+                                .add(
+                                    egui::Button::new("New 9:16 (Short)")
+                                        .min_size(egui::vec2(half_w, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                reset_to_new_project(
+                                    app,
+                                    Project::blank_portrait("Untitled Short"),
+                                    "New 9:16 Short project",
+                                );
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new("New 16:9 (Long)")
+                                        .min_size(egui::vec2(half_w, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                reset_to_new_project(
+                                    app,
+                                    Project::blank_landscape("Untitled Long"),
+                                    "New 16:9 Long project",
+                                );
+                            }
+                        });
+
+                        ui.add_space(2.0);
+                        let (hint_text, hint_color) = if dragging_files {
+                            ("Drop a .zip or .terracraft.json file to open.", theme::ACCENT_AMBER)
+                        } else {
+                            (
+                                "Drag and drop a .zip or .terracraft.json file anywhere in this window.",
+                                theme::TEXT_MUTED,
+                            )
+                        };
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(hint_text).small().color(hint_color),
+                            )
+                            .wrap(),
+                        );
+                    });
+            });
+        });
 }
 
 pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {

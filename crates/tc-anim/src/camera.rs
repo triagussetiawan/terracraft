@@ -300,3 +300,17 @@ pub fn evaluate_scene_camera(scene: &Scene, t: f64) -> CameraState {
 
     apply_camera_motion_fx(followed, scene, t)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluate_camera_on_blank_scene_returns_valid_default_state() {
+        let scene = Scene::blank("Blank");
+        let cam = evaluate_camera(&scene.camera_keyframes, 3.5);
+        assert_eq!(cam, CameraState::default());
+        assert!(cam.lon.is_finite() && cam.lat.is_finite() && cam.zoom.is_finite());
+        assert_eq!(evaluate_scene_camera(&scene, 3.5), CameraState::default());
+    }
+}

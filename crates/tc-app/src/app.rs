@@ -66,6 +66,7 @@ pub struct ExportState {
 pub struct TerraCraftApp {
     pub rt: tokio::runtime::Runtime,
     pub project: Project,
+    pub has_open_project: bool,
     pub project_path: Option<PathBuf>,
     pub loaded_zip_temp_dir: Option<PathBuf>,
     pub loaded_zip_source_path: Option<PathBuf>,
@@ -195,7 +196,8 @@ impl TerraCraftApp {
 
         Self {
             rt,
-            project: Project::default_portrait("Untitled Map"),
+            project: Project::blank_portrait("Untitled Map"),
+            has_open_project: false,
             project_path: None,
             loaded_zip_temp_dir: None,
             loaded_zip_source_path: None,
@@ -792,6 +794,69 @@ impl TerraCraftApp {
         }
     }
 
+    pub fn close_project(&mut self) {
+        self.playing = false;
+        self.audio.stop();
+        self.prefetch_cancel.store(true, Ordering::Relaxed);
+        cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
+        self.loaded_zip_source_path = None;
+        self.loaded_asset_base_dir = None;
+        self.loaded_bundle_stem = None;
+        self.project = Project::blank_portrait("Untitled Map");
+        self.project_path = None;
+        self.last_disk_mtime = None;
+        self.history = HistoryStack::new(40);
+        self.active_scene_idx = 0;
+        self.selected_layer_idx = None;
+        self.selected_cam_kfs.clear();
+        self.copied_cam_kfs.clear();
+        self.clear_cam_kf_interaction();
+        self.graph_drag_undo_snapshot = None;
+        self.cam_kf_blend_drag_undo_snapshot = None;
+        self.map_style_drag_undo_snapshot = None;
+        self.post_fx_drag_undo_snapshot = None;
+        self.globe_atmo_drag_undo_snapshot = None;
+        self.terrain_drag_undo_snapshot = None;
+        self.graticule_drag_undo_snapshot = None;
+        self.camera_fx_drag_undo_snapshot = None;
+        self.effect_drag_undo_snapshot = None;
+        self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
+        self.subtitle_drag_undo_snapshot = None;
+        self.pending_autosave_recovery = None;
+        self.playhead_s = 0.0;
+        self.camera_override = None;
+        self.auto_kf_camera_dirty = false;
+        self.tool = DrawTool::Select;
+        self.clear_draft();
+        self.active_vertex_idx = None;
+        self.dragging_vertex = None;
+        self.pending_undo_snapshot = None;
+        self.dragging_layer_idx = None;
+        self.dragging_layer_moved = false;
+        self.timeline_zoom = 1.0;
+        self.timeline_scroll_s = 0.0;
+        self.timeline_drag_layer_idx = None;
+        self.expanded_layers.clear();
+        self.preview_tex = None;
+        self.export.open_dialog = false;
+        if !self.export.running {
+            *self.export.progress.lock().unwrap() = None;
+            self.export.status.lock().unwrap().clear();
+        }
+        if !self.export.colab_running.load(Ordering::Relaxed) {
+            self.export.colab_status.lock().unwrap().clear();
+            *self.export.colab_is_warning.lock().unwrap() = false;
+            *self.export.colab_is_error.lock().unwrap() = false;
+        }
+        *self.pending_boundary.lock().unwrap() = None;
+        *self.boundary_status.lock().unwrap() = None;
+        self.hover_preview_query = None;
+        *self.hover_preview_rings.lock().unwrap() = None;
+        self.has_open_project = false;
+        self.status_msg = "Ready".into();
+    }
+
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
         match load_project(source_path) {
             Ok(p) => {
@@ -800,6 +865,7 @@ impl TerraCraftApp {
                 self.loaded_asset_base_dir = None;
                 self.loaded_bundle_stem = None;
                 self.project = p;
+                self.has_open_project = true;
                 self.project_path = Some(orig_path.clone());
                 self.last_disk_mtime = std::fs::metadata(&orig_path)
                     .and_then(|m| m.modified())
@@ -831,6 +897,7 @@ impl TerraCraftApp {
             Ok(p) => {
                 cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
                 self.project = p;
+                self.has_open_project = true;
                 self.project_path = None;
                 self.last_disk_mtime = None;
                 self.last_mtime_check = Instant::now();
@@ -1520,7 +1587,11 @@ impl eframe::App for TerraCraftApp {
         }
 
         // Absorb completed async boundary fetches
-        let boundary = self.pending_boundary.lock().unwrap().take();
+        let boundary = if self.has_open_project {
+            self.pending_boundary.lock().unwrap().take()
+        } else {
+            None
+        };
         if let Some((name, geom, is_water)) = boundary {
             let kind_opt = match geom {
                 GeoGeometry::Polygon(rings) => {
@@ -1596,20 +1667,23 @@ impl eframe::App for TerraCraftApp {
         }
 
         // Periodic auto-save every 60s
-        if let Some(ref p) = self.project_path {
-            if now.duration_since(self.last_autosave) >= Duration::from_secs(60) {
-                let _ = write_autosave(p, &self.project);
-                self.last_autosave = now;
+        if self.has_open_project {
+            if let Some(ref p) = self.project_path {
+                if now.duration_since(self.last_autosave) >= Duration::from_secs(60) {
+                    let _ = write_autosave(p, &self.project);
+                    self.last_autosave = now;
+                }
             }
         }
         // Refresh cached tile folder size every 4 seconds (avoid per-frame disk walk)
-        if now.duration_since(self.last_cache_check) >= Duration::from_secs(4) {
+        if self.has_open_project && now.duration_since(self.last_cache_check) >= Duration::from_secs(4) {
             self.cached_tile_mb = self.tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
             self.last_cache_check = now;
         }
         // Poll for external .terracraft.json edits (e.g. from tc-mcp) every ~1.0s when idle
-        if let Some(ref p) = self.project_path {
-            if !self.playing
+        if self.has_open_project {
+            if let Some(ref p) = self.project_path {
+                if !self.playing
                 && self.dragging_layer_idx.is_none()
                 && self.timeline_drag_layer_idx.is_none()
                 && self.dragging_vertex.is_none()
@@ -1679,8 +1753,24 @@ impl eframe::App for TerraCraftApp {
                 ctx.request_repaint_after(Duration::from_millis(1000));
             }
         }
+        }
 
         // Hotkeys
+        if !ctx.wants_keyboard_input() {
+            if !self.export.open_dialog
+                && self.pending_autosave_recovery.is_none()
+                && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::O))
+            {
+                self.open_project();
+            }
+        }
+        if !self.has_open_project {
+            panels::draw_top_bar(self, ctx);
+            panels::draw_autosave_recovery_modal(self, ctx);
+            panels::draw_start_screen(self, ctx);
+            return;
+        }
+
         if !ctx.wants_keyboard_input() {
             if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
                 self.playing = !self.playing;
@@ -2568,6 +2658,20 @@ impl eframe::App for TerraCraftApp {
                 Some(delay) => ctx.request_repaint_after(delay),
             }
         }
+    }
+}
+
+/// Return the message to show inside the Start Screen error box if `status_msg`
+/// represents a failed project open or unsupported drop.
+pub fn start_screen_error_message(status_msg: &str) -> Option<&str> {
+    let trimmed = status_msg.trim();
+    if trimmed.starts_with("Open failed:")
+        || trimmed.starts_with("Open zip failed:")
+        || trimmed.starts_with("Unsupported dropped file")
+    {
+        Some(trimmed)
+    } else {
+        None
     }
 }
 
@@ -4131,5 +4235,27 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_screen_error_message_filters_only_open_and_drop_errors() {
+        assert_eq!(start_screen_error_message("Ready"), None);
+        assert_eq!(start_screen_error_message("Newer auto-save found"), None);
+        assert_eq!(start_screen_error_message("Project closed"), None);
+        assert_eq!(start_screen_error_message("   "), None);
+        assert_eq!(
+            start_screen_error_message("Open failed: invalid json"),
+            Some("Open failed: invalid json")
+        );
+        assert_eq!(
+            start_screen_error_message("Open zip failed: missing project.json"),
+            Some("Open zip failed: missing project.json")
+        );
+        assert_eq!(
+            start_screen_error_message(
+                "Unsupported dropped file (use .zip, .terracraft.json, or .json)"
+            ),
+            Some("Unsupported dropped file (use .zip, .terracraft.json, or .json)")
+        );
     }
 }
