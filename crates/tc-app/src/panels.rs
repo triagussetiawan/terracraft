@@ -166,6 +166,9 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
 }
 
 fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
+    crate::app::cleanup_zip_temp_dir(&mut app.loaded_zip_temp_dir);
+    app.loaded_asset_base_dir = None;
+    app.loaded_bundle_stem = None;
     app.project = project;
     app.project_path = None;
     app.last_disk_mtime = None;
@@ -5447,6 +5450,58 @@ fn edit_anchor(ui: &mut egui::Ui, anchor: &mut Anchor, cam_zoom: f64) {
     });
 }
 
+fn draw_readonly_path_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    path: &str,
+    choose_enabled: bool,
+    choose_tooltip: &str,
+) -> bool {
+    let mut choose_clicked = false;
+    ui.horizontal(|ui| {
+        ui.add_sized([54.0, 22.0], egui::Label::new(label));
+        let choose_w = 72.0_f32;
+        let spacing = ui.spacing().item_spacing.x;
+        let box_w = (ui.available_width() - choose_w - spacing).max(120.0);
+        let max_chars = ((box_w - 14.0).max(40.0) / 6.7) as usize;
+        let shown = crate::app::compact_path_label(path, max_chars.max(12));
+        let text_color = if path.trim().is_empty() {
+            theme::TEXT_MUTED
+        } else {
+            theme::TEXT_PRIMARY
+        };
+        let box_resp = egui::Frame::NONE
+            .fill(theme::SURFACE_INPUT)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(theme::ROUNDING))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.set_min_width((box_w - 16.0).max(80.0));
+                ui.set_max_width((box_w - 16.0).max(80.0));
+                ui.add(
+                    egui::Label::new(egui::RichText::new(shown).color(text_color))
+                        .truncate()
+                        .selectable(false),
+                );
+            })
+            .response;
+        if !path.trim().is_empty() {
+            box_resp.on_hover_text(path);
+        }
+        if ui
+            .add_enabled(
+                choose_enabled,
+                egui::Button::new("Choose...").min_size(egui::vec2(choose_w, 22.0)),
+            )
+            .on_hover_text(choose_tooltip)
+            .clicked()
+        {
+            choose_clicked = true;
+        }
+    });
+    choose_clicked
+}
+
 pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
     if !app.export.open_dialog {
         return;
@@ -5459,11 +5514,41 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
     egui::Window::new("Export MP4 (H.264)")
         .collapsible(false)
         .resizable(false)
+        .default_width(430.0)
         .show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Output:");
-                ui.text_edit_singleline(&mut app.export.output_path);
-            });
+            ui.set_min_width(410.0);
+            if draw_readonly_path_row(
+                ui,
+                "Output:",
+                &app.export.output_path,
+                !app.export.running,
+                "Choose destination file for MP4 export",
+            ) {
+                let suggested = crate::app::suggested_export_filename(
+                    app.loaded_bundle_stem.as_deref(),
+                    &app.project.meta.title,
+                    "mp4",
+                    "terracraft_export",
+                );
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("MP4 Video", &["mp4"])
+                    .set_file_name(suggested);
+                if let Some(dir) = crate::app::dialog_start_dir(
+                    app.export.last_mp4_dir.as_deref(),
+                    &app.export.output_path,
+                ) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(chosen) = dialog.save_file() {
+                    if let Some(parent) = chosen.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            app.export.last_mp4_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    app.export.output_path = chosen.to_string_lossy().to_string();
+                }
+            }
+            ui.add_space(4.0);
             ui.add(egui::Slider::new(&mut app.export.crf, 14..=28).text("CRF (lower = sharper)"));
             ui.label(format!(
                 "Resolution: {}x{} @ {} fps ({:.1}s)",
@@ -5490,7 +5575,11 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     ui.label(&st);
                 }
                 ui.horizontal(|ui| {
-                    if ui.add(primary_cta_button("Start Export")).clicked() {
+                    let can_export = !app.export.output_path.trim().is_empty();
+                    if ui
+                        .add_enabled(can_export, primary_cta_button("Start Export"))
+                        .clicked()
+                    {
                         app.start_export();
                     }
                     if ui
@@ -5507,32 +5596,60 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
             ui.add_space(6.0);
 
             ui.label(
-                egui::RichText::new("Colab Render Bundle (.zip)")
+                egui::RichText::new("Project Bundle (.zip)")
                     .strong()
                     .color(theme::TEXT_PRIMARY),
             );
             ui.label(
                 egui::RichText::new(
-                    "Packages project.json, relative assets/, and the Google Drive batch queue notebook for Linux rendering.",
+                    "Packages project.json, assets/, audio/, and cache/ into a self-contained .zip archive.",
                 )
                 .small()
                 .color(theme::TEXT_MUTED),
             );
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Bundle:");
-                ui.text_edit_singleline(&mut app.export.colab_output_path);
-            });
+            if draw_readonly_path_row(
+                ui,
+                "Bundle:",
+                &app.export.colab_output_path,
+                !colab_running,
+                "Choose destination file for project bundle (.zip)",
+            ) {
+                let suggested = crate::app::suggested_export_filename(
+                    app.loaded_bundle_stem.as_deref(),
+                    &app.project.meta.title,
+                    "zip",
+                    "terracraft_bundle",
+                );
+                let mut dialog = rfd::FileDialog::new()
+                    .add_filter("Project Bundle", &["zip"])
+                    .set_file_name(suggested);
+                if let Some(dir) = crate::app::dialog_start_dir(
+                    app.export.last_bundle_dir.as_deref(),
+                    &app.export.colab_output_path,
+                ) {
+                    dialog = dialog.set_directory(dir);
+                }
+                if let Some(chosen) = dialog.save_file() {
+                    if let Some(parent) = chosen.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            app.export.last_bundle_dir = Some(parent.to_path_buf());
+                        }
+                    }
+                    app.export.colab_output_path = chosen.to_string_lossy().to_string();
+                }
+            }
+            ui.add_space(4.0);
             ui.checkbox(&mut app.export.colab_include_tiles, "Include cached tiles")
                 .on_hover_text(
-                    "Packs cache/tiles/ into the bundle for offline rendering. Leave unchecked for smaller uploads when Colab can download tiles online.",
+                    "Packs cache/tiles/ into the archive for offline rendering. Leave unchecked for smaller files when tiles can be downloaded online.",
                 );
 
             let can_bundle = !colab_running && !app.export.colab_output_path.trim().is_empty();
             let bundle_label = if colab_running {
                 "Bundling..."
             } else {
-                "Export Colab Bundle (.zip)"
+                "Export Bundle (.zip)"
             };
             if ui
                 .add_enabled(can_bundle, egui::Button::new(bundle_label))

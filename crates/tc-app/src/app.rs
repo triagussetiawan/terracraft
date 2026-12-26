@@ -27,7 +27,7 @@ use tc_core::project::{
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{detect_newer_autosave, load_project, save_project_atomic, write_autosave};
-use tc_export::colab::{export_colab_bundle, ColabBundleOptions};
+use tc_export::colab::{export_colab_bundle, extract_project_bundle_zip, ColabBundleOptions};
 use tc_export::mp4::{
     export_project_mp4, resolve_asset_path, resolve_project_assets, ExportProgress, ExportSettings,
 };
@@ -48,12 +48,14 @@ use uuid::Uuid;
 pub struct ExportState {
     pub open_dialog: bool,
     pub output_path: String,
+    pub last_mp4_dir: Option<PathBuf>,
     pub crf: u8,
     pub running: bool,
     pub cancel: Arc<AtomicBool>,
     pub progress: Arc<Mutex<Option<ExportProgress>>>,
     pub status: Arc<Mutex<String>>,
     pub colab_output_path: String,
+    pub last_bundle_dir: Option<PathBuf>,
     pub colab_include_tiles: bool,
     pub colab_running: Arc<AtomicBool>,
     pub colab_status: Arc<Mutex<String>>,
@@ -65,6 +67,9 @@ pub struct TerraCraftApp {
     pub rt: tokio::runtime::Runtime,
     pub project: Project,
     pub project_path: Option<PathBuf>,
+    pub loaded_zip_temp_dir: Option<PathBuf>,
+    pub loaded_asset_base_dir: Option<PathBuf>,
+    pub loaded_bundle_stem: Option<String>,
     pub history: HistoryStack,
     pub active_scene_idx: usize,
     pub selected_layer_idx: Option<usize>,
@@ -183,7 +188,7 @@ impl TerraCraftApp {
             .to_string_lossy()
             .to_string();
         let default_colab_zip = default_out_dir
-            .join("terracraft_colab.zip")
+            .join("terracraft_bundle.zip")
             .to_string_lossy()
             .to_string();
 
@@ -191,6 +196,9 @@ impl TerraCraftApp {
             rt,
             project: Project::default_portrait("Untitled Map"),
             project_path: None,
+            loaded_zip_temp_dir: None,
+            loaded_asset_base_dir: None,
+            loaded_bundle_stem: None,
             history: HistoryStack::new(40),
             active_scene_idx: 0,
             selected_layer_idx: None,
@@ -254,12 +262,14 @@ impl TerraCraftApp {
             export: ExportState {
                 open_dialog: false,
                 output_path: default_out,
+                last_mp4_dir: None,
                 crf: 18,
                 running: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 progress: Arc::new(Mutex::new(None)),
                 status: Arc::new(Mutex::new(String::new())),
                 colab_output_path: default_colab_zip,
+                last_bundle_dir: None,
                 colab_include_tiles: false,
                 colab_running: Arc::new(AtomicBool::new(false)),
                 colab_status: Arc::new(Mutex::new(String::new())),
@@ -719,41 +729,115 @@ impl TerraCraftApp {
             .as_deref()
             .and_then(std::path::Path::parent)
             .filter(|p| !p.as_os_str().is_empty())
+            .or(self.loaded_asset_base_dir.as_deref())
+    }
+
+    fn reset_editor_state_after_load(&mut self, status: String) {
+        self.active_scene_idx = 0;
+        self.selected_layer_idx = None;
+        self.selected_cam_kfs.clear();
+        self.clear_cam_kf_interaction();
+        self.selected_audio_idx = None;
+        self.selected_subtitle_idx = None;
+        self.subtitle_drag_undo_snapshot = None;
+        self.globe_atmo_drag_undo_snapshot = None;
+        self.terrain_drag_undo_snapshot = None;
+        self.graticule_drag_undo_snapshot = None;
+        self.camera_fx_drag_undo_snapshot = None;
+        self.effect_drag_undo_snapshot = None;
+        self.timeline_zoom = 1.0;
+        self.timeline_scroll_s = 0.0;
+        self.timeline_drag_layer_idx = None;
+        self.expanded_layers.clear();
+        self.playhead_s = 0.0;
+        self.playing = false;
+        self.audio.stop();
+        self.camera_override = None;
+        self.clear_draft();
+        self.status_msg = status;
     }
 
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
         match load_project(source_path) {
             Ok(p) => {
+                cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
+                self.loaded_asset_base_dir = None;
+                self.loaded_bundle_stem = None;
                 self.project = p;
                 self.project_path = Some(orig_path.clone());
                 self.last_disk_mtime = std::fs::metadata(&orig_path)
                     .and_then(|m| m.modified())
                     .ok();
                 self.last_mtime_check = Instant::now();
-                self.active_scene_idx = 0;
-                self.selected_layer_idx = None;
-                self.selected_cam_kfs.clear();
-                self.clear_cam_kf_interaction();
-                self.selected_audio_idx = None;
-                self.selected_subtitle_idx = None;
-                self.subtitle_drag_undo_snapshot = None;
-                self.globe_atmo_drag_undo_snapshot = None;
-                self.terrain_drag_undo_snapshot = None;
-                self.graticule_drag_undo_snapshot = None;
-                self.camera_fx_drag_undo_snapshot = None;
-                self.effect_drag_undo_snapshot = None;
-                self.timeline_zoom = 1.0;
-                self.timeline_scroll_s = 0.0;
-                self.timeline_drag_layer_idx = None;
-                self.expanded_layers.clear();
-                self.playhead_s = 0.0;
-                self.playing = false;
-                self.audio.stop();
-                self.camera_override = None;
-                self.clear_draft();
-                self.status_msg = status;
+                self.reset_editor_state_after_load(status);
             }
             Err(e) => self.status_msg = format!("Open failed: {e}"),
+        }
+    }
+
+    pub fn load_project_from_zip(&mut self, zip_path: &std::path::Path) {
+        let session_dir = std::env::temp_dir()
+            .join("terracraft_zip_sessions")
+            .join(Uuid::new_v4().to_string());
+        let cache_dir = std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join("cache");
+        let extracted = match extract_project_bundle_zip(zip_path, &session_dir, Some(&cache_dir)) {
+            Ok(res) => res,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&session_dir);
+                self.status_msg = format!("Open zip failed: {e}");
+                return;
+            }
+        };
+        match load_project(&extracted.project_json_path) {
+            Ok(p) => {
+                cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
+                self.project = p;
+                self.project_path = None;
+                self.last_disk_mtime = None;
+                self.last_mtime_check = Instant::now();
+                self.loaded_zip_temp_dir = Some(session_dir);
+                self.loaded_asset_base_dir = Some(extracted.base_dir);
+                let raw_stem = zip_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project");
+                self.loaded_bundle_stem = Some(sanitize_filename_stem(raw_stem));
+                if extracted.tiles_copied > 0 {
+                    self.cached_tile_mb = self.tiles.cache_size_bytes() as f64 / (1024.0 * 1024.0);
+                    self.last_cache_check = Instant::now();
+                }
+                let zip_name = zip_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bundle.zip");
+                let status = if extracted.flags_copied > 0 || extracted.tiles_copied > 0 {
+                    format!(
+                        "Opened {zip_name} ({} flags, {} tiles synced)",
+                        extracted.flags_copied, extracted.tiles_copied
+                    )
+                } else {
+                    format!("Opened {zip_name}")
+                };
+                self.reset_editor_state_after_load(status);
+            }
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&session_dir);
+                self.status_msg = format!("Open failed: {e}");
+            }
+        }
+    }
+
+    pub fn open_project_path(&mut self, path: PathBuf) {
+        if is_zip_path(&path) {
+            self.load_project_from_zip(&path);
+        } else if let Some(autosave_path) = detect_newer_autosave(&path) {
+            self.pending_autosave_recovery = Some((path, autosave_path));
+            self.status_msg = "Newer auto-save found".into();
+        } else {
+            let status = format!("Opened {}", path.display());
+            self.load_project_from_path(path.clone(), &path, status);
         }
     }
 
@@ -1162,10 +1246,11 @@ impl TerraCraftApp {
     }
 
     pub fn save_project(&mut self, force_dialog: bool) {
-        let target = if force_dialog || self.project_path.is_none() {
+        let target = if should_prompt_save_as(force_dialog, self.project_path.as_deref()) {
+            let suggested = suggested_project_save_filename(self.loaded_bundle_stem.as_deref());
             rfd::FileDialog::new()
                 .add_filter("TerraCraft Project", &["terracraft.json", "json"])
-                .set_file_name("project.terracraft.json")
+                .set_file_name(suggested)
                 .save_file()
         } else {
             self.project_path.clone()
@@ -1185,21 +1270,15 @@ impl TerraCraftApp {
 
     pub fn open_project(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
-            .add_filter("TerraCraft Project", &["terracraft.json", "json"])
+            .add_filter("TerraCraft Project / Bundle", &["zip", "terracraft.json", "json"])
             .pick_file()
         {
-            if let Some(autosave_path) = detect_newer_autosave(&path) {
-                self.pending_autosave_recovery = Some((path, autosave_path));
-                self.status_msg = "Newer auto-save found".into();
-            } else {
-                let status = format!("Opened {}", path.display());
-                self.load_project_from_path(path.clone(), &path, status);
-            }
+            self.open_project_path(path);
         }
     }
 
     pub fn start_export(&mut self) {
-        if self.export.running {
+        if self.export.running || self.export.output_path.trim().is_empty() {
             return;
         }
         let project = self.project.clone();
@@ -1207,12 +1286,9 @@ impl TerraCraftApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = self.export.progress.clone();
         let status = self.export.status.clone();
-        let asset_base_dir = self
-            .project_path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let asset_base_dir = self.project_asset_base_dir().map(PathBuf::from);
         let settings = ExportSettings {
-            output_path: PathBuf::from(&self.export.output_path),
+            output_path: PathBuf::from(self.export.output_path.trim()),
             crf: self.export.crf,
             preset: "medium".into(),
             wait_for_tiles_timeout: Duration::from_secs(6),
@@ -1236,13 +1312,12 @@ impl TerraCraftApp {
     }
 
     pub fn start_colab_bundle_export(&mut self) {
-        if self.export.colab_running.load(Ordering::Relaxed) {
+        if self.export.colab_running.load(Ordering::Relaxed)
+            || self.export.colab_output_path.trim().is_empty()
+        {
             return;
         }
-        let base_dir = self
-            .project_path
-            .as_ref()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let base_dir = self.project_asset_base_dir().map(PathBuf::from);
         let project = match base_dir.as_deref() {
             Some(dir) => resolve_project_assets(&self.project, dir),
             None => self.project.clone(),
@@ -1261,7 +1336,7 @@ impl TerraCraftApp {
         let is_error = self.export.colab_is_error.clone();
 
         running.store(true, Ordering::Relaxed);
-        *status.lock().unwrap() = "Bundling Colab archive...".into();
+        *status.lock().unwrap() = "Bundling archive...".into();
         *is_warning.lock().unwrap() = false;
         *is_error.lock().unwrap() = false;
 
@@ -1361,11 +1436,38 @@ impl TerraCraftApp {
     }
 }
 
+impl Drop for TerraCraftApp {
+    fn drop(&mut self) {
+        cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
+    }
+}
+
 impl eframe::App for TerraCraftApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
+
+        // Accept dragged-and-dropped .zip / .terracraft.json / .json project files
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !dropped.is_empty()
+            && !self.export.running
+            && !self.export.colab_running.load(Ordering::Relaxed)
+            && self.pending_autosave_recovery.is_none()
+        {
+            if let Some(path) = dropped.into_iter().find(|p| is_supported_project_drop_path(p)) {
+                self.open_project_path(path);
+            } else {
+                self.status_msg =
+                    "Unsupported dropped file (use .zip, .terracraft.json, or .json)".into();
+            }
+        }
 
         // Absorb completed async boundary fetches
         let boundary = self.pending_boundary.lock().unwrap().take();
@@ -2417,6 +2519,125 @@ impl eframe::App for TerraCraftApp {
             }
         }
     }
+}
+
+/// Remove an extracted `.zip` session directory (best-effort, ignoring delete errors).
+pub fn cleanup_zip_temp_dir(slot: &mut Option<PathBuf>) {
+    if let Some(dir) = slot.take() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+pub fn sanitize_filename_stem(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_underscore = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+            out.push(ch);
+            last_underscore = false;
+        } else if !last_underscore && !out.is_empty() {
+            out.push('_');
+            last_underscore = true;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+pub fn is_zip_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+pub fn is_supported_project_drop_path(path: &std::path::Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    low.ends_with(".zip") || low.ends_with(".terracraft.json") || low.ends_with(".json")
+}
+
+pub fn should_prompt_save_as(force_dialog: bool, project_path: Option<&std::path::Path>) -> bool {
+    force_dialog || project_path.is_none()
+}
+
+pub fn suggested_project_save_filename(loaded_bundle_stem: Option<&str>) -> String {
+    let stem = loaded_bundle_stem
+        .map(sanitize_filename_stem)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "project".to_string());
+    format!("{stem}.terracraft.json")
+}
+
+pub fn suggested_export_filename(
+    loaded_bundle_stem: Option<&str>,
+    project_title: &str,
+    ext: &str,
+    fallback_stem: &str,
+) -> String {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let stem = loaded_bundle_stem
+        .map(sanitize_filename_stem)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let t = sanitize_filename_stem(project_title);
+            (!t.is_empty()).then_some(t)
+        })
+        .unwrap_or_else(|| fallback_stem.to_string());
+    format!("{stem}.{clean_ext}")
+}
+
+pub fn dialog_start_dir(
+    last_dir: Option<&std::path::Path>,
+    current_path: &str,
+) -> Option<PathBuf> {
+    if let Some(dir) = last_dir {
+        if dir.is_dir() {
+            return Some(dir.to_path_buf());
+        }
+    }
+    let trimmed = current_path.trim();
+    if !trimmed.is_empty() {
+        if let Some(parent) = std::path::Path::new(trimmed).parent() {
+            if !parent.as_os_str().is_empty() && parent.is_dir() {
+                return Some(parent.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+/// Shorten a file path cleanly to fit `max_chars`, keeping the drive/root prefix and filename.
+pub fn compact_path_label(path: &str, max_chars: usize) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return "Not selected".to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return chars[chars.len().saturating_sub(max_chars)..]
+            .iter()
+            .collect();
+    }
+    // Keep a short prefix (drive/first segment) and as much of the filename tail as fits.
+    let head_len = max_chars.min(12) / 3;
+    let sep_pos = trimmed.rfind(['\\', '/']).map(|idx| trimmed[..idx].chars().count());
+    let file_len = sep_pos
+        .map(|pos| chars.len().saturating_sub(pos))
+        .unwrap_or(0);
+    let tail_budget = max_chars.saturating_sub(head_len + 1);
+    if file_len > 0 && file_len <= tail_budget {
+        let tail_start = chars.len() - tail_budget;
+        let head: String = chars[..head_len].iter().collect();
+        let tail: String = chars[tail_start..].iter().collect();
+        return format!("{head}…{tail}");
+    }
+    let tail_len = max_chars - 1;
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("…{tail}")
 }
 
 /// Compute remaining repaint delay for frame-paced playback.
@@ -3651,5 +3872,71 @@ mod tests {
         assert!(matches!(u_scene, Cow::Borrowed(_)));
         assert!(matches!(u_bg, Cow::Borrowed(_)));
         assert!(matches!(u_fx, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn save_project_prompts_save_as_when_project_path_is_none() {
+        let existing = std::path::Path::new("C:/projects/demo.terracraft.json");
+        assert!(should_prompt_save_as(false, None));
+        assert!(should_prompt_save_as(true, None));
+        assert!(should_prompt_save_as(true, Some(existing)));
+        assert!(!should_prompt_save_as(false, Some(existing)));
+
+        assert_eq!(
+            suggested_project_save_filename(Some("My_Bundle")),
+            "My_Bundle.terracraft.json"
+        );
+        assert_eq!(
+            suggested_project_save_filename(Some("  ")),
+            "project.terracraft.json"
+        );
+        assert_eq!(
+            suggested_project_save_filename(None),
+            "project.terracraft.json"
+        );
+    }
+
+    #[test]
+    fn export_filename_and_drop_filter_helpers_work() {
+        assert_eq!(
+            suggested_export_filename(Some("VOC_Short"), "Ignored Title", "mp4", "terracraft_export"),
+            "VOC_Short.mp4"
+        );
+        assert_eq!(
+            suggested_export_filename(None, "History of Majapahit!", ".ZIP", "terracraft_bundle"),
+            "History_of_Majapahit.zip"
+        );
+        assert_eq!(
+            suggested_export_filename(None, "!!!", "zip", "terracraft_bundle"),
+            "terracraft_bundle.zip"
+        );
+        assert!(is_zip_path(std::path::Path::new("bundle.ZIP")));
+        assert!(!is_zip_path(std::path::Path::new("project.terracraft.json")));
+        assert!(is_supported_project_drop_path(std::path::Path::new("a/b.zip")));
+        assert!(is_supported_project_drop_path(std::path::Path::new("a/b.terracraft.json")));
+        assert!(is_supported_project_drop_path(std::path::Path::new("a/b.JSON")));
+        assert!(!is_supported_project_drop_path(std::path::Path::new("a/b.mp4")));
+    }
+
+    #[test]
+    fn compact_path_label_preserves_short_and_elides_long_paths() {
+        assert_eq!(compact_path_label("", 20), "Not selected");
+        assert_eq!(compact_path_label("   ", 20), "Not selected");
+        assert_eq!(
+            compact_path_label("C:\\out\\video.mp4", 40),
+            "C:\\out\\video.mp4"
+        );
+        let long = "G:\\My Drive\\TerraCraft\\Bundles\\2026\\majapahit_episode_01.zip";
+        let shortened = compact_path_label(long, 32);
+        assert!(shortened.chars().count() <= 32, "got len {}: {shortened}", shortened.chars().count());
+        assert!(shortened.contains('…'), "expected ellipsis in {shortened}");
+        assert!(
+            shortened.ends_with("majapahit_episode_01.zip"),
+            "expected filename tail preserved, got {shortened}"
+        );
+        // Very narrow budget still respects max_chars and handles Unicode safely.
+        let unicode = "G:\\My Drive\\Peta Nusantara\\éxport_🌏.mp4";
+        let tiny = compact_path_label(unicode, 12);
+        assert!(tiny.chars().count() <= 12);
     }
 }

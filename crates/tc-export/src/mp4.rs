@@ -27,6 +27,8 @@ pub enum ExportError {
     Json(#[from] serde_json::Error),
     #[error("Zip error: {0}")]
     Zip(#[from] zip::result::ZipError),
+    #[error("Invalid project bundle: {0}")]
+    InvalidBundle(String),
     #[error("Audio error: {0}")]
     Audio(#[from] tc_audio::decode::AudioError),
     #[error("Render error: {0}")]
