@@ -237,133 +237,177 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.sync_export_paths_for_loaded_project();
 }
 
-pub fn draw_start_screen(app: &mut TerraCraftApp, ctx: &egui::Context) {
-    let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartScreenAction {
+    Open,
+    NewPortrait,
+    NewLandscape,
+}
+
+fn render_start_screen_panel(
+    ctx: &egui::Context,
+    dragging_files: bool,
+    error_msg: Option<&str>,
+) -> (Option<StartScreenAction>, egui::Rect, egui::Rect) {
     let border_color = if dragging_files {
         theme::ACCENT_AMBER
     } else {
         theme::BORDER_SUBTLE
     };
-    let error_msg = crate::app::start_screen_error_message(&app.status_msg).map(str::to_string);
+    let mut action: Option<StartScreenAction> = None;
+    let mut panel_rect = egui::Rect::NOTHING;
+    let mut card_rect = egui::Rect::NOTHING;
 
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(theme::SURROUND_FILL))
         .show(ctx, |ui| {
             let full = ui.max_rect();
+            panel_rect = full;
             let card_w = 400.0_f32.min((full.width() - 32.0).max(240.0));
-            let est_h = if error_msg.is_some() { 268.0 } else { 220.0 };
+            let content_w = (card_w - 48.0).max(180.0);
+            let est_h = if error_msg.is_some() { 268.0 } else { 216.0 };
             let top_pad = ((full.height() - est_h) * 0.5).max(16.0);
             let side_pad = ((full.width() - card_w) * 0.5).max(16.0);
 
             ui.add_space(top_pad);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(side_pad);
-                egui::Frame::NONE
-                    .fill(theme::PANEL_FILL)
-                    .stroke(Stroke::new(1.0_f32, border_color))
-                    .corner_radius(CornerRadius::same(theme::ROUNDING))
-                    .inner_margin(Margin::same(24))
-                    .show(ui, |ui| {
-                        let content_w = (card_w - 48.0).max(180.0);
-                        ui.set_width(content_w);
-                        ui.spacing_mut().item_spacing.y = 10.0;
+                ui.vertical(|ui| {
+                    let frame_resp = egui::Frame::NONE
+                        .fill(theme::PANEL_FILL)
+                        .stroke(Stroke::new(1.0_f32, border_color))
+                        .corner_radius(CornerRadius::same(theme::ROUNDING))
+                        .inner_margin(Margin::same(24))
+                        .show(ui, |ui| {
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 10.0;
 
-                        ui.label(
-                            egui::RichText::new("TerraCraft")
-                                .size(22.0)
-                                .strong()
-                                .color(theme::TEXT_PRIMARY),
-                        );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "Open a project (.zip or .terracraft.json) or start a blank map.",
-                                )
-                                .color(theme::TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
-
-                        if let Some(err) = error_msg.as_deref() {
-                            egui::Frame::NONE
-                                .fill(egui::Color32::from_rgb(43, 23, 27))
-                                .stroke(Stroke::new(1.0_f32, egui::Color32::from_rgb(127, 47, 56)))
-                                .corner_radius(CornerRadius::same(theme::ROUNDING))
-                                .inner_margin(Margin::symmetric(10, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width((content_w - 20.0).max(120.0));
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(err)
-                                                .small()
-                                                .color(egui::Color32::from_rgb(255, 180, 180)),
+                                ui.label(
+                                    egui::RichText::new("TerraCraft")
+                                        .size(22.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Open a project (.zip or .terracraft.json) or start a blank map.",
                                         )
-                                        .wrap(),
-                                    );
+                                        .color(theme::TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+
+                                if let Some(err) = error_msg {
+                                    egui::Frame::NONE
+                                        .fill(egui::Color32::from_rgb(43, 23, 27))
+                                        .stroke(Stroke::new(
+                                            1.0_f32,
+                                            egui::Color32::from_rgb(127, 47, 56),
+                                        ))
+                                        .corner_radius(CornerRadius::same(theme::ROUNDING))
+                                        .inner_margin(Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((content_w - 20.0).max(120.0));
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(err)
+                                                            .small()
+                                                            .color(egui::Color32::from_rgb(
+                                                                255, 180, 180,
+                                                            )),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            });
+                                        });
+                                }
+
+                                ui.add_space(2.0);
+                                if ui
+                                    .add(
+                                        primary_cta_button("Open Project / .zip...")
+                                            .min_size(egui::vec2(content_w, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(StartScreenAction::Open);
+                                }
+
+                                let gap = 8.0_f32;
+                                let half_w = ((content_w - gap) * 0.5).max(80.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    if ui
+                                        .add(
+                                            egui::Button::new("New 9:16 (Short)")
+                                                .min_size(egui::vec2(half_w, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(StartScreenAction::NewPortrait);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("New 16:9 (Long)")
+                                                .min_size(egui::vec2(half_w, 30.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(StartScreenAction::NewLandscape);
+                                    }
                                 });
-                        }
 
-                        ui.add_space(2.0);
-                        if ui
-                            .add(
-                                primary_cta_button("Open Project / .zip...")
-                                    .min_size(egui::vec2(content_w, 34.0)),
-                            )
-                            .clicked()
-                        {
-                            app.open_project();
-                        }
-
-                        let gap = 8.0_f32;
-                        let half_w = ((content_w - gap) * 0.5).max(80.0);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = gap;
-                            if ui
-                                .add(
-                                    egui::Button::new("New 9:16 (Short)")
-                                        .min_size(egui::vec2(half_w, 30.0)),
-                                )
-                                .clicked()
-                            {
-                                reset_to_new_project(
-                                    app,
-                                    Project::blank_portrait("Untitled Short"),
-                                    "New 9:16 Short project",
+                                ui.add_space(2.0);
+                                let (hint_text, hint_color) = if dragging_files {
+                                    (
+                                        "Drop a .zip or .terracraft.json file to open.",
+                                        theme::ACCENT_AMBER,
+                                    )
+                                } else {
+                                    (
+                                        "Drag and drop a .zip or .terracraft.json file anywhere in this window.",
+                                        theme::TEXT_MUTED,
+                                    )
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(hint_text).small().color(hint_color),
+                                    )
+                                    .wrap(),
                                 );
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new("New 16:9 (Long)")
-                                        .min_size(egui::vec2(half_w, 30.0)),
-                                )
-                                .clicked()
-                            {
-                                reset_to_new_project(
-                                    app,
-                                    Project::blank_landscape("Untitled Long"),
-                                    "New 16:9 Long project",
-                                );
-                            }
+                            });
                         });
-
-                        ui.add_space(2.0);
-                        let (hint_text, hint_color) = if dragging_files {
-                            ("Drop a .zip or .terracraft.json file to open.", theme::ACCENT_AMBER)
-                        } else {
-                            (
-                                "Drag and drop a .zip or .terracraft.json file anywhere in this window.",
-                                theme::TEXT_MUTED,
-                            )
-                        };
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(hint_text).small().color(hint_color),
-                            )
-                            .wrap(),
-                        );
-                    });
+                    card_rect = frame_resp.response.rect;
+                });
             });
         });
+
+    (action, panel_rect, card_rect)
+}
+
+pub fn draw_start_screen(app: &mut TerraCraftApp, ctx: &egui::Context) {
+    let dragging_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+    let error_msg = crate::app::start_screen_error_message(&app.status_msg).map(str::to_string);
+    let (action, _, _) = render_start_screen_panel(ctx, dragging_files, error_msg.as_deref());
+    match action {
+        Some(StartScreenAction::Open) => app.open_project(),
+        Some(StartScreenAction::NewPortrait) => reset_to_new_project(
+            app,
+            Project::blank_portrait("Untitled Short"),
+            "New 9:16 Short project",
+        ),
+        Some(StartScreenAction::NewLandscape) => reset_to_new_project(
+            app,
+            Project::blank_landscape("Untitled Long"),
+            "New 16:9 Long project",
+        ),
+        None => {}
+    }
 }
 
 pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
@@ -6133,5 +6177,48 @@ mod tests {
         assert!(background_asset_exists(&img, None));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_screen_card_is_compact_vertical_and_centered() {
+        for err in [None, Some("Open zip failed: missing project.json in archive")] {
+            let ctx = egui::Context::default();
+            ctx.set_visuals(theme::build_visuals());
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut panel_rect = egui::Rect::NOTHING;
+            let mut card_rect = egui::Rect::NOTHING;
+            let _ = ctx.run(raw_input, |ctx| {
+                let (_, p, c) = render_start_screen_panel(ctx, false, err);
+                panel_rect = p;
+                card_rect = c;
+            });
+
+            assert!(
+                (card_rect.width() - 400.0).abs() <= 4.0,
+                "expected compact ~400px card width, got {} ({card_rect:?})",
+                card_rect.width()
+            );
+            assert!(
+                card_rect.height() >= 180.0 && card_rect.height() <= 340.0,
+                "expected stacked vertical card height, got {} ({card_rect:?})",
+                card_rect.height()
+            );
+            assert!(
+                (card_rect.center().x - panel_rect.center().x).abs() <= 4.0,
+                "expected card horizontally centered: card={} panel={}",
+                card_rect.center().x,
+                panel_rect.center().x
+            );
+            assert!(
+                card_rect.left() > panel_rect.left() && card_rect.right() < panel_rect.right(),
+                "card clipped outside panel: card={card_rect:?} panel={panel_rect:?}"
+            );
+        }
     }
 }
