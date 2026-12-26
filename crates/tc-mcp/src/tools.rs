@@ -7,10 +7,11 @@ use std::time::Duration;
 use tc_anim::camera::{evaluate_projection, evaluate_scene_camera};
 use tc_core::preset::load_presets_from_dir;
 use tc_core::project::{
-    Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle,
-    CameraKeyframe, CameraShakeEvent, EasingKind, EntranceAnim, FontFamily, IdleAnim, Layer,
-    LayerKind, OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle, PolygonStyle,
-    Project, ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle, WatermarkCorner,
+    Anchor, AspectRatio, AudioRole, AudioTrack, BackgroundMode, BlendModeKind, CalloutPreset,
+    CalloutStyle, CameraKeyframe, CameraShakeEvent, EasingKind, EntranceAnim, FontFamily, IdleAnim,
+    Layer, LayerKind, OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle,
+    PolygonStyle, Project, ProjectionMode, RouteStyle, Scene, SubtitleCue, TextStyle,
+    WatermarkCorner,
 };
 use tc_core::srt::parse_srt;
 use tc_core::storage::{load_project, save_project_atomic};
@@ -291,6 +292,11 @@ pub fn tool_definitions() -> Value {
                     "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
                     "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
                     "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
+                    "fill_image_scale": { "type": "number", "minimum": 0.15, "maximum": 3.0, "description": "Scale of masked flag/image relative to cover-fit (default: 1.0)." },
+                    "fill_image_offset_x": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Horizontal offset of masked flag/image (+ shifts right, default: 0.0)." },
+                    "fill_image_offset_y": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Vertical offset of masked flag/image (+ shifts down, default: 0.0)." },
+                    "fill_image_edge_extend": { "type": "boolean", "description": "Extend edge pixels when scaled down (true, default) or reveal polygon fill color (false)." },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "add", "soft_light", "hard_light", "darken", "lighten", "color"], "description": "Blend mode applied to polygon fill and masked flag/image (default: 'normal')." },
                     "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
                     "lift_side_color": rgba_schema,
                     "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
@@ -549,6 +555,11 @@ pub fn tool_definitions() -> Value {
                     "flag_code": { "type": ["string", "null"], "description": "Polygon/Callout only: ISO 3166-1 alpha-2 country code." },
                     "fill_image_path": { "type": ["string", "null"], "description": "Polygon only: local image/texture path masked inside the polygon." },
                     "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: opacity of masked flag/image fill." },
+                    "fill_image_scale": { "type": "number", "minimum": 0.15, "maximum": 3.0, "description": "Polygon only: scale of masked flag/image relative to cover-fit." },
+                    "fill_image_offset_x": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Polygon only: horizontal offset of masked flag/image (+ shifts right)." },
+                    "fill_image_offset_y": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Polygon only: vertical offset of masked flag/image (+ shifts down)." },
+                    "fill_image_edge_extend": { "type": "boolean", "description": "Polygon only: extend edge pixels when scaled down (true) or reveal fill color (false)." },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "add", "soft_light", "hard_light", "darken", "lighten", "color"], "description": "Polygon only: blend mode for fill and masked flag/image." },
                     "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "Polygon only: 3D lift extrusion height in px." },
                     "lift_side_color": rgba_schema,
                     "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Polygon only: drop shadow strength under lifted polygon." },
@@ -705,6 +716,11 @@ pub fn tool_definitions() -> Value {
                     "flag_code": { "type": ["string", "null"], "description": "ISO 3166-1 alpha-2 country code for masked flag fill (e.g. 'id', 'es', 'jp')." },
                     "fill_image_path": { "type": ["string", "null"], "description": "Local image/texture path masked inside the polygon (overrides flag_code)." },
                     "fill_image_opacity": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opacity of masked flag/image fill (default: 0.85)." },
+                    "fill_image_scale": { "type": "number", "minimum": 0.15, "maximum": 3.0, "description": "Scale of masked flag/image relative to cover-fit (default: 1.0)." },
+                    "fill_image_offset_x": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Horizontal offset of masked flag/image (+ shifts right, default: 0.0)." },
+                    "fill_image_offset_y": { "type": "number", "minimum": -1.0, "maximum": 1.0, "description": "Vertical offset of masked flag/image (+ shifts down, default: 0.0)." },
+                    "fill_image_edge_extend": { "type": "boolean", "description": "Extend edge pixels when scaled down (true, default) or reveal polygon fill color (false)." },
+                    "blend_mode": { "type": "string", "enum": ["normal", "multiply", "screen", "overlay", "add", "soft_light", "hard_light", "darken", "lighten", "color"], "description": "Blend mode applied to polygon fill and masked flag/image (default: 'normal')." },
                     "lift_px": { "type": "number", "minimum": 0, "maximum": 36, "description": "3D country lift extrusion height in px (default: 0.0)." },
                     "lift_side_color": rgba_schema,
                     "lift_shadow": { "type": "number", "minimum": 0, "maximum": 1, "description": "Drop shadow strength under lifted polygon (default: 0.65)." },
@@ -1037,6 +1053,21 @@ fn layer_summary(layer: &Layer) -> Value {
             obj["flag_code"] = json!(style.flag_code);
             obj["fill_image_path"] = json!(style.fill_image_path);
             obj["fill_image_opacity"] = json!(style.fill_image_opacity);
+            if style.blend_mode != BlendModeKind::Normal {
+                obj["blend_mode"] = json!(blend_mode_to_str(style.blend_mode));
+            }
+            if (style.fill_image_scale - 1.0).abs() > 1e-4 {
+                obj["fill_image_scale"] = json!(style.fill_image_scale);
+            }
+            if style.fill_image_offset_x.abs() > 1e-4 {
+                obj["fill_image_offset_x"] = json!(style.fill_image_offset_x);
+            }
+            if style.fill_image_offset_y.abs() > 1e-4 {
+                obj["fill_image_offset_y"] = json!(style.fill_image_offset_y);
+            }
+            if !style.fill_image_edge_extend {
+                obj["fill_image_edge_extend"] = json!(style.fill_image_edge_extend);
+            }
             obj["lift_px"] = json!(style.lift_px);
             obj["lift_side_color"] = json!(style.lift_side_color);
             obj["lift_shadow"] = json!(style.lift_shadow);
@@ -1716,6 +1747,13 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
                 style.lift_side_color,
                 style.lift_shadow,
             );
+            let poly_vis06_out = (
+                style.fill_image_scale,
+                style.fill_image_offset_x,
+                style.fill_image_offset_y,
+                style.fill_image_edge_extend,
+                blend_mode_to_str(style.blend_mode),
+            );
 
             let scene = ensure_first_scene_mut(&mut project);
             let (in_s, out_s) = opt_in_out(args, scene.duration_s)?;
@@ -1756,6 +1794,11 @@ fn tool_add_border_layer(args: &Value, ctx: &McpContext) -> Result<Value, String
                 "flag_code": poly_vis04_out.0,
                 "fill_image_path": poly_vis04_out.1,
                 "fill_image_opacity": poly_vis04_out.2,
+                "fill_image_scale": poly_vis06_out.0,
+                "fill_image_offset_x": poly_vis06_out.1,
+                "fill_image_offset_y": poly_vis06_out.2,
+                "fill_image_edge_extend": poly_vis06_out.3,
+                "blend_mode": poly_vis06_out.4,
                 "lift_px": poly_vis04_out.3,
                 "lift_side_color": poly_vis04_out.4,
                 "lift_shadow": poly_vis04_out.5
@@ -2231,6 +2274,14 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
     let poly_vis04_flag_code = opt_nullable_str(args, "flag_code")?;
     let poly_vis04_fill_img = opt_nullable_path(args, "fill_image_path")?;
     let poly_vis04_fill_op = opt_f64(args, "fill_image_opacity")?.map(|v| (v as f32).clamp(0.0, 1.0));
+    let poly_vis06_scale = opt_f64(args, "fill_image_scale")?.map(|v| (v as f32).clamp(0.15, 3.0));
+    let poly_vis06_off_x = opt_f64(args, "fill_image_offset_x")?.map(|v| (v as f32).clamp(-1.0, 1.0));
+    let poly_vis06_off_y = opt_f64(args, "fill_image_offset_y")?.map(|v| (v as f32).clamp(-1.0, 1.0));
+    let poly_vis06_edge_extend = opt_bool(args, "fill_image_edge_extend")?;
+    let poly_vis06_blend_mode = match opt_str(args, "blend_mode") {
+        None => None,
+        Some(s) => Some(parse_blend_mode(s)?),
+    };
     let poly_vis04_lift_px = opt_f64(args, "lift_px")?.map(|v| (v as f32).clamp(0.0, 36.0));
     let poly_vis04_lift_side = match args.get("lift_side_color") {
         None | Some(Value::Null) => None,
@@ -2332,6 +2383,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         idle_speed,
         motion_blur,
         poly_filter,
+        poly_vis06_out,
         route_ani,
         pin_pulse,
         updated_font_family,
@@ -2369,6 +2421,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         let mut pin_pulse = None;
         let mut route_ani = None;
         let mut updated_callout_vis = None;
+        let mut poly_vis06_out = None;
         let poly_filter = match &mut layer.kind {
             LayerKind::Polygon { style, .. } => {
                 if let Some(m) = mainland_arg {
@@ -2407,6 +2460,21 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(op) = poly_vis04_fill_op {
                     style.fill_image_opacity = op;
                 }
+                if let Some(sc) = poly_vis06_scale {
+                    style.fill_image_scale = sc;
+                }
+                if let Some(ox) = poly_vis06_off_x {
+                    style.fill_image_offset_x = ox;
+                }
+                if let Some(oy) = poly_vis06_off_y {
+                    style.fill_image_offset_y = oy;
+                }
+                if let Some(ee) = poly_vis06_edge_extend {
+                    style.fill_image_edge_extend = ee;
+                }
+                if let Some(bm) = poly_vis06_blend_mode {
+                    style.blend_mode = bm;
+                }
                 if let Some(lp) = poly_vis04_lift_px {
                     style.lift_px = lp;
                 }
@@ -2416,6 +2484,13 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
                 if let Some(ls) = poly_vis04_lift_shadow {
                     style.lift_shadow = ls;
                 }
+                poly_vis06_out = Some((
+                    style.fill_image_scale,
+                    style.fill_image_offset_x,
+                    style.fill_image_offset_y,
+                    style.fill_image_edge_extend,
+                    blend_mode_to_str(style.blend_mode),
+                ));
                 Some((
                     style.mainland_only,
                     style.min_island_ratio,
@@ -2616,6 +2691,7 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
             layer.idle_speed,
             layer.motion_blur,
             poly_filter,
+            poly_vis06_out,
             route_ani,
             pin_pulse,
             updated_font_family,
@@ -2675,6 +2751,13 @@ fn tool_update_or_remove_layer(args: &Value) -> Result<Value, String> {
         out["lift_px"] = json!(lift_px);
         out["lift_side_color"] = json!(lift_side_color);
         out["lift_shadow"] = json!(lift_shadow);
+    }
+    if let Some((scale, ox, oy, edge_extend, blend_mode)) = poly_vis06_out {
+        out["fill_image_scale"] = json!(scale);
+        out["fill_image_offset_x"] = json!(ox);
+        out["fill_image_offset_y"] = json!(oy);
+        out["fill_image_edge_extend"] = json!(edge_extend);
+        out["blend_mode"] = json!(blend_mode);
     }
     if let Some(rs) = route_ani {
         out["dashed"] = json!(rs.dashed);
@@ -3788,6 +3871,39 @@ fn opt_nullable_path(args: &Value, key: &str) -> Result<Option<Option<PathBuf>>,
     Ok(opt_nullable_str(args, key)?.map(|inner| inner.map(PathBuf::from)))
 }
 
+fn parse_blend_mode(s: &str) -> Result<BlendModeKind, String> {
+    match s {
+        "normal" => Ok(BlendModeKind::Normal),
+        "multiply" => Ok(BlendModeKind::Multiply),
+        "screen" => Ok(BlendModeKind::Screen),
+        "overlay" => Ok(BlendModeKind::Overlay),
+        "add" => Ok(BlendModeKind::Add),
+        "soft_light" => Ok(BlendModeKind::SoftLight),
+        "hard_light" => Ok(BlendModeKind::HardLight),
+        "darken" => Ok(BlendModeKind::Darken),
+        "lighten" => Ok(BlendModeKind::Lighten),
+        "color" => Ok(BlendModeKind::Color),
+        other => Err(format!(
+            "Invalid blend_mode '{other}': expected normal, multiply, screen, overlay, add, soft_light, hard_light, darken, lighten, or color"
+        )),
+    }
+}
+
+fn blend_mode_to_str(mode: BlendModeKind) -> &'static str {
+    match mode {
+        BlendModeKind::Normal => "normal",
+        BlendModeKind::Multiply => "multiply",
+        BlendModeKind::Screen => "screen",
+        BlendModeKind::Overlay => "overlay",
+        BlendModeKind::Add => "add",
+        BlendModeKind::SoftLight => "soft_light",
+        BlendModeKind::HardLight => "hard_light",
+        BlendModeKind::Darken => "darken",
+        BlendModeKind::Lighten => "lighten",
+        BlendModeKind::Color => "color",
+    }
+}
+
 fn apply_polygon_vis04_args(style: &mut PolygonStyle, args: &Value) -> Result<(), String> {
     if let Some(fc) = opt_nullable_str(args, "flag_code")? {
         style.flag_code = fc.map(|s| s.to_ascii_lowercase());
@@ -3797,6 +3913,21 @@ fn apply_polygon_vis04_args(style: &mut PolygonStyle, args: &Value) -> Result<()
     }
     if let Some(op) = opt_f64(args, "fill_image_opacity")? {
         style.fill_image_opacity = (op as f32).clamp(0.0, 1.0);
+    }
+    if let Some(sc) = opt_f64(args, "fill_image_scale")? {
+        style.fill_image_scale = (sc as f32).clamp(0.15, 3.0);
+    }
+    if let Some(ox) = opt_f64(args, "fill_image_offset_x")? {
+        style.fill_image_offset_x = (ox as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(oy) = opt_f64(args, "fill_image_offset_y")? {
+        style.fill_image_offset_y = (oy as f32).clamp(-1.0, 1.0);
+    }
+    if let Some(ee) = opt_bool(args, "fill_image_edge_extend")? {
+        style.fill_image_edge_extend = ee;
+    }
+    if let Some(bm) = opt_str(args, "blend_mode") {
+        style.blend_mode = parse_blend_mode(bm)?;
     }
     if let Some(lp) = opt_f64(args, "lift_px")? {
         style.lift_px = (lp as f32).clamp(0.0, 36.0);

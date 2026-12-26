@@ -1256,8 +1256,28 @@ pub fn default_comet_color() -> [u8; 4] {
     [255, 255, 255, 240]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendModeKind {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Add,
+    SoftLight,
+    HardLight,
+    Darken,
+    Lighten,
+    Color,
+}
+
 pub fn default_fill_image_opacity() -> f32 {
     0.85
+}
+
+pub fn default_fill_image_scale() -> f32 {
+    1.0
 }
 
 pub fn default_lift_side_color() -> [u8; 4] {
@@ -1301,6 +1321,16 @@ pub struct PolygonStyle {
     pub flag_code: Option<String>,
     #[serde(default = "default_fill_image_opacity")]
     pub fill_image_opacity: f32,
+    #[serde(default = "default_fill_image_scale")]
+    pub fill_image_scale: f32,
+    #[serde(default)]
+    pub fill_image_offset_x: f32,
+    #[serde(default)]
+    pub fill_image_offset_y: f32,
+    #[serde(default = "default_true")]
+    pub fill_image_edge_extend: bool,
+    #[serde(default)]
+    pub blend_mode: BlendModeKind,
     #[serde(default)]
     pub lift_px: f32,
     #[serde(default = "default_lift_side_color")]
@@ -1329,6 +1359,11 @@ impl Default for PolygonStyle {
             fill_image_path: None,
             flag_code: None,
             fill_image_opacity: default_fill_image_opacity(),
+            fill_image_scale: default_fill_image_scale(),
+            fill_image_offset_x: 0.0,
+            fill_image_offset_y: 0.0,
+            fill_image_edge_extend: true,
+            blend_mode: BlendModeKind::Normal,
             lift_px: 0.0,
             lift_side_color: default_lift_side_color(),
             lift_shadow: default_lift_shadow(),
@@ -2231,5 +2266,58 @@ mod tests {
         assert!(scene.layers.is_empty());
         assert!(scene.background.is_none());
         assert!(scene.camera_follow_layer_id.is_none());
+    }
+
+    #[test]
+    fn polygon_style_vis06_backward_compat_defaults_and_roundtrip() {
+        let old_json = serde_json::json!({
+            "fill": [0, 108, 53, 255],
+            "stroke": [255, 255, 255, 255],
+            "stroke_width": 2.5,
+            "glow": 0.0,
+            "flag_code": "sa",
+            "fill_image_opacity": 0.9
+        });
+        let parsed: PolygonStyle = serde_json::from_value(old_json).unwrap();
+        assert!((parsed.fill_image_scale - 1.0).abs() < 1e-6);
+        assert!((parsed.fill_image_offset_x - 0.0).abs() < 1e-6);
+        assert!((parsed.fill_image_offset_y - 0.0).abs() < 1e-6);
+        assert!(parsed.fill_image_edge_extend);
+        assert_eq!(parsed.blend_mode, BlendModeKind::Normal);
+
+        let all_modes = [
+            (BlendModeKind::Normal, "\"normal\""),
+            (BlendModeKind::Multiply, "\"multiply\""),
+            (BlendModeKind::Screen, "\"screen\""),
+            (BlendModeKind::Overlay, "\"overlay\""),
+            (BlendModeKind::Add, "\"add\""),
+            (BlendModeKind::SoftLight, "\"soft_light\""),
+            (BlendModeKind::HardLight, "\"hard_light\""),
+            (BlendModeKind::Darken, "\"darken\""),
+            (BlendModeKind::Lighten, "\"lighten\""),
+            (BlendModeKind::Color, "\"color\""),
+        ];
+        for (mode, expected_json) in all_modes {
+            let s = serde_json::to_string(&mode).unwrap();
+            assert_eq!(s, expected_json);
+            let back: BlendModeKind = serde_json::from_str(&s).unwrap();
+            assert_eq!(back, mode);
+        }
+
+        let custom = PolygonStyle {
+            fill_image_scale: 0.65,
+            fill_image_offset_x: -0.2,
+            fill_image_offset_y: 0.15,
+            fill_image_edge_extend: false,
+            blend_mode: BlendModeKind::SoftLight,
+            ..PolygonStyle::default()
+        };
+        let rt: PolygonStyle =
+            serde_json::from_str(&serde_json::to_string(&custom).unwrap()).unwrap();
+        assert!((rt.fill_image_scale - 0.65).abs() < 1e-6);
+        assert!((rt.fill_image_offset_x + 0.2).abs() < 1e-6);
+        assert!((rt.fill_image_offset_y - 0.15).abs() < 1e-6);
+        assert!(!rt.fill_image_edge_extend);
+        assert_eq!(rt.blend_mode, BlendModeKind::SoftLight);
     }
 }

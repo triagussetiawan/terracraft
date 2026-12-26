@@ -1260,7 +1260,17 @@ fn draw_callout_layer(
                     Mask::new(pixmap.width(), pixmap.height()),
                 ) {
                     mask.fill_path(&thumb_path, FillRule::Winding, true, Transform::identity());
-                    blit_cover_fit_masked(pixmap, &img, bounds, &mask, opacity);
+                    blit_cover_fit_masked(
+                        pixmap,
+                        &img,
+                        bounds,
+                        &mask,
+                        opacity,
+                        1.0,
+                        [0.0, 0.0],
+                        true,
+                        tc_core::project::BlendModeKind::Normal,
+                    );
                 }
                 stroke_rounded_rect(
                     pixmap,

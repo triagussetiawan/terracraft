@@ -11,7 +11,8 @@ use tc_anim::anchor::{
 };
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    EntranceAnim, GraticuleSettings, LayerKind, PolygonStyle, ProjectionMode, RouteStyle, Scene,
+    BlendModeKind, EntranceAnim, GraticuleSettings, LayerKind, PolygonStyle, ProjectionMode,
+    RouteStyle, Scene,
 };
 use tc_geo::projection::{lonlat_to_sphere, shortest_lon_delta, subdivide_geodesic_segment};
 use tc_tiles::flags::FlagCache;
@@ -76,14 +77,179 @@ fn sample_bilinear_rgba(img: &RgbaImage, x: f32, y: f32) -> [f32; 4] {
     ]
 }
 
+fn to_tiny_skia_blend_mode(mode: BlendModeKind) -> tiny_skia::BlendMode {
+    match mode {
+        BlendModeKind::Normal => tiny_skia::BlendMode::SourceOver,
+        BlendModeKind::Multiply => tiny_skia::BlendMode::Multiply,
+        BlendModeKind::Screen => tiny_skia::BlendMode::Screen,
+        BlendModeKind::Overlay => tiny_skia::BlendMode::Overlay,
+        BlendModeKind::Add => tiny_skia::BlendMode::Plus,
+        BlendModeKind::SoftLight => tiny_skia::BlendMode::SoftLight,
+        BlendModeKind::HardLight => tiny_skia::BlendMode::HardLight,
+        BlendModeKind::Darken => tiny_skia::BlendMode::Darken,
+        BlendModeKind::Lighten => tiny_skia::BlendMode::Lighten,
+        BlendModeKind::Color => tiny_skia::BlendMode::Color,
+    }
+}
+
+#[inline]
+fn blend_lum(c: [f32; 3]) -> f32 {
+    0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2]
+}
+
+#[inline]
+fn blend_clip_color(mut c: [f32; 3]) -> [f32; 3] {
+    let l = blend_lum(c);
+    let n = c[0].min(c[1]).min(c[2]);
+    let x = c[0].max(c[1]).max(c[2]);
+    if n < 0.0 {
+        let denom = (l - n).max(1e-6);
+        c = [
+            l + ((c[0] - l) * l) / denom,
+            l + ((c[1] - l) * l) / denom,
+            l + ((c[2] - l) * l) / denom,
+        ];
+    }
+    if x > 1.0 {
+        let denom = (x - l).max(1e-6);
+        c = [
+            l + ((c[0] - l) * (1.0 - l)) / denom,
+            l + ((c[1] - l) * (1.0 - l)) / denom,
+            l + ((c[2] - l) * (1.0 - l)) / denom,
+        ];
+    }
+    [
+        c[0].clamp(0.0, 1.0),
+        c[1].clamp(0.0, 1.0),
+        c[2].clamp(0.0, 1.0),
+    ]
+}
+
+#[inline]
+fn blend_set_lum(c: [f32; 3], l: f32) -> [f32; 3] {
+    let d = l - blend_lum(c);
+    blend_clip_color([c[0] + d, c[1] + d, c[2] + d])
+}
+
+#[inline]
+fn blend_channel(b: f32, s: f32, mode: BlendModeKind) -> f32 {
+    match mode {
+        BlendModeKind::Multiply => b * s,
+        BlendModeKind::Screen => b + s - b * s,
+        BlendModeKind::Overlay => {
+            if b <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendModeKind::HardLight => {
+            if s <= 0.5 {
+                2.0 * b * s
+            } else {
+                1.0 - 2.0 * (1.0 - b) * (1.0 - s)
+            }
+        }
+        BlendModeKind::SoftLight => {
+            if s <= 0.5 {
+                b - (1.0 - 2.0 * s) * b * (1.0 - b)
+            } else {
+                let d = if b <= 0.25 {
+                    ((16.0 * b - 12.0) * b + 4.0) * b
+                } else {
+                    b.sqrt()
+                };
+                b + (2.0 * s - 1.0) * (d - b)
+            }
+        }
+        BlendModeKind::Darken => b.min(s),
+        BlendModeKind::Lighten => b.max(s),
+        _ => s,
+    }
+}
+
+#[inline]
+fn composite_pixel_blend(
+    dst: [u8; 4],
+    src_rgb: [f32; 3],
+    src_a: f32,
+    mode: BlendModeKind,
+) -> [u8; 4] {
+    let sp = [src_rgb[0] * src_a, src_rgb[1] * src_a, src_rgb[2] * src_a];
+    if mode == BlendModeKind::Normal {
+        let inv = 1.0 - src_a;
+        return [
+            (sp[0] * 255.0 + dst[0] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (sp[1] * 255.0 + dst[1] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (sp[2] * 255.0 + dst[2] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+            (src_a * 255.0 + dst[3] as f32 * inv)
+                .round()
+                .clamp(0.0, 255.0) as u8,
+        ];
+    }
+    let dp = [
+        dst[0] as f32 / 255.0,
+        dst[1] as f32 / 255.0,
+        dst[2] as f32 / 255.0,
+    ];
+    let da = dst[3] as f32 / 255.0;
+    if mode == BlendModeKind::Add {
+        return [
+            ((sp[0] + dp[0]).min(1.0) * 255.0).round() as u8,
+            ((sp[1] + dp[1]).min(1.0) * 255.0).round() as u8,
+            ((sp[2] + dp[2]).min(1.0) * 255.0).round() as u8,
+            ((src_a + da).min(1.0) * 255.0).round() as u8,
+        ];
+    }
+    let db = if da > 1e-6 {
+        [
+            (dp[0] / da).clamp(0.0, 1.0),
+            (dp[1] / da).clamp(0.0, 1.0),
+            (dp[2] / da).clamp(0.0, 1.0),
+        ]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let blended = if mode == BlendModeKind::Color {
+        blend_set_lum(src_rgb, blend_lum(db))
+    } else {
+        [
+            blend_channel(db[0], src_rgb[0], mode),
+            blend_channel(db[1], src_rgb[1], mode),
+            blend_channel(db[2], src_rgb[2], mode),
+        ]
+    };
+    let inv_s = 1.0 - src_a;
+    let inv_d = 1.0 - da;
+    let sd_a = src_a * da;
+    let out_a = (src_a + da - sd_a).clamp(0.0, 1.0);
+    [
+        ((inv_s * dp[0] + inv_d * sp[0] + sd_a * blended[0]).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((inv_s * dp[1] + inv_d * sp[1] + sd_a * blended[1]).clamp(0.0, 1.0) * 255.0).round() as u8,
+        ((inv_s * dp[2] + inv_d * sp[2] + sd_a * blended[2]).clamp(0.0, 1.0) * 255.0).round() as u8,
+        (out_a * 255.0).round() as u8,
+    ]
+}
+
 /// Blit `img` cover-fit across `bounds` into `pixmap`, clipped strictly by `mask`.
-/// Uses premultiplied Porter-Duff `source-over` blending so it works on opaque and transparent pixmaps.
+/// Supports zoom scale, normalized X/Y offset, edge clamping vs transparency, and W3C blend modes.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn blit_cover_fit_masked(
     pixmap: &mut Pixmap,
     img: &RgbaImage,
     bounds: Rect,
     mask: &Mask,
     opacity: f32,
+    scale: f32,
+    offset: [f32; 2],
+    edge_extend: bool,
+    blend_mode: BlendModeKind,
 ) {
     let op = opacity.clamp(0.0, 1.0);
     if op <= 0.001 || img.width() == 0 || img.height() == 0 {
@@ -97,10 +263,13 @@ pub(crate) fn blit_cover_fit_masked(
     let sw = img.width() as f32;
     let sh = img.height() as f32;
     let cover_scale = (bw / sw).max(bh / sh);
-    let vis_w = bw / cover_scale;
-    let vis_h = bh / cover_scale;
+    let eff_scale = cover_scale * scale.clamp(0.15, 3.0);
+    let vis_w = bw / eff_scale;
+    let vis_h = bh / eff_scale;
     let u0 = (sw - vis_w) * 0.5;
     let v0 = (sh - vis_h) * 0.5;
+    let shift_x = offset[0] * bw;
+    let shift_y = offset[1] * bh;
 
     let pw = pixmap.width() as usize;
     let ph = pixmap.height() as usize;
@@ -117,33 +286,32 @@ pub(crate) fn blit_cover_fit_masked(
     let mask_data = mask.data();
     let data = pixmap.data_mut();
     for py in y0..y1 {
-        let sy = v0 + ((py as f32 + 0.5 - by) / bh) * vis_h - 0.5;
+        let sy = v0 + ((py as f32 + 0.5 - by - shift_y) / bh) * vis_h - 0.5;
+        if !edge_extend && (sy < 0.0 || sy >= sh) {
+            continue;
+        }
         let row_mask_off = py * pw;
         for px in x0..x1 {
             let m = mask_data[row_mask_off + px];
             if m == 0 {
                 continue;
             }
-            let sx = u0 + ((px as f32 + 0.5 - bx) / bw) * vis_w - 0.5;
+            let sx = u0 + ((px as f32 + 0.5 - bx - shift_x) / bw) * vis_w - 0.5;
+            if !edge_extend && (sx < 0.0 || sx >= sw) {
+                continue;
+            }
             let sp = sample_bilinear_rgba(img, sx, sy);
             let src_a = sp[3] * (m as f32 / 255.0) * op;
             if src_a <= 0.001 {
                 continue;
             }
-            let inv = 1.0 - src_a;
             let idx = (row_mask_off + px) * 4;
-            data[idx] = (sp[0] * src_a * 255.0 + data[idx] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            data[idx + 1] = (sp[1] * src_a * 255.0 + data[idx + 1] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            data[idx + 2] = (sp[2] * src_a * 255.0 + data[idx + 2] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            data[idx + 3] = (src_a * 255.0 + data[idx + 3] as f32 * inv)
-                .round()
-                .clamp(0.0, 255.0) as u8;
+            let dst = [data[idx], data[idx + 1], data[idx + 2], data[idx + 3]];
+            let out = composite_pixel_blend(dst, [sp[0], sp[1], sp[2]], src_a, blend_mode);
+            data[idx] = out[0];
+            data[idx + 1] = out[1];
+            data[idx + 2] = out[2];
+            data[idx + 3] = out[3];
         }
     }
 }
@@ -885,6 +1053,7 @@ fn draw_polygon_layer(
                 let mut paint = Paint::default();
                 let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
                 paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+                paint.blend_mode = to_tiny_skia_blend_mode(style.blend_mode);
                 paint.anti_alias = true;
                 pixmap.fill_path(
                     &path,
@@ -902,7 +1071,17 @@ fn draw_polygon_layer(
                         if let Some(ref wr) = wipe_rect {
                             img_mask.intersect_path(wr, FillRule::Winding, true, Transform::identity());
                         }
-                        blit_cover_fit_masked(pixmap, img, path.bounds(), &img_mask, img_op);
+                        blit_cover_fit_masked(
+                            pixmap,
+                            img,
+                            path.bounds(),
+                            &img_mask,
+                            img_op,
+                            style.fill_image_scale,
+                            [style.fill_image_offset_x, style.fill_image_offset_y],
+                            style.fill_image_edge_extend,
+                            style.blend_mode,
+                        );
                     }
                 }
             }
@@ -1859,6 +2038,7 @@ fn draw_polygon_layer_globe(
                 let mut paint = Paint::default();
                 let fill_a = ((style.fill[3] as f32) * progress * opacity_mul) as u8;
                 paint.set_color(Color::from_rgba8(style.fill[0], style.fill[1], style.fill[2], fill_a));
+                paint.blend_mode = to_tiny_skia_blend_mode(style.blend_mode);
                 paint.anti_alias = true;
                 pixmap.fill_path(
                     &path,
@@ -1876,7 +2056,17 @@ fn draw_polygon_layer_globe(
                         if let Some(ref wr) = wipe_rect {
                             img_mask.intersect_path(wr, FillRule::Winding, true, Transform::identity());
                         }
-                        blit_cover_fit_masked(pixmap, img, path.bounds(), &img_mask, img_op);
+                        blit_cover_fit_masked(
+                            pixmap,
+                            img,
+                            path.bounds(),
+                            &img_mask,
+                            img_op,
+                            style.fill_image_scale,
+                            [style.fill_image_offset_x, style.fill_image_offset_y],
+                            style.fill_image_edge_extend,
+                            style.blend_mode,
+                        );
                     }
                 }
             }

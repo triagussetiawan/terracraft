@@ -3,10 +3,10 @@ use std::io::Cursor;
 use tc_anim::anchor::{camera_view_proj, viewport_scale, world_pixels};
 use tc_anim::camera::CameraState;
 use tc_core::project::{
-    Anchor, BackgroundMode, CalloutPreset, CalloutStyle, FontFamily, GlobeAtmosphere, Layer,
-    LayerGroup, LayerKeyframe, LayerKind, MapBackground, MapStyle, OrientationMode, PolygonStyle,
-    PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleCue, SubtitleStyle, TerrainSettings,
-    TextStyle,
+    Anchor, BackgroundMode, BlendModeKind, CalloutPreset, CalloutStyle, FontFamily,
+    GlobeAtmosphere, Layer, LayerGroup, LayerKeyframe, LayerKind, MapBackground, MapStyle,
+    OrientationMode, PolygonStyle, PostFxSettings, ProjectionMode, RouteStyle, Scene, SubtitleCue,
+    SubtitleStyle, TerrainSettings, TextStyle,
 };
 use tc_geo::projection::lonlat_to_mercator;
 use tc_render::anchor_pass::{
@@ -3318,4 +3318,239 @@ fn vis05_overlay2d_presets_render_and_respect_timing() {
     assert_ne!(rendered[0], rendered[1]);
     assert_ne!(rendered[0], rendered[2]);
     assert_ne!(rendered[1], rendered[2]);
+}
+
+#[test]
+fn polygon_fill_image_scale_edge_extend_and_offset() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Saudi-style synthetic flag: green outer border with bright white center stripe.
+    let img_path = dir.path().join("green_border_flag.png");
+    let mut flag_img = RgbaImage::new(64, 40);
+    for y in 0..40 {
+        for x in 0..64 {
+            let color = if (20..44).contains(&x) && (12..28).contains(&y) {
+                Rgba([250, 250, 250, 255])
+            } else {
+                Rgba([0, 140, 60, 255])
+            };
+            flag_img.put_pixel(x, y, color);
+        }
+    }
+    flag_img.save(&img_path).expect("save flag");
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let rect = vec![
+        [111.0, -2.5],
+        [118.0, -2.5],
+        [118.0, 2.5],
+        [111.0, 2.5],
+        [111.0, -2.5],
+    ];
+    let w = 320u32;
+    let h = 320u32;
+    let mut assets = AnchorAssets::new();
+
+    let mut render_case = |scale: f32, offset_x: f32, edge_extend: bool| -> Pixmap {
+        let mut s = Scene::default_indonesia("Scale Test");
+        s.layers.push(Layer::new(
+            "Poly",
+            10.0,
+            LayerKind::Polygon {
+                rings: vec![rect.clone()],
+                style: PolygonStyle {
+                    fill: [20, 60, 220, 255],
+                    stroke: [0, 0, 0, 0],
+                    stroke_width: 0.0,
+                    glow: 0.0,
+                    fill_image_path: Some(img_path.clone()),
+                    fill_image_opacity: 1.0,
+                    fill_image_scale: scale,
+                    fill_image_offset_x: offset_x,
+                    fill_image_offset_y: 0.0,
+                    fill_image_edge_extend: edge_extend,
+                    ..PolygonStyle::default()
+                },
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        render_vector_layers(
+            &mut pm,
+            &cam,
+            &s,
+            1.0,
+            ProjectionMode::Mercator,
+            None,
+            &mut assets,
+            None,
+            None,
+        );
+        pm
+    };
+
+    // Find polygon horizontal span at vertical center.
+    let pm_ext = render_case(0.45, 0.0, true);
+    let mid_y = h / 2;
+    let xs: Vec<u32> = (0..w)
+        .filter(|&x| pm_ext.pixel(x, mid_y).unwrap().alpha() > 200)
+        .collect();
+    let min_x = *xs.first().unwrap();
+    let max_x = *xs.last().unwrap();
+    let outer_x = min_x + 6;
+    let center_x = (min_x + max_x) / 2;
+
+    // edge_extend=true fills outer region with green border color.
+    let p_ext_outer = pm_ext.pixel(outer_x, mid_y).unwrap();
+    assert!(
+        p_ext_outer.green() > 110 && p_ext_outer.blue() < 100,
+        "edge_extend=true must extend green border, got {p_ext_outer:?}"
+    );
+    let p_ext_center = pm_ext.pixel(center_x, mid_y).unwrap();
+    assert!(
+        p_ext_center.red() > 220 && p_ext_center.green() > 220 && p_ext_center.blue() > 220,
+        "scaled flag center should still be white, got {p_ext_center:?}"
+    );
+
+    // edge_extend=false reveals blue style.fill underneath outside scaled image bounds.
+    let pm_no_ext = render_case(0.45, 0.0, false);
+    let p_no_ext_outer = pm_no_ext.pixel(outer_x, mid_y).unwrap();
+    assert!(
+        p_no_ext_outer.blue() > 180 && p_no_ext_outer.red() < 60,
+        "edge_extend=false must reveal blue fill underneath, got {p_no_ext_outer:?}"
+    );
+
+    // Positive offset_x shifts the white center stripe to the right.
+    let pm_shifted = render_case(0.45, 0.25, true);
+    let mean_white_x = |pm: &Pixmap| -> f32 {
+        let mut sum = 0.0f32;
+        let mut count = 0.0f32;
+        for &x in &xs {
+            let p = pm.pixel(x, mid_y).unwrap();
+            if p.red() > 200 && p.green() > 200 && p.blue() > 200 {
+                sum += x as f32;
+                count += 1.0;
+            }
+        }
+        assert!(count > 0.0, "expected white stripe pixels");
+        sum / count
+    };
+    let cx0 = mean_white_x(&pm_ext);
+    let cx1 = mean_white_x(&pm_shifted);
+    assert!(
+        cx1 > cx0 + 15.0,
+        "positive X offset must shift image right: cx0={cx0}, cx1={cx1}"
+    );
+}
+
+#[test]
+fn polygon_blend_modes_produce_distinct_expected_pixels() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let img_path = dir.path().join("blend_src.png");
+    // Neutral-warm source color [180, 120, 60] for clear mathematical separation.
+    let img = RgbaImage::from_pixel(32, 32, Rgba([180, 120, 60, 255]));
+    img.save(&img_path).expect("save src");
+
+    let cam = CameraState {
+        lon: 114.5,
+        lat: 0.0,
+        zoom: 5.5,
+        pitch: 0.0,
+        bearing: 0.0,
+        roll: 0.0,
+        fov: 45.0,
+    };
+    let rect = vec![
+        [111.0, -2.5],
+        [118.0, -2.5],
+        [118.0, 2.5],
+        [111.0, 2.5],
+        [111.0, -2.5],
+    ];
+    let w = 160u32;
+    let h = 160u32;
+    let mut assets = AnchorAssets::new();
+
+    // Base destination pixel: mid-cool grey-blue [100, 140, 200, 255].
+    let mut render_blend = |mode: BlendModeKind, use_image: bool| -> [u8; 4] {
+        let mut s = Scene::default_indonesia("Blend");
+        let style = if use_image {
+            PolygonStyle {
+                fill: [0, 0, 0, 0],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+                glow: 0.0,
+                fill_image_path: Some(img_path.clone()),
+                fill_image_opacity: 1.0,
+                blend_mode: mode,
+                ..PolygonStyle::default()
+            }
+        } else {
+            PolygonStyle {
+                fill: [180, 120, 60, 255],
+                stroke: [0, 0, 0, 0],
+                stroke_width: 0.0,
+                glow: 0.0,
+                blend_mode: mode,
+                ..PolygonStyle::default()
+            }
+        };
+        s.layers.push(Layer::new(
+            "Poly",
+            10.0,
+            LayerKind::Polygon {
+                rings: vec![rect.clone()],
+                style,
+                draw_on_s: None,
+                bezier_nodes: Vec::new(),
+            },
+        ));
+        let mut pm = Pixmap::new(w, h).expect("pixmap");
+        pm.fill(tiny_skia::Color::from_rgba8(100, 140, 200, 255));
+        render_vector_layers(
+            &mut pm,
+            &cam,
+            &s,
+            1.0,
+            ProjectionMode::Mercator,
+            None,
+            &mut assets,
+            None,
+            None,
+        );
+        let p = pm.pixel(w / 2, h / 2).unwrap();
+        [p.red(), p.green(), p.blue(), p.alpha()]
+    };
+
+    for use_image in [false, true] {
+        let normal = render_blend(BlendModeKind::Normal, use_image);
+        let multiply = render_blend(BlendModeKind::Multiply, use_image);
+        let screen = render_blend(BlendModeKind::Screen, use_image);
+        let overlay = render_blend(BlendModeKind::Overlay, use_image);
+        let add = render_blend(BlendModeKind::Add, use_image);
+
+        // Normal overwrites dst with src [180, 120, 60].
+        assert_eq!(normal, [180, 120, 60, 255], "use_image={use_image}");
+        // Multiply darkens every channel: (100*180/255 ≈ 71, 140*120/255 ≈ 66, 200*60/255 ≈ 47).
+        assert!(multiply[0] < 80 && multiply[1] < 75 && multiply[2] < 55, "multiply={multiply:?}");
+        // Screen brightens every channel above max(src, dst): r>180, g>140, b>200.
+        assert!(screen[0] > 200 && screen[1] > 190 && screen[2] > 205, "screen={screen:?}");
+        // Add sums channels capped at 255: (255, 255, 255).
+        assert_eq!(add, [255, 255, 255, 255], "add={add:?}");
+        // Overlay must differ from Normal, Multiply, Screen, and Add.
+        assert_ne!(overlay, normal, "overlay == normal");
+        assert_ne!(overlay, multiply, "overlay == multiply");
+        assert_ne!(overlay, screen, "overlay == screen");
+        assert_ne!(overlay, add, "overlay == add");
+        // Verify Overlay red channel: dst=100/255 <= 0.5 -> 2*(100/255)*(180/255)*255 ≈ 141.
+        assert!((overlay[0] as i32 - 141).abs() <= 2, "overlay={overlay:?}");
+    }
 }

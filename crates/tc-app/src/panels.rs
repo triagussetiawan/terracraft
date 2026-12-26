@@ -8,10 +8,11 @@ use crate::viewport::{DrawTool, PenKind};
 use eframe::egui::{self, CornerRadius, Margin, Stroke};
 use std::sync::atomic::Ordering;
 use tc_core::project::{
-    Anchor, AudioRole, AudioTrack, BackgroundMode, CalloutPreset, CalloutStyle, CameraShakeEvent,
-    EasingKind, EntranceAnim, FontFamily, GraticuleSettings, IdleAnim, Layer, LayerKind, MapStyle,
-    OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle, PolygonStyle, Project,
-    ProjectionMode, RouteStyle, Scene, TerrainSettings, TextStyle, WatermarkCorner,
+    Anchor, AudioRole, AudioTrack, BackgroundMode, BlendModeKind, CalloutPreset, CalloutStyle,
+    CameraShakeEvent, EasingKind, EntranceAnim, FontFamily, GraticuleSettings, IdleAnim, Layer,
+    LayerKind, MapStyle, OrientationMode, Overlay2DPreset, Overlay2DStyle, PinMarkerStyle,
+    PolygonStyle, Project, ProjectionMode, RouteStyle, Scene, TerrainSettings, TextStyle,
+    WatermarkCorner,
 };
 use tc_geo::historical::{HistoricalEntity, HISTORICAL_ERAS};
 use tc_tiles::basemap::BASEMAPS;
@@ -4785,6 +4786,11 @@ struct PolygonHatchState {
     fill_image_path: Option<std::path::PathBuf>,
     flag_code: Option<String>,
     fill_image_opacity: f32,
+    fill_image_scale: f32,
+    fill_image_offset_x: f32,
+    fill_image_offset_y: f32,
+    fill_image_edge_extend: bool,
+    blend_mode: BlendModeKind,
     lift_px: f32,
     lift_side_color: [u8; 4],
     lift_shadow: f32,
@@ -4803,6 +4809,11 @@ impl PolygonHatchState {
             fill_image_path: style.fill_image_path.clone(),
             flag_code: style.flag_code.clone(),
             fill_image_opacity: style.fill_image_opacity,
+            fill_image_scale: style.fill_image_scale,
+            fill_image_offset_x: style.fill_image_offset_x,
+            fill_image_offset_y: style.fill_image_offset_y,
+            fill_image_edge_extend: style.fill_image_edge_extend,
+            blend_mode: style.blend_mode,
             lift_px: style.lift_px,
             lift_side_color: style.lift_side_color,
             lift_shadow: style.lift_shadow,
@@ -4820,9 +4831,29 @@ impl PolygonHatchState {
         style.fill_image_path = self.fill_image_path.clone();
         style.flag_code = self.flag_code.clone();
         style.fill_image_opacity = self.fill_image_opacity;
+        style.fill_image_scale = self.fill_image_scale;
+        style.fill_image_offset_x = self.fill_image_offset_x;
+        style.fill_image_offset_y = self.fill_image_offset_y;
+        style.fill_image_edge_extend = self.fill_image_edge_extend;
+        style.blend_mode = self.blend_mode;
         style.lift_px = self.lift_px;
         style.lift_side_color = self.lift_side_color;
         style.lift_shadow = self.lift_shadow;
+    }
+}
+
+fn blend_mode_label(mode: BlendModeKind) -> &'static str {
+    match mode {
+        BlendModeKind::Normal => "Normal",
+        BlendModeKind::Multiply => "Multiply",
+        BlendModeKind::Screen => "Screen",
+        BlendModeKind::Overlay => "Overlay",
+        BlendModeKind::Add => "Add",
+        BlendModeKind::SoftLight => "Soft Light",
+        BlendModeKind::HardLight => "Hard Light",
+        BlendModeKind::Darken => "Darken",
+        BlendModeKind::Lighten => "Lighten",
+        BlendModeKind::Color => "Color",
     }
 }
 
@@ -5183,6 +5214,34 @@ fn edit_polygon_style(
             ui.color_edit_button_srgba_unmultiplied(&mut style.stroke);
         });
     });
+    prop_row(ui, "Blend Mode", |ui| {
+        const ALL_MODES: [BlendModeKind; 10] = [
+            BlendModeKind::Normal,
+            BlendModeKind::Multiply,
+            BlendModeKind::Screen,
+            BlendModeKind::Overlay,
+            BlendModeKind::Add,
+            BlendModeKind::SoftLight,
+            BlendModeKind::HardLight,
+            BlendModeKind::Darken,
+            BlendModeKind::Lighten,
+            BlendModeKind::Color,
+        ];
+        egui::ComboBox::from_id_salt("polygon_blend_mode_combo")
+            .selected_text(blend_mode_label(style.blend_mode))
+            .show_ui(ui, |ui| {
+                for mode in ALL_MODES {
+                    if ui
+                        .selectable_value(&mut style.blend_mode, mode, blend_mode_label(mode))
+                        .changed()
+                    {
+                        hatch_flags.discrete_changed = true;
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Blend mode applied to polygon fill and masked flag or image");
+    });
     prop_row(ui, "Stroke W", |ui| {
         ui.add(egui::Slider::new(&mut style.stroke_width, 1.0..=14.0).show_value(true));
     });
@@ -5286,6 +5345,65 @@ fn edit_polygon_style(
                 )
                 .on_hover_text("Opacity of the masked flag or image fill");
             hatch_flags.record_slider(&r);
+        });
+        prop_row(ui, "Image Scale", |ui| {
+            let r = ui
+                .add(
+                    egui::Slider::new(&mut style.fill_image_scale, 0.15..=3.0)
+                        .fixed_decimals(2)
+                        .show_value(true),
+                )
+                .on_hover_text("Scale relative to cover-fit inside polygon bounds");
+            hatch_flags.record_slider(&r);
+        });
+        let can_reset = (style.fill_image_scale - 1.0).abs() > 1e-4
+            || style.fill_image_offset_x.abs() > 1e-4
+            || style.fill_image_offset_y.abs() > 1e-4;
+        prop_row(ui, "Image Offset", |ui| {
+            ui.horizontal(|ui| {
+                let rx = ui
+                    .add(
+                        egui::DragValue::new(&mut style.fill_image_offset_x)
+                            .speed(0.01)
+                            .range(-1.0..=1.0)
+                            .fixed_decimals(2)
+                            .prefix("X "),
+                    )
+                    .on_hover_text("Horizontal image shift (+ shifts right)");
+                hatch_flags.record_slider(&rx);
+                let ry = ui
+                    .add(
+                        egui::DragValue::new(&mut style.fill_image_offset_y)
+                            .speed(0.01)
+                            .range(-1.0..=1.0)
+                            .fixed_decimals(2)
+                            .prefix("Y "),
+                    )
+                    .on_hover_text("Vertical image shift (+ shifts down)");
+                hatch_flags.record_slider(&ry);
+                if can_reset
+                    && ui
+                        .small_button("Reset")
+                        .on_hover_text("Reset image scale to 1.00 and offset to 0.00")
+                        .clicked()
+                {
+                    style.fill_image_scale = 1.0;
+                    style.fill_image_offset_x = 0.0;
+                    style.fill_image_offset_y = 0.0;
+                    hatch_flags.discrete_changed = true;
+                }
+            });
+        });
+        prop_row(ui, "Extend Edge", |ui| {
+            if ui
+                .checkbox(&mut style.fill_image_edge_extend, "Clamp border color")
+                .on_hover_text(
+                    "Extend edge pixels across the polygon when scaled down. Uncheck to reveal polygon Fill color outside image bounds.",
+                )
+                .changed()
+            {
+                hatch_flags.discrete_changed = true;
+            }
         });
     }
     prop_row(ui, "3D Lift", |ui| {

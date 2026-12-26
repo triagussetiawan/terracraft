@@ -325,7 +325,17 @@ fn draw_overlay2d_card(
                     Mask::new(pixmap.width(), pixmap.height()),
                 ) {
                     mask.fill_path(&clip, FillRule::Winding, true, Transform::identity());
-                    blit_cover_fit_masked(pixmap, &img, bounds, &mask, opacity);
+                    blit_cover_fit_masked(
+                        pixmap,
+                        &img,
+                        bounds,
+                        &mask,
+                        opacity,
+                        1.0,
+                        [0.0, 0.0],
+                        true,
+                        tc_core::project::BlendModeKind::Normal,
+                    );
                 }
             } else {
                 fill_rounded_rect(
