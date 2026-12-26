@@ -68,6 +68,7 @@ pub struct TerraCraftApp {
     pub project: Project,
     pub project_path: Option<PathBuf>,
     pub loaded_zip_temp_dir: Option<PathBuf>,
+    pub loaded_zip_source_path: Option<PathBuf>,
     pub loaded_asset_base_dir: Option<PathBuf>,
     pub loaded_bundle_stem: Option<String>,
     pub history: HistoryStack,
@@ -197,6 +198,7 @@ impl TerraCraftApp {
             project: Project::default_portrait("Untitled Map"),
             project_path: None,
             loaded_zip_temp_dir: None,
+            loaded_zip_source_path: None,
             loaded_asset_base_dir: None,
             loaded_bundle_stem: None,
             history: HistoryStack::new(40),
@@ -757,10 +759,44 @@ impl TerraCraftApp {
         self.status_msg = status;
     }
 
+    pub fn sync_export_paths_for_loaded_project(&mut self) {
+        if !self.export.running {
+            let mp4_name = suggested_export_filename(
+                self.loaded_bundle_stem.as_deref(),
+                &self.project.meta.title,
+                "mp4",
+                "terracraft_export",
+            );
+            self.export.output_path = sync_export_target_path(
+                &self.export.output_path,
+                self.export.last_mp4_dir.as_deref(),
+                &mp4_name,
+            );
+            self.export.status.lock().unwrap().clear();
+        }
+        if !self.export.colab_running.load(Ordering::Relaxed) {
+            let zip_name = suggested_export_filename(
+                self.loaded_bundle_stem.as_deref(),
+                &self.project.meta.title,
+                "zip",
+                "terracraft_bundle",
+            );
+            self.export.colab_output_path = sync_export_target_path(
+                &self.export.colab_output_path,
+                self.export.last_bundle_dir.as_deref(),
+                &zip_name,
+            );
+            self.export.colab_status.lock().unwrap().clear();
+            *self.export.colab_is_warning.lock().unwrap() = false;
+            *self.export.colab_is_error.lock().unwrap() = false;
+        }
+    }
+
     pub fn load_project_from_path(&mut self, orig_path: PathBuf, source_path: &std::path::Path, status: String) {
         match load_project(source_path) {
             Ok(p) => {
                 cleanup_zip_temp_dir(&mut self.loaded_zip_temp_dir);
+                self.loaded_zip_source_path = None;
                 self.loaded_asset_base_dir = None;
                 self.loaded_bundle_stem = None;
                 self.project = p;
@@ -770,6 +806,7 @@ impl TerraCraftApp {
                     .ok();
                 self.last_mtime_check = Instant::now();
                 self.reset_editor_state_after_load(status);
+                self.sync_export_paths_for_loaded_project();
             }
             Err(e) => self.status_msg = format!("Open failed: {e}"),
         }
@@ -798,6 +835,7 @@ impl TerraCraftApp {
                 self.last_disk_mtime = None;
                 self.last_mtime_check = Instant::now();
                 self.loaded_zip_temp_dir = Some(session_dir);
+                self.loaded_zip_source_path = Some(zip_path.to_path_buf());
                 self.loaded_asset_base_dir = Some(extracted.base_dir);
                 let raw_stem = zip_path
                     .file_stem()
@@ -821,6 +859,7 @@ impl TerraCraftApp {
                     format!("Opened {zip_name}")
                 };
                 self.reset_editor_state_after_load(status);
+                self.sync_export_paths_for_loaded_project();
             }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&session_dir);
@@ -1317,6 +1356,17 @@ impl TerraCraftApp {
         {
             return;
         }
+        let dest_path = PathBuf::from(self.export.colab_output_path.trim());
+        if self
+            .loaded_zip_source_path
+            .as_deref()
+            .is_some_and(|src| paths_refer_to_same_file(src, &dest_path))
+        {
+            *self.export.colab_is_warning.lock().unwrap() = false;
+            *self.export.colab_is_error.lock().unwrap() = true;
+            *self.export.colab_status.lock().unwrap() = SOURCE_ZIP_OVERWRITE_ERR.to_string();
+            return;
+        }
         let base_dir = self.project_asset_base_dir().map(PathBuf::from);
         let project = match base_dir.as_deref() {
             Some(dir) => resolve_project_assets(&self.project, dir),
@@ -1326,7 +1376,7 @@ impl TerraCraftApp {
             .unwrap_or_else(|_| PathBuf::from("."))
             .join("cache");
         let opts = ColabBundleOptions {
-            output_zip: PathBuf::from(self.export.colab_output_path.trim()),
+            output_zip: dest_path,
             include_cached_tiles: self.export.colab_include_tiles,
             cache_dir,
         };
@@ -2585,6 +2635,87 @@ pub fn suggested_export_filename(
         })
         .unwrap_or_else(|| fallback_stem.to_string());
     format!("{stem}.{clean_ext}")
+}
+
+pub const SOURCE_ZIP_OVERWRITE_ERR: &str =
+    "Destination matches the opened source .zip. Choose a different folder or filename.";
+
+pub fn sync_export_target_path(
+    current_path: &str,
+    last_dir: Option<&std::path::Path>,
+    suggested_filename: &str,
+) -> String {
+    let chosen_dir = last_dir
+        .filter(|d| !d.as_os_str().is_empty())
+        .or_else(|| {
+            let trimmed = current_path.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                std::path::Path::new(trimmed)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+            }
+        });
+    match chosen_dir {
+        Some(dir) => dir.join(suggested_filename).to_string_lossy().to_string(),
+        None => suggested_filename.to_string(),
+    }
+}
+
+fn normalize_path_for_compare(path: &std::path::Path) -> String {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+
+    let mut s = clean.to_string_lossy().replace('\\', "/");
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix("//?/") {
+            s = stripped.to_string();
+        }
+        s = s.to_lowercase();
+    }
+    while s.len() > 1 && s.ends_with('/') {
+        #[cfg(windows)]
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
+}
+
+pub fn paths_refer_to_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a.as_os_str().is_empty() || b.as_os_str().is_empty() {
+        return false;
+    }
+    let (norm_a, norm_b) = match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => (
+            normalize_path_for_compare(&ca),
+            normalize_path_for_compare(&cb),
+        ),
+        _ => (
+            normalize_path_for_compare(a),
+            normalize_path_for_compare(b),
+        ),
+    };
+    norm_a == norm_b
 }
 
 pub fn dialog_start_dir(
@@ -3938,5 +4069,67 @@ mod tests {
         let unicode = "G:\\My Drive\\Peta Nusantara\\éxport_🌏.mp4";
         let tiny = compact_path_label(unicode, 12);
         assert!(tiny.chars().count() <= 12);
+    }
+
+    #[test]
+    fn sync_export_target_path_preserves_dir_and_updates_filename() {
+        let last_dir = std::path::Path::new("D:\\Exports\\Batch2");
+        assert_eq!(
+            sync_export_target_path("C:\\Old\\ep1.zip", Some(last_dir), "ep2.zip"),
+            last_dir.join("ep2.zip").to_string_lossy()
+        );
+        // Empty last_dir falls back to parent of current_path.
+        assert_eq!(
+            sync_export_target_path(
+                "C:\\Old\\ep1.mp4",
+                Some(std::path::Path::new("")),
+                "ep2.mp4"
+            ),
+            std::path::Path::new("C:\\Old")
+                .join("ep2.mp4")
+                .to_string_lossy()
+        );
+        assert_eq!(
+            sync_export_target_path("D:\\Out\\ep1.zip", None, "ep2.zip"),
+            std::path::Path::new("D:\\Out")
+                .join("ep2.zip")
+                .to_string_lossy()
+        );
+        // No parent dir returns bare suggested filename.
+        assert_eq!(sync_export_target_path("ep1.mp4", None, "ep2.mp4"), "ep2.mp4");
+        assert_eq!(sync_export_target_path("", None, "ep2.zip"), "ep2.zip");
+    }
+
+    #[test]
+    fn paths_refer_to_same_file_distinguishes_folder_and_matches_normalized() {
+        let tmp = std::env::temp_dir().join(format!("tc_zip02_test_{}", Uuid::new_v4()));
+        let dir_a = tmp.join("folder_a");
+        let dir_b = tmp.join("folder_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("demo.zip");
+        let file_b = dir_b.join("demo.zip");
+        std::fs::write(&file_a, b"a").unwrap();
+        std::fs::write(&file_b, b"b").unwrap();
+
+        assert!(paths_refer_to_same_file(&file_a, &file_a));
+        assert!(paths_refer_to_same_file(
+            &file_a,
+            &dir_a.join("..").join("folder_a").join("demo.zip")
+        ));
+        assert!(!paths_refer_to_same_file(&file_a, &file_b));
+
+        #[cfg(windows)]
+        {
+            let upper = PathBuf::from(file_a.to_string_lossy().to_uppercase());
+            assert!(paths_refer_to_same_file(&file_a, &upper));
+            let missing_a = PathBuf::from("C:\\Projects\\FolderA\\Episode.ZIP");
+            let missing_b = PathBuf::from("c:/projects/foldera/./episode.zip");
+            let missing_c = PathBuf::from("c:/projects/folderb/episode.zip");
+            assert!(paths_refer_to_same_file(&missing_a, &missing_b));
+            assert!(!paths_refer_to_same_file(&missing_a, &missing_c));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

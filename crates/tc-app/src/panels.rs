@@ -167,6 +167,7 @@ pub fn draw_top_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
 
 fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     crate::app::cleanup_zip_temp_dir(&mut app.loaded_zip_temp_dir);
+    app.loaded_zip_source_path = None;
     app.loaded_asset_base_dir = None;
     app.loaded_bundle_stem = None;
     app.project = project;
@@ -198,6 +199,7 @@ fn reset_to_new_project(app: &mut TerraCraftApp, project: Project, msg: &str) {
     app.active_vertex_idx = None;
     app.pending_undo_snapshot = None;
     app.status_msg = msg.into();
+    app.sync_export_paths_for_loaded_project();
 }
 
 pub fn draw_tool_bar(app: &mut TerraCraftApp, ctx: &egui::Context) {
@@ -5637,6 +5639,21 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                         }
                     }
                     app.export.colab_output_path = chosen.to_string_lossy().to_string();
+                    if app
+                        .loaded_zip_source_path
+                        .as_deref()
+                        .is_some_and(|src| crate::app::paths_refer_to_same_file(src, &chosen))
+                    {
+                        *app.export.colab_is_warning.lock().unwrap() = false;
+                        *app.export.colab_is_error.lock().unwrap() = true;
+                        *app.export.colab_status.lock().unwrap() =
+                            crate::app::SOURCE_ZIP_OVERWRITE_ERR.to_string();
+                    } else if *app.export.colab_status.lock().unwrap()
+                        == crate::app::SOURCE_ZIP_OVERWRITE_ERR
+                    {
+                        app.export.colab_status.lock().unwrap().clear();
+                        *app.export.colab_is_error.lock().unwrap() = false;
+                    }
                 }
             }
             ui.add_space(4.0);
@@ -5645,7 +5662,16 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                     "Packs cache/tiles/ into the archive for offline rendering. Leave unchecked for smaller files when tiles can be downloaded online.",
                 );
 
-            let can_bundle = !colab_running && !app.export.colab_output_path.trim().is_empty();
+            let matches_source_zip = !app.export.colab_output_path.trim().is_empty()
+                && app.loaded_zip_source_path.as_deref().is_some_and(|src| {
+                    crate::app::paths_refer_to_same_file(
+                        src,
+                        std::path::Path::new(app.export.colab_output_path.trim()),
+                    )
+                });
+            let can_bundle = !colab_running
+                && !app.export.colab_output_path.trim().is_empty()
+                && !matches_source_zip;
             let bundle_label = if colab_running {
                 "Bundling..."
             } else {
@@ -5659,8 +5685,12 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
             }
 
             let colab_st = app.export.colab_status.lock().unwrap().clone();
-            if !colab_st.is_empty() {
-                let is_err = *app.export.colab_is_error.lock().unwrap();
+            let (display_st, is_err) = if matches_source_zip && !colab_running {
+                (crate::app::SOURCE_ZIP_OVERWRITE_ERR.to_string(), true)
+            } else {
+                (colab_st, *app.export.colab_is_error.lock().unwrap())
+            };
+            if !display_st.is_empty() {
                 let is_warn = *app.export.colab_is_warning.lock().unwrap();
                 let color = if is_err {
                     egui::Color32::from_rgb(240, 110, 110)
@@ -5669,7 +5699,7 @@ pub fn draw_export_modal(app: &mut TerraCraftApp, ctx: &egui::Context) {
                 } else {
                     theme::TEXT_MUTED
                 };
-                ui.label(egui::RichText::new(colab_st).small().color(color));
+                ui.label(egui::RichText::new(display_st).small().color(color));
             }
         });
 }
